@@ -1944,20 +1944,38 @@ fn sort_variants(variants: &mut [VariantContext], header: &SamHeader) {
 /// The novel adjacencies and the chimeras behind each, as `groupByKey` leaves them cached.
 pub struct Adjacencies(Vec<(NovelAdjacency, Vec<Chimera>)>);
 
-/// The tool's first job: the reads to the novel adjacencies.
-pub fn adjacencies(records: &[BamRecord], header: &SamHeader) -> Result<Adjacencies, Failed> {
-    // `filter(!isSecondaryAlignment).groupBy(getName)`.
-    let by_name = append_only_group(
-        records
-            .iter()
-            .filter(|record| record.flags & 0x100 == 0)
-            .map(|record| (record.read_name.clone(), record))
-            .collect(),
-        |name: &String| string_hash_code(name),
-    );
-    let mut contigs = Vec::with_capacity(by_name.len());
-    for (_, reads) in &by_name {
-        contigs.push(parse_contig(reads, header, true)?);
+/// The partition Spark's `HashPartitioner` gives a key of this name: `Utils.nonNegativeMod`.
+pub fn hash_partition(name: &str, partitions: usize) -> usize {
+    string_hash_code(name).rem_euclid(partitions as i32) as usize
+}
+
+/// `filter(!isSecondaryAlignment).groupBy(getName)` over as many partitions as the reads came in,
+/// one partition after the other: the order `local[1]` runs the tasks in, so the first contig
+/// refused is the one GATK names.
+fn alignments_by_name(
+    records: &[BamRecord],
+    partitions: usize,
+) -> impl Iterator<Item = (String, Vec<&BamRecord>)> {
+    let mut shuffled = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    for record in records.iter().filter(|record| record.flags & 0x100 == 0) {
+        let partition = hash_partition(&record.read_name, partitions);
+        let pairs = shuffled.entry(partition).or_default();
+        pairs.push((record.read_name.clone(), record));
+    }
+    shuffled
+        .into_values()
+        .flat_map(|pairs| append_only_group(pairs, |name| string_hash_code(name)))
+}
+
+/// The tool's first job: the reads, in `partitions`, to the novel adjacencies.
+pub fn adjacencies(
+    records: &[BamRecord],
+    header: &SamHeader,
+    partitions: usize,
+) -> Result<Adjacencies, Failed> {
+    let mut contigs = Vec::new();
+    for (_, reads) in alignments_by_name(records, partitions) {
+        contigs.push(parse_contig(&reads, header, true)?);
     }
     let contigs: Vec<&Contig> = contigs
         .iter()
@@ -2360,6 +2378,25 @@ mod tests {
             ),
             (2, 3, 5, 0)
         );
+    }
+
+    #[test]
+    fn the_first_partition_names_the_contig_refused() {
+        // GATK 4.7.0.0 on two contigs with no primary line: `--bam-partition-size 1` over a file of
+        // 2,771 bytes stops in partition 83, which is dup's.
+        let records = ["dup", "cpxFour"].map(|name| BamRecord {
+            read_name: name.to_string(),
+            flags: 0x800,
+            ..BamRecord::default()
+        });
+        let refused = |partitions| {
+            adjacencies(&records, &SamHeader::default(), partitions)
+                .err()
+                .expect("no primary line")
+        };
+        assert_eq!(hash_partition("dup", 2771), 83);
+        assert_eq!(refused(2771), "no primary alignment for read dup");
+        assert_eq!(refused(1), "no primary alignment for read cpxFour");
     }
 
     #[test]

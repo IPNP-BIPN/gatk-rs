@@ -2249,6 +2249,8 @@ pub fn structural_variation_discovery_pipeline_spark(parser: &Parser) -> Outcome
         cnv_calls.as_deref(),
         &mut reference,
         true,
+        // The assemblies come from `parallelize`, taken here as one partition.
+        1,
     )?;
     Ok(None)
 }
@@ -2385,12 +2387,35 @@ fn spark_logs_warnings(parser: &Parser) -> bool {
     !matches!(level.to_uppercase().as_str(), "ERROR" | "FATAL" | "OFF")
 }
 
+/// The partitions Disq reads a BAM in, which every shuffle after it keeps. Any other input counts
+/// as one.
+fn bam_partitions(parser: &Parser) -> usize {
+    let inputs = arguments(parser, "input");
+    let bam = |path: &&String| path.to_ascii_lowercase().ends_with(".bam");
+    let Some(input) = inputs.first().filter(bam) else {
+        return 1;
+    };
+    let length = std::fs::metadata(input).map_or(0, |file| file.len());
+    let size = scalar(parser, "bam-partition-size").and_then(|text| text.parse::<i64>().ok());
+    let nio = flag(parser, "use-nio");
+    gatk_engine::reads::disq_path_splits(length as i64, size.unwrap_or(0) as i32, nio)
+        .len()
+        .max(1)
+}
+
 /// A task's failure in an assembly tool, whose contig alignments are a cached RDD: the block
 /// manager logs what stopped that one first, under the number the tool's RDDs have reached.
-fn assembly_task_failure(parser: &Parser, cached_rdd: u32, message: &str) -> Thrown {
-    if message.starts_with("no primary alignment for read") && spark_logs_warnings(parser) {
+fn assembly_task_failure(
+    parser: &Parser,
+    cached_rdd: u32,
+    partitions: usize,
+    message: &str,
+) -> Thrown {
+    let refused = message.strip_prefix("no primary alignment for read ");
+    if let Some(name) = refused.filter(|_| spark_logs_warnings(parser)) {
+        let partition = gatk_tools::sv_discovery::hash_partition(name, partitions);
         eprintln!(
-            "WARN  BlockManager - Putting block rdd_{cached_rdd}_0 failed due to exception org.broadinstitute.hellbender.exceptions.GATKException: {message}."
+            "WARN  BlockManager - Putting block rdd_{cached_rdd}_{partition} failed due to exception org.broadinstitute.hellbender.exceptions.GATKException: {message}."
         );
     }
     evidence_task_failure(message)
@@ -2399,8 +2424,8 @@ fn assembly_task_failure(parser: &Parser, cached_rdd: u32, message: &str) -> Thr
 /// `DiscoverVariantsFromContigAlignmentsSAMSpark.runTool`: the arguments, the external calls, the
 /// output's path and the sample, then [`gatk_tools::sv_discovery`] and the VCF.
 ///
-/// A BAM split over several partitions keeps every answer; what would change is only the order of
-/// records that sort equal, which this port takes from one partition.
+/// A BAM split over several partitions keeps every answer. The contigs are taken in GATK's order;
+/// the later shuffles run as one partition, which only orders records that sort equal.
 pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Outcome {
     use gatk_tools::sv_discovery;
     let tool = "DiscoverVariantsFromContigAlignmentsSAMSpark";
@@ -2445,7 +2470,7 @@ pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Ou
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
     let mut reference = SparkReference::open(&reference_path)?;
-    let adjacencies = sv_discovery::adjacencies(&records, &header)
+    let adjacencies = sv_discovery::adjacencies(&records, &header, bam_partitions(parser))
         .map_err(|message| evidence_task_failure(&message))?;
 
     check_sv_truth(parser, &header, |padding| {
@@ -2624,6 +2649,7 @@ pub fn sv_discover_from_local_assembly_contig_alignments_spark(parser: &Parser) 
         cnv_calls.as_deref(),
         &mut reference,
         flag(parser, "write-sam"),
+        bam_partitions(parser),
     )?;
     Ok(None)
 }
@@ -2640,11 +2666,13 @@ fn sv_assembly_interpretation(
     cnv_calls: Option<&[gatk_tools::sv_discovery::CnvCall]>,
     reference: &mut SparkReference,
     write_sam: bool,
+    partitions: usize,
 ) -> Result<(), Thrown> {
     use gatk_tools::sv_discovery::assembly;
-    let in_task = |message: String| assembly_task_failure(parser, 23, &message);
+    let in_task = |message: String| assembly_task_failure(parser, 23, partitions, &message);
 
-    let classified = assembly::preprocess(records, header, canonical).map_err(in_task)?;
+    let classified =
+        assembly::preprocess(records, header, canonical, partitions).map_err(in_task)?;
 
     // `extractSimpleVariants`.
     let simple_calls = assembly::simple_calls(&classified, header, reference).map_err(in_task)?;
@@ -2669,8 +2697,9 @@ fn sv_assembly_interpretation(
     let one_segment =
         assembly::zero_or_one_segment_variants(&complex, reference).map_err(in_task)?;
     let from_segments = assembly::multi_segment_variants(&complex, reference).map_err(in_task)?;
-    let pairs = assembly::pair_iteration_adjacencies(&complex, records, header, canonical)
-        .map_err(in_task)?;
+    let pairs =
+        assembly::pair_iteration_adjacencies(&complex, records, header, canonical, partitions)
+            .map_err(in_task)?;
     check_sv_truth(parser, header, |padding| {
         pairs.check_padded_breakpoints(padding)
     })?;
@@ -2754,14 +2783,14 @@ pub(crate) fn sv_discovery_with_complex(
     })?;
     let reference = &mut SparkReference::open(&reference)?;
 
-    let classified = assembly::preprocess(records, header, canonical).map_err(failed)?;
+    let classified = assembly::preprocess(records, header, canonical, 1).map_err(failed)?;
     let mut variants = assembly::simple_calls(&classified, header, reference)
         .and_then(|calls| calls.variants(header, cnv_calls.as_deref()))
         .map_err(failed)?;
     let complex = assembly::complex_calls(&classified, header, reference).map_err(failed)?;
     variants.extend(assembly::zero_or_one_segment_variants(&complex, reference).map_err(failed)?);
     let from_segments = assembly::multi_segment_variants(&complex, reference).map_err(failed)?;
-    let from_pairs = assembly::pair_iteration_adjacencies(&complex, records, header, canonical)
+    let from_pairs = assembly::pair_iteration_adjacencies(&complex, records, header, canonical, 1)
         .and_then(|pairs| {
             assembly::pair_iteration_variants(
                 &pairs,
@@ -2879,15 +2908,17 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
     let mut reference = SparkReference::open(&reference_path)?;
-    let in_task = |message: String| assembly_task_failure(parser, 32, &message);
+    let partitions = bam_partitions(parser);
+    let in_task = |message: String| assembly_task_failure(parser, 32, partitions, &message);
 
     let complex = assembly::complex_calls_from_variants(variants).map_err(in_task)?;
     let one_segment =
         assembly::zero_or_one_segment_variants(&complex, &mut reference).map_err(in_task)?;
     let from_segments =
         assembly::multi_segment_variants(&complex, &mut reference).map_err(in_task)?;
-    let pairs = assembly::pair_iteration_adjacencies(&complex, &records, &header, &canonical)
-        .map_err(in_task)?;
+    let pairs =
+        assembly::pair_iteration_adjacencies(&complex, &records, &header, &canonical, partitions)
+            .map_err(in_task)?;
     // The pairs go through the same interpreter as the discovery's, truth and all.
     check_sv_truth(parser, &header, |padding| {
         pairs.check_padded_breakpoints(padding)
