@@ -157,8 +157,9 @@ def count_masks(found, result):
 PAST_THE_INTERPRETER = True
 PORT_WITH_R = "gatk-rs-port-with-r:4.7.0.0"
 BROAD = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["oracle_with_r"]
-# The images a replayed command may name in `image` for its reference. "gomp" is the pinned one with
-# libgomp1 (tools/coverage/oracle-gomp), without which GKL's AVX code and MUMmer do not load. Only a
+# The images a replayed command may name in `image`. "gomp" is the pinned one with libgomp1
+# (tools/coverage/oracle-gomp), without which GKL's AVX code and MUMmer do not load, and with GATK's
+# own MUMmer on the path for the port, which GATK does not look at. Only a
 # command that names one of those runs there: FASTEST_AVAILABLE takes another implementation in it,
 # so no golden comes from it. "broad" is the Broad's, for a test of a tool whose array stops at the
 # interpreter it lacks in the pinned one.
@@ -1567,7 +1568,9 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool, image)} {tool} {cli}"
     in_broad = in_the_broads_image(tool, image)
-    broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
+    # MUMmer's programs, which the port looks for on the path, are in the "gomp" image alone.
+    plain = NAMED_IMAGES["gomp"] if image == "gomp" else IMAGE
+    broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else plain, command]
     if in_broad:
         broad = [
             "-v", f"{port_glibc(workdir)}:/work/glibc:ro",

@@ -14473,10 +14473,7 @@ pub fn compare_references(parser: &Parser) -> Outcome {
     if base_comparison == "FULL_ALIGNMENT"
         && pair.analysis.contains(&compare::Status::DifferInSequence)
     {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--base-comparison FULL_ALIGNMENT runs the MUMmer aligner GATK carries in its jar, which this port does not carry. This message is the port's own and not GATK's.",
-        ));
+        align_references(parser, &paths, pair, &table, &references, &best)?;
     }
     // `runFindSNPS` writes its table only when the pair differs in sequence.
     if base_comparison == "FIND_SNPS_ONLY"
@@ -14503,6 +14500,93 @@ pub fn compare_references(parser: &Parser) -> Outcome {
         write_file(&file.to_string_lossy(), text.as_bytes())?;
     }
     Ok(None)
+}
+
+/// `CompareReferences.runFullAlignment`: MUMmer over each sequence the two references hold under one
+/// name and two MD5s, and what it finds as one VCF.
+fn align_references(
+    parser: &Parser,
+    paths: &[String],
+    pair: &gatk_tools::compare_references::Pair,
+    table: &gatk_tools::compare_references::Table,
+    references: &[gatk_tools::compare_references::Reference],
+    dictionary: &SamHeader,
+) -> Result<(), Thrown> {
+    use gatk_tools::compare_references as compare;
+
+    let failed = |error: String| Thrown::non_user(PORT_FAILURE, error);
+    let mut snps = String::new();
+    for name in compare::alignment_candidates(table, references) {
+        let directory = interpreter_tools_runner::ScriptDirectory::under(
+            &interpreter_tools_runner::java_tmp_dir(parser),
+            "nucmerTempDir",
+        )?;
+        let mut fastas = Vec::new();
+        for (path, reference) in paths.iter().zip(references) {
+            // `ReferenceDataSource.of(path, true)`: each base as the file has it.
+            let length = reference
+                .sequences
+                .iter()
+                .find(|sequence| sequence.name == name)
+                .map_or(0, |sequence| sequence.length);
+            let bases = gatk_engine::reference::open_fasta(std::path::Path::new(path))
+                .and_then(|mut fasta| {
+                    let bases = fasta.query(&name, 1, length);
+                    bases.map_err(|error| error.message())
+                })
+                .map_err(Thrown::user)?;
+            let mut text = format!(">{name}\n").into_bytes();
+            for line in bases.chunks(80) {
+                text.extend_from_slice(line);
+                text.push(b'\n');
+            }
+            let fasta = directory.0.join(format!("{}.fasta", fastas.len() + 1));
+            std::fs::write(&fasta, text).map_err(|error| failed(error.to_string()))?;
+            fastas.push(fasta);
+        }
+        snps.push_str(&interpreter_tools_runner::mummer_snps(
+            &fastas[0],
+            &fastas[1],
+            &directory.0,
+        )?);
+    }
+
+    // The padding base comes from a source that upper-cases and makes an ambiguity code an `N`.
+    let mut fasta = gatk_engine::reference::open_fasta(std::path::Path::new(&paths[0]))
+        .map_err(Thrown::user)?;
+    let (records, failure) = compare::snps_to_records(&snps, |contig, position| {
+        fasta
+            .query(contig, position, position)
+            .map(|bases| {
+                let bases = bases.to_ascii_uppercase();
+                let known = |base: &u8| {
+                    if b"ACGT".contains(base) {
+                        *base as char
+                    } else {
+                        'N'
+                    }
+                };
+                bases.iter().map(known).collect()
+            })
+            .map_err(|error| compare::SnpsError {
+                java_class: "org.broadinstitute.hellbender.exceptions.UserException",
+                message: error.message(),
+            })
+    });
+    let mut header = htsjdk_vcf::header::VcfHeader::new();
+    header.lines = contig_lines(&dictionary.sequences);
+    let text = write_vcf_honouring_lenient(parser, &header, &records)?;
+    let directory = argument(parser, "base-comparison-output").unwrap_or_default();
+    let output =
+        std::path::Path::new(&directory).join(format!("{}_{}.vcf", pair.first, pair.second));
+    write_variant_output(parser, &output.to_string_lossy(), &text)?;
+    match failure {
+        None => Ok(()),
+        Some(error) if error.java_class.ends_with(".UserException") => {
+            Err(Thrown::user(error.message))
+        }
+        Some(error) => Err(Thrown::non_user(error.java_class, error.message)),
+    }
 }
 
 /// Each reference as the table reads it: the file's NAME as the column, and its `.dict`.

@@ -13,3 +13,9 @@ RUN for attempt in 1 2 3; do \
     done \
  && ldconfig -p | grep -q libgomp.so.1 \
  && rm -rf /var/lib/apt/lists/*
+# MUMmer 4.0.0rc1 as GATK bundles it, on the path for the port: GATK unpacks its own from the jar.
+RUN cd /tmp \
+ && unzip -q "$GATK_JAR" 'org/broadinstitute/hellbender/utils/alignment/MUMmer-4.0.0rc1_linux_x64_64.zip' \
+ && unzip -q org/broadinstitute/hellbender/utils/alignment/MUMmer-4.0.0rc1_linux_x64_64.zip nucmer delta-filter show-snps -d /usr/local/bin \
+ && chmod 755 /usr/local/bin/nucmer /usr/local/bin/delta-filter /usr/local/bin/show-snps \
+ && rm -r org && nucmer --version

@@ -270,3 +270,53 @@ fn a_names_md5s_come_out_in_the_hash_sets_order() {
          \t2e46001c07f539e7af723bd52446f3f7\treference.fasta\t\n"
     );
 }
+
+/// `convertSnpsFileToVCF` on GATK's `testFullAlignmentMode[5]`: the table is what the bundled
+/// MUMmer 4.0.0rc1 writes for hg19mini.fasta against hg19mini_manySNPsINDELs.fasta, the records
+/// are the test's expected VCF. A padding base asked for anywhere else than at a record fails.
+#[test]
+fn mummers_table_becomes_the_references_records() {
+    use gatk_tools::compare_references::snps_to_records;
+    let golden = corpus::read_golden(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/compare_references_mummer.txt.gz"),
+    );
+    let of = |kind: &str| -> Vec<String> {
+        let rows = golden.lines().filter_map(|line| line.strip_prefix(kind));
+        rows.map(str::to_string).collect()
+    };
+    let expected = of("vcf\t");
+    let (records, failure) = snps_to_records(&of("snps\t").join("\n"), |contig, position| {
+        let at = format!("{contig}\t{position}\t.\t");
+        let row = expected.iter().find_map(|row| row.strip_prefix(&at));
+        Ok(row.expect("a record there")[..1].to_string())
+    });
+    assert_eq!(failure, None);
+    let written: Vec<String> = records
+        .iter()
+        .map(|record| {
+            let [reference, alt] = [0, 1].map(|at| record.alleles[at].display_string());
+            let (contig, start) = (&record.contig, record.start);
+            format!("{contig}\t{start}\t.\t{reference}\t{alt}\t.\t.\t.")
+        })
+        .collect();
+    assert_eq!(written, expected);
+}
+
+/// The Java arithmetic at its edges: an insertion after the first base has no base before it, and
+/// what was made before the failure is kept.
+#[test]
+fn an_insertion_after_the_first_base_is_refused() {
+    use gatk_tools::compare_references::snps_to_records;
+    let row = |position: i64, reference: &str, alt: &str| {
+        format!("{position}\t{reference}\t{alt}{}\n", "\t1".repeat(11))
+    };
+    let table = row(5, "A", "g") + &row(1, ".", "T");
+    let (records, failure) = snps_to_records(&table, |_, _| Ok("A".to_string()));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].alleles[1].display_string(), "G");
+    assert_eq!(
+        failure.expect("a refusal").message,
+        "Invalid interval. Contig:1 start:0 end:0"
+    );
+}

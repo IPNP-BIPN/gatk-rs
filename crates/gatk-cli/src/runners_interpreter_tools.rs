@@ -75,6 +75,66 @@ fn on_the_path(executable: &str) -> bool {
     })
 }
 
+/// `MummerExecutor.executeMummer`: the differences of two FASTAs of one sequence, as the table
+/// `show-snps` writes. GATK unpacks MUMmer 4.0.0rc1 from its jar; here the three programs are
+/// optional and looked for on the path, as `Rscript` is.
+pub(super) fn mummer_snps(
+    first: &std::path::Path,
+    second: &std::path::Path,
+    directory: &std::path::Path,
+) -> Result<String, Thrown> {
+    const PROGRAMS: [&str; 3] = ["nucmer", "delta-filter", "show-snps"];
+    let missing: Vec<&str> = PROGRAMS
+        .into_iter()
+        .filter(|program| !on_the_path(program))
+        .collect();
+    if !missing.is_empty() {
+        return Err(Thrown::user(format!(
+            "Unable to run MUMmer aligner: {} not found on the environment ${{PATH}}\n\
+             MUMmer 4 is optional: --base-comparison FULL_ALIGNMENT needs its nucmer, delta-filter \
+             and show-snps (conda install -c bioconda mummer4, or brew install mummer).",
+            missing.join(", ")
+        )));
+    }
+    let run = |program: &str, arguments: &[&std::ffi::OsStr]| {
+        let output = std::process::Command::new(program)
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| {
+                Thrown::non_user(GATK_EXCEPTION, format!("Unable to run {program}: {error}"))
+            })?;
+        if !output.status.success() {
+            return Err(Thrown::user(format!(
+                "Error running {program}. Exit with code {}\n{}",
+                output.status.code().unwrap_or(-1),
+                captured(&output.stderr).trim()
+            )));
+        }
+        Ok(output.stdout)
+    };
+    let delta = directory.join("deltaFile");
+    run(
+        PROGRAMS[0],
+        &[
+            "--mum".as_ref(),
+            "-p".as_ref(),
+            delta.as_ref(),
+            first.as_ref(),
+            second.as_ref(),
+        ],
+    )?;
+    let filtered = directory.join("filtered.delta");
+    let kept = run(
+        PROGRAMS[1],
+        &["-1".as_ref(), directory.join("deltaFile.delta").as_ref()],
+    )?;
+    std::fs::write(&filtered, kept)
+        .map_err(|error| Thrown::non_user(GATK_EXCEPTION, error.to_string()))?;
+    let table = run(PROGRAMS[2], &["-rlTH".as_ref(), filtered.as_ref()])?;
+    Ok(String::from_utf8_lossy(&table).into_owned())
+}
+
 /// `ScriptExecutor.executableMissing`, or the port's limit where the executable exists.
 fn stop_at(executable: &str, what_is_not_ported: &str) -> Thrown {
     if on_the_path(executable) {
@@ -563,7 +623,7 @@ impl Drop for TempFile {
 }
 
 /// `java.io.tmpdir`, which `--tmp-dir` sets.
-fn java_tmp_dir(parser: &Parser) -> String {
+pub(super) fn java_tmp_dir(parser: &Parser) -> String {
     match argument(parser, "tmp-dir") {
         Some(dir) => std::path::absolute(&dir).map_or(dir, |path| path.display().to_string()),
         None => "/tmp".to_string(),
