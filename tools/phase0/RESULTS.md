@@ -62,5 +62,8 @@ All agree at the 7 digits of `--pdhmm-results-file`, and the VCFs (249 records) 
 | GATK, GKL at SCALAR | 208 | 1.1e-13 |
 | the port | 212 | 1.1e-13 |
 
-So GATK's default answers otherwise with libgomp and AVX than without, in the last digits, and with the AVX level. No VCF
+One more line of FASTEST_AVAILABLE is not a last digit: a BQD candidate reads `n1=58 ... Ph(E)=1862.73` where the Java kernel
+has `n1=57 ... Ph(E)=1841.70`. A comparison near a tie went the other way; the call did not change here, and another could.
+
+So GATK's default answers otherwise with libgomp and AVX than without, and with the AVX level. No VCF
 measured here shows it. A CPU without AVX was not run: GKL loads without checking, and SCALAR stands for it (deduced).
