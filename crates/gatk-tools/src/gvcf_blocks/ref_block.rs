@@ -88,6 +88,14 @@ impl RefBlock {
     /// The block of a GVCF's line. `None` for a line that has to be decoded to tell what it holds;
     /// decoding any other refuses nothing.
     ///
+    /// The columns after the contig are compared as text and not split first, so a line of another
+    /// shape is left at the first byte that differs. What the text fixes is what the record would say:
+    ///
+    /// - `<NON_REF>` as the only ALT is `ReblockGVCF.isHomRefBlock`'s test;
+    /// - `:0,` is the first PL, the one the combiner's `isHomRef` looks at. It is also the smallest,
+    ///   which leaves the block's GQ to be the smaller of the other two;
+    /// - `.` as ID, QUAL and FILTER are what the written block shows of its first record.
+    ///
     /// `contig` is the name of the last block read, which this one shares when it is on the same
     /// contig, as all but a few are.
     pub fn of_line(line: &str, contig: &mut Arc<str>) -> Option<RefBlock> {
@@ -95,11 +103,13 @@ impl RefBlock {
         let (name, rest) = line.split_once('\t')?;
         let (start, rest) = leading_number(rest)?;
         let rest = rest.strip_prefix("\t.\t")?;
+        // The test of the base is on the next line: a letter of these five is one byte long.
         let base = *rest.as_bytes().first()?;
         let rest = rest.strip_prefix(['A', 'C', 'G', 'T', 'N'])?;
         // ALT, QUAL, FILTER and INFO.
         let (stop, rest) = leading_number(rest.strip_prefix("\t<NON_REF>\t.\t.\tEND=")?)?;
-        // FORMAT and the only sample, field by field.
+        // FORMAT and the only sample, field by field. `rest` ends up empty only when no other sample
+        // and no further field follows.
         let (dp, rest) = leading_number(rest.strip_prefix("\tGT:DP:GQ:MIN_DP:PL\t0/0:")?)?;
         let (gq, rest) = leading_number(rest.strip_prefix(':')?)?;
         let (_, rest) = leading_number(rest.strip_prefix(':')?)?;
@@ -109,6 +119,7 @@ impl RefBlock {
         if !rest.is_empty() || name.is_empty() || stop < start {
             return None;
         }
+        // The name is copied when the contig changes. `clone` below only counts one more holder.
         if **contig != *name {
             *contig = Arc::from(name);
         }
@@ -183,6 +194,9 @@ impl GvcfLine {
     }
 
     /// [`move_start`] of its record.
+    ///
+    /// The record's alleles and its genotype's are replaced by the reference base of the new start. A
+    /// block keeps that base once, and its `0/0` follows it.
     pub(super) fn move_start(&mut self, new_start: i64, reference: &mut dyn ReferenceBase) {
         match self {
             GvcfLine::Block(block) => {
@@ -193,7 +207,8 @@ impl GvcfLine {
         }
     }
 
-    /// `builder.attribute(END_KEY, ..)` and `builder.stop(..)`.
+    /// `builder.attribute(END_KEY, ..)` and `builder.stop(..)`. A record says its end twice, and the
+    /// block that takes it in reads the attribute; a line's values have the one `stop`.
     pub(super) fn move_end(&mut self, new_stop: i64) {
         match self {
             GvcfLine::Block(block) => block.stop = new_stop,
@@ -224,6 +239,16 @@ impl BlockCombiner {
     ///
     /// A block dropped so leaves the mark of that variant alone, hence the order of the two tests. A
     /// line without PLs is no [`RefBlock`], so there is nothing here for the inner `if`.
+    ///
+    /// Before that comes `submit`'s own first step, which holds for a dropped block as well: the open
+    /// block is written as soon as a record that does not touch it arrives.
+    ///
+    /// ```java
+    /// if (currentBlock != null && !currentBlock.isContiguous(vc)) {
+    ///     // we've made a non-contiguous step (across interval, onto another chr), so finalize
+    ///     emitCurrentBlock();
+    /// }
+    /// ```
     pub(super) fn submit_block(&mut self, next: &RefBlock) -> Result<(), EngineError> {
         if (self.current_block.as_ref())
             .is_some_and(|block| !block.is_next_to(&next.contig, next.start, next.stop))
