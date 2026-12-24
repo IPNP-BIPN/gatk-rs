@@ -295,7 +295,10 @@
         "`AlignedAssemblyOrExcuse` writes them to the `--breakpoint-intervals` file. On",
         "`StructuralVariationDiscoveryPipelineSparkIntegrationTest#testSVDiscoverPipelineRunnableLocal`,",
         "x86-64, 2026-12-22, GATK wrote `produced 7 contigs in 1 secs.` and the port `in 0 secs.`: nothing",
-        "else differed, and the count of contigs is still compared."
+        "else differed, and the count of contigs is still compared. An assembly that short reads 0 twice",
+        "on one machine, so its witness gives the second run a sliver of a CPU, and both JVMs four",
+        "processors to count: under emulation the test's two assemblies took 0 and 0 seconds with 4 CPUs,",
+        "1 and 1 with 0.4, 3 and 2 with 0.2, and nothing else moved."
       ],
       "witness": [
         {
@@ -327,7 +330,15 @@
         {
           "tool": "FindBreakpointEvidenceSpark",
           "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal",
-          "index": 0
+          "index": 0,
+          "cpus": [
+            4,
+            0.05
+          ],
+          "java_options": [
+            "-XX:ActiveProcessorCount=4",
+            "-XX:ActiveProcessorCount=4"
+          ]
         }
       ]
     },
