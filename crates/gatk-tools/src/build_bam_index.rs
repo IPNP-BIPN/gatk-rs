@@ -106,17 +106,24 @@ impl Indexer {
             .ok()
     }
 
+    /// What `processAlignment` says of a read it has just refused, with the cause where that is a
+    /// read of another reference than the one it has come to.
+    pub fn refusal(&self, record: &BamRecord, names: &[String]) -> String {
+        let read = htsjdk_bam::text::sam_string(record, names);
+        let mut refusal = format!("Exception creating BAM index for record {read}");
+        if record.reference_index < self.reference {
+            refusal += &format!(
+                "\nCaused by: htsjdk.samtools.SAMException: Unexpected reference {} when \
+                 constructing index for {} for record {read}",
+                record.reference_index, self.reference
+            );
+        }
+        refusal
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.indexer.finish()
     }
-}
-
-/// What `BAMIndexer.processAlignment` says of a read it refuses.
-pub fn not_indexed(record: &BamRecord, names: &[String]) -> String {
-    format!(
-        "Exception creating BAM index for record {}",
-        htsjdk_bam::text::sam_string(record, names)
-    )
 }
 
 /// `FileExtensions.BAI_INDEX`.
@@ -253,7 +260,7 @@ fn index_reads(
             Chunk { start, end },
         );
         if indexed.is_none() {
-            let message = not_indexed(&whole()?, &names);
+            let message = indexer.refusal(&whole()?, &names);
             refusal = Some(IndexError::Read("htsjdk.samtools.SAMException", message));
         }
     }

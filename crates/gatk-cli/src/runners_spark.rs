@@ -7553,8 +7553,7 @@ fn write_bam_parts(
                             .map_err(|error| failed(&format!("{output}.sbi"), error))?;
                     }
                     if let (Some(indexer), Some((read, chunk))) = (&mut indexer, last.take()) {
-                        index_read(indexer, header, read, chunk)
-                            .map_err(|error| failed(&format!("{output}.bai"), error))?;
+                        index_read(indexer, header, read, chunk)?;
                     }
                     stream.write_all(encoded).map_err(io)?;
                     if indexing {
@@ -7576,8 +7575,7 @@ fn write_bam_parts(
                     end: length << 16,
                     ..chunk
                 };
-                index_read(indexer, header, read, chunk)
-                    .map_err(|error| failed(&format!("{output}.bai"), error))?;
+                index_read(indexer, header, read, chunk)?;
             }
         }
         if let Some(Err(_)) = parts.peek() {
@@ -7675,13 +7673,13 @@ fn write_disq_cram(
     })
 }
 
-/// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back, with its refusal.
+/// `BAMIndexer.processAlignment` for a read as it is written, whose refusal fails the job.
 fn index_read(
     indexer: &mut gatk_tools::build_bam_index::Indexer,
     header: &SamHeader,
     read: Written,
     chunk: htsjdk_bam::index::Chunk,
-) -> Result<(), String> {
+) -> Result<(), Thrown> {
     let (reference_index, start, end, unmapped) = match &read {
         Written::Given(read) => (
             read.reference_index,
@@ -7695,7 +7693,10 @@ fn index_read(
         .process(reference_index, (start, end), unmapped, chunk)
         .ok_or_else(|| {
             let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
-            gatk_tools::build_bam_index::not_indexed(&read.into_record(), &names)
+            let refusal = indexer.refusal(&read.into_record(), &names);
+            write_job(evidence_task_failure(&format!(
+                "htsjdk.samtools.SAMException: {refusal}"
+            )))
         })
 }
 

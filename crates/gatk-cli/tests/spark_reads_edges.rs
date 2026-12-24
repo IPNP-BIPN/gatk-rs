@@ -1296,8 +1296,10 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
     let back = format!("{HEADER}{}{}", read("chr2", 500), read("chr1", 1000));
     let (status, stderr, _) = run("references", &back, &args);
     assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.contains(WRITING), "{stderr}");
     let refusal = "Exception creating BAM index for record a";
-    assert!(stderr.contains(refusal), "{stderr}");
+    let cause = "\nCaused by: htsjdk.samtools.SAMException: Unexpected reference 0 when \
+                 constructing index for 1 for record a";
     let positions = format!("{HEADER}{}{}", read("chr1", 1200), read("chr1", 1000));
     let (status, stderr, _) = run("positions", &positions, &args);
     assert_eq!(status, 0, "{stderr}");
@@ -1329,12 +1331,9 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
             let _ = std::fs::remove_file(&index);
             let _ = std::fs::remove_file(index.with_extension("bai"));
             assert_eq!(status, expected, "{}: {stderr}", args[0]);
-            assert_eq!(
-                stderr.contains(refusal),
-                expected == 3,
-                "{}: {stderr}",
-                args[0]
-            );
+            for words in [refusal, cause] {
+                assert_eq!(stderr.contains(words), expected == 3, "{args:?}: {stderr}");
+            }
         }
     }
     let _ = std::fs::remove_file(&bam);
