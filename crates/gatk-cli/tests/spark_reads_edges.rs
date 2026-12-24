@@ -605,6 +605,31 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
     }
 }
 
+/// A walk by region takes its reads in as its loci come: one that cannot be read is met after the
+/// loci before it, and ends nothing that an earlier read ended.
+#[test]
+fn the_first_of_two_damaged_reads_ends_a_walk_by_region() {
+    let read = |start, cigar| matching(start, cigar, 10, "RG:Z:g1")[SHORT.len()..].to_string();
+    let good: String = (200..500).step_by(50).map(|at| read(at, "10M")).collect();
+    let sam = SHORT.to_string() + &read(120, "2D10M") + &good + &read(550, "10M");
+    // A mate beyond the dictionary: the index still leads to the read.
+    let beyond = |read: &mut BamRecord| {
+        if read.alignment_start == 550 {
+            read.mate_reference_index = 7;
+        }
+    };
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let args = format!(
+            "{tool} -I {{in}} -R {{ref}} -O {{vcf}} --disable-tool-default-read-filters true"
+        );
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run_bam("far", &sam, beyond, &args);
+        assert_eq!(status, 2, "{tool}: {stderr}");
+        let said = "Read a chr1:120-131 is malformed: read starts with deletion.";
+        assert!(stderr.contains(said), "{tool}: {stderr}");
+    }
+}
+
 /// A record of a contig that the header's dictionary lacks is no user error, whoever reads it.
 #[test]
 fn a_record_beyond_the_dictionary_is_an_illegal_argument() {

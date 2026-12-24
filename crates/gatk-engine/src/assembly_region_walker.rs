@@ -515,6 +515,8 @@ struct Gated<'r> {
     held_back: Option<Vec<BamRecord>>,
     /// The starts of the last two reads handed out.
     last: [Option<i32>; 2],
+    /// Whether the tool has a downsampler at all: [`needs_downsampler`].
+    downsamples: bool,
 }
 
 enum Pulled {
@@ -571,6 +573,10 @@ impl Gated<'_> {
                         .expect("just peeked")
                         .expect("just peeked"),
                 );
+            }
+            if self.downsamples && matches!(self.input.peek(), Some(Err(_))) {
+                // The downsampler hands out nothing of a batch it has not seen the end of.
+                continue;
             }
             if stop_at_draws {
                 // Whether a batch draws is its reads' doing, not the generator's.
@@ -636,6 +642,8 @@ struct ShardWalk<'a, 'r> {
     order: Rc<std::cell::Cell<((i32, i32), bool)>>,
     /// Every read is in a window.
     read: bool,
+    /// What the stream was refused, while a window of the loci before it is out.
+    failed: Option<String>,
     /// The windows handed out and not taken back.
     out: usize,
     /// `None` once the last window is back.
@@ -787,11 +795,13 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
                 out: Default::default(),
                 held_back: None,
                 last: [None, None],
+                downsamples: needs_downsampler(args),
             },
             gathered: Vec::new(),
             carried: 0,
             order,
             read: false,
+            failed: None,
             out: 0,
             cutter: Some(RegionCutter::new(shard, args, header)),
             covered_after: Default::default(),
@@ -809,6 +819,9 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         if self.read {
             return Ok(Step::Done);
         }
+        if let Some(error) = self.failed.take() {
+            return Err(WalkerError::Reads(error));
+        }
         // Past the last locus, the reads left are the padding's, and those over that locus.
         let (mut loci, (first, mut last)) = match self.windows.front_mut() {
             Some((loci, bounds)) => (std::mem::take(loci), *bounds),
@@ -818,12 +831,34 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             match (self.stream).pull(last, downsampler, random, stop_at_draws) {
                 Pulled::Read(read) => self.gathered.push(read),
                 Pulled::Beyond => break None,
-                Pulled::Failed(error) => return Err(WalkerError::Reads(error)),
+                Pulled::Failed(error) => {
+                    self.failed = Some(error);
+                    break None;
+                }
                 Pulled::Draws(start) => break Some(start),
             }
         };
         if self.order.get().1 {
             return Err(WalkerError::Unsorted);
+        }
+        if let Some(error) = self.failed.take() {
+            // The loci before the read whose taking in has the refused one read are walked first:
+            // the last handed out, or the one before it, as for the draws of a downsampler.
+            // shortcut: where that read is in the window before, that one was walked to its end.
+            let from = self.stream.last[usize::from(!self.stream.downsamples)];
+            let Some(from) = from.filter(|from| *from > first) else {
+                return Err(WalkerError::Reads(error));
+            };
+            self.failed = Some(error);
+            loci.retain(|interval| interval.start < from);
+            for interval in &mut loci {
+                interval.end = interval.end.min(from - 1);
+            }
+            let taken_in = (self.gathered.iter())
+                .take_while(|read| read_utils::start(read) < from)
+                .count();
+            self.gathered.truncate(taken_in);
+            last = from - 1;
         }
         match draws {
             // A batch that draws ends the window before its start: its reads are needed only
@@ -851,6 +886,7 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
                 }
                 return Ok(Step::Draws);
             }
+            None if self.failed.is_some() => {}
             None => self.read = self.windows.pop_front().is_none(),
         }
         let next = (self.windows.front().map(|window| window.1 .0))
