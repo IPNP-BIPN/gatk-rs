@@ -37,6 +37,7 @@ use std::fmt::Write;
 
 use gatk_annotation::pedigree::{genotype_type, GenotypeType};
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::genotypes_context::GenotypeError;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
 use crate::remove_nearby_indels::{variant_type, VariantType};
@@ -54,28 +55,24 @@ pub struct Arguments {
     pub error_if_missing_data: bool,
 }
 
-impl Arguments {
-    /// Whether a column looks at a record's genotypes, whose count alone needs no parse.
-    pub fn read_genotypes(&self) -> bool {
-        const COUNTS: [&str; 7] = [
-            "HET",
-            "HOM-REF",
-            "HOM-VAR",
-            "NO-CALL",
-            "VAR",
-            "NCALLED",
-            "SAMPLE_NAME",
-        ];
-        !(self.genotype_fields.is_empty() && self.allele_specific_genotype_fields.is_empty())
-            || self.fields.iter().any(|name| COUNTS.contains(&&**name))
-    }
-}
+/// The site columns that look at a record's genotypes; `NSAMPLES`, their count, needs no parse.
+const OVER_GENOTYPES: [&str; 7] = [
+    "HET",
+    "HOM-REF",
+    "HOM-VAR",
+    "NO-CALL",
+    "VAR",
+    "NCALLED",
+    "SAMPLE_NAME",
+];
 
 /// Why a record produces no rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// `--error-if-missing-data` on a field the record lacks.
     Missing { field: String },
+    /// A genotype block that does not parse, met by the first column that looks into it.
+    Genotypes(GenotypeError),
     /// A `NullPointerException`, by the message the JVM gives it.
     NullPointer(&'static str),
 }
@@ -154,7 +151,12 @@ pub fn extract_fields(
             add_list(rows, alternates.len(), |out, i| {
                 push_allele(out, &alternates[i])
             });
-        } else if getter(rows, vc, field)? {
+            continue;
+        }
+        if OVER_GENOTYPES.contains(&field.as_str()) {
+            vc.genotypes.try_get().map_err(Refusal::Genotypes)?;
+        }
+        if getter(rows, vc, field)? {
         } else if let Some(value) = attribute(vc, field) {
             add_value(rows, value);
         } else if let Some(prefix) = field.strip_suffix('*') {
@@ -194,7 +196,8 @@ pub fn extract_fields(
     if samples.is_empty() {
         return Ok(());
     }
-    let genotypes: &[Genotype] = &vc.genotypes;
+    // Only here: a field missing above is reported with the genotypes still as the file wrote them.
+    let genotypes: &[Genotype] = vc.genotypes.try_get().map_err(Refusal::Genotypes)?;
     for genotype in samples.iter().map(|sample| &genotypes[*sample]) {
         for field in &arguments.genotype_fields {
             if !add_genotype_field(rows, genotype, field) {

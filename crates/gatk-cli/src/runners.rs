@@ -18902,9 +18902,6 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         if !table_arguments.show_filtered && record.is_filtered() {
             return Ok(());
         }
-        if table_arguments.read_genotypes() {
-            (record.genotypes.try_get()).map_err(|error| unread_genotypes(record, error))?;
-        }
         emitted += 1;
         gatk_tools::variants_to_table::extract_fields(
             record,
@@ -18926,6 +18923,7 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
                 };
                 Thrown::user(format!("Missing field {field} in vc Unknown at {record}"))
             }
+            Refusal::Genotypes(error) => unread_genotypes(record, error),
             Refusal::NullPointer(message) => {
                 Thrown::non_user("java.lang.NullPointerException", message)
             }
