@@ -23499,7 +23499,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             let read = to_bcf.then(|| bridged.clone());
             let mut subset =
                 gatk_tools::select_variants::into_subset(bridged, &selection, &subset_arguments)
-                    .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+                    .map_err(split_refusal)?;
             let subset_happened = read.is_some_and(|read| read != subset);
             // The no-calls come before what is asked of the subset, their counts with them.
             let set_no_calls = output_arguments.set_filtered_genotypes_to_no_call;

@@ -285,6 +285,28 @@ fn a_walker_refuses_a_record_that_is_no_interval() {
     }
 }
 
+/// `trimAlleles` cuts the REF of a symbolic deletion down to its first base, and the record keeps
+/// an `END` that is no longer its own.
+#[test]
+fn a_subset_whose_end_no_longer_fits_is_refused() {
+    let input = vcf("trimmed-end", &[]);
+    let record = "chr1\t100\t.\tACG\t<DEL>\t50\t.\tEND=200\tGT\t0/1\t0/0\n";
+    let text = HEADER.replace("\tA\n", "\tA\tB\n") + record;
+    std::fs::write(&input, text).expect("the input");
+    let output = format!("{input}.out.vcf");
+    let (status, stderr) = run(&line(
+        "SelectVariants",
+        "-V",
+        &input,
+        &["-sn", "A", "-O", &output],
+    ));
+    assert_eq!(status, 3, "{stderr}");
+    let expected = "htsjdk.tribble.TribbleException: Badly formed variant context at location \
+                    chr1:100; getEnd() was 100 but this VariantContext contains an END key with \
+                    value 200";
+    assert!(stderr.contains(expected), "{stderr}");
+}
+
 /// Genotypes are read where a tool asks for them, and `split` drops the empty names at the end.
 #[test]
 fn a_record_no_tool_looks_into_is_counted() {
