@@ -37,6 +37,7 @@ fn limitation(what: String) -> Thrown {
     Thrown::non_user(PORT_LIMITATION, what)
 }
 
+#[derive(Clone)]
 struct Entry {
     contig: String,
     size: i64,
@@ -160,6 +161,11 @@ impl ReferenceSequences {
         let mut stream = BgzfReader::new(open()?);
         let mut names = Vec::new();
         for (at, entry) in entries.iter().enumerate() {
+            // `(int) entry.getSize()`.
+            let entry = &Entry {
+                size: i64::from(entry.size as i32),
+                ..entry.clone()
+            };
             let unloaded = || {
                 format!(
                     "Unable to load {}(1, {}) from {}",
@@ -549,17 +555,22 @@ fn whole_sequence(
     each: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Thrown> {
     let (length, bases, bytes) = (entry.size, entry.bases_per_line, entry.bytes_per_line);
+    if length < 0 {
+        let what = format!("Malformed query; start point 1 lies after end point {length}");
+        return Err(Thrown::non_user(SAM_EXCEPTION, what));
+    }
+    // The longest array the JVM makes is two short of the longest an int counts.
+    if length > i64::from(i32::MAX - 2) {
+        return Err(Thrown::non_user(
+            "java.lang.OutOfMemoryError",
+            "Requested array size exceeds VM limit",
+        ));
+    }
     if bases == 0 || (bytes == 0 && length > 0) {
         return Err(Thrown::non_user(
             "java.lang.ArithmeticException",
             "/ by zero",
         ));
-    }
-    if length > i64::from(i32::MAX) {
-        return Err(limitation(format!(
-            "a .fai whose line for {} has these sizes is not ported",
-            entry.contig
-        )));
     }
     let terminator = bytes - bases;
     let mut buffer = vec![0u8; BUFFER_SIZE.min((length / bases + 2) * bytes) as usize];

@@ -68,7 +68,13 @@ fn every_reference_is_read_or_refused_as_the_reference_does() {
                 "null" => class.to_string(),
                 message => format!("{class}: {}", message.replace("\\t", "\t")),
             };
-            run.status.code() == Some(3) && said.contains(&line) && !output.exists()
+            // `Main` has a status of its own for want of memory.
+            let status = if class.ends_with("OutOfMemoryError") {
+                137
+            } else {
+                3
+            };
+            run.status.code() == Some(status) && said.contains(&line) && !output.exists()
         };
         if !same {
             wrong.push(format!(
@@ -99,7 +105,8 @@ fn damaged(file: &[u8], kind: &str, n: usize) -> Vec<u8> {
     let mut data = file[18..size - 8].to_vec();
     match kind {
         "bit" => data[n / 8] ^= 1 << (n % 8),
-        _ => data.truncate(n),
+        "cut" => data.truncate(n),
+        _ => {}
     }
     let length = u16::try_from(data.len() + 25).expect("a block's size");
     [&file[..16], &length.to_le_bytes(), &data, &file[size - 8..]].concat()
@@ -119,7 +126,11 @@ fn a_damaged_block_is_read_or_refused_as_the_reference_does() {
         .map(|(name, bytes)| (name, corpus::decode_base64(bytes)))
         .collect();
     let rows: Vec<&str> = (golden.lines())
-        .filter(|line| line.starts_with("bit\t") || line.starts_with("cut\t"))
+        .filter(|line| {
+            ["bit\t", "cut\t", "made\t"]
+                .iter()
+                .any(|kind| line.starts_with(kind))
+        })
         .collect();
     let wrong: Vec<String> = (rows.par_iter())
         .filter_map(|row| {

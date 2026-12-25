@@ -52,6 +52,8 @@
  *     block\t<name>=<base64 of the file>
  *     bit|cut\t<name>\t<indexed|alone>\t<n>=<digest, or exception class:message>
  *
+ * Last, blocks written bit by bit, whole as they are: `made\t<name>\t<indexed|alone>\t0=` the same.
+ *
  * Usage: PathSeqBuildKmersDump
  */
 
@@ -103,6 +105,7 @@ public class PathSeqBuildKmersDump {
         run(dir, "k-longer-than-reference", fasta, 31, "", 1, 0);
         files(dir);
         damagedBlocks(dir);
+        madeBlocks(dir);
     }
 
     // ------------------------------------------------ what stands beside the FASTA, and in it
@@ -258,6 +261,19 @@ public class PathSeqBuildKmersDump {
             final byte[] damaged = packed.clone();
             damaged[(int) at[4] + offset] ^= 0x55;
             file(dir, "bgzf-damaged-" + offset, gz, damaged, gz + ".fai", fai, gz + ".gzi", index);
+        }
+        // The size is taken as an int, and an array of the last two is more than the JVM makes.
+        for (final long size : new long[] {2147483646L, 2147483647L, 2147483648L, 4294967295L, 4294967296L,
+                4294967298L, 4294967301L, 4294967311L, 6442450943L, Long.MAX_VALUE}) {
+            file(dir, "fai-size-" + size, "host.fasta", ascii(TEXT), "host.fasta.fai", "one\t" + size + "\t5\t10\t11\n");
+        }
+        // The damaged block is read only for where the contig begins in the first, or begins itself.
+        for (final int size : new int[] {68, 5}) {
+            final byte[] small = bgzf(TEXT, size);
+            final long[] places = blocks(dir, small);
+            small[(int) places[0] + 20] ^= 0x55;
+            file(dir, "bgzf-damaged-second-of-" + size, gz, small, gz + ".fai", fai, gz + ".gzi",
+                    gzi(places.length / 2, places));
         }
 
         // The .fai.
@@ -416,6 +432,109 @@ public class PathSeqBuildKmersDump {
                 damaged(here.resolve(how), "cut\t" + name + "\t" + how + "\t" + left,
                         block(Arrays.copyOf(data, left), text), bases.length());
             }
+        }
+    }
+
+    /** Deflate data written a bit at a time. */
+    static final class Bits {
+        private final java.util.BitSet bits = new java.util.BitSet();
+        private int size;
+
+        /** A number, its lowest bit first. */
+        Bits number(final int value, final int count) {
+            for (int i = 0; i < count; i++) {
+                bits.set(size++, (value >> i & 1) == 1);
+            }
+            return this;
+        }
+
+        /** A code, its highest bit first. */
+        Bits code(final int value, final int count) {
+            for (int i = count - 1; i >= 0; i--) {
+                bits.set(size++, (value >> i & 1) == 1);
+            }
+            return this;
+        }
+
+        /** A symbol of the fixed code of literals and lengths. */
+        Bits fixed(final int symbol) {
+            return symbol < 144 ? code(0x30 + symbol, 8) : symbol < 280 ? code(symbol - 256, 7) : code(symbol - 88, 8);
+        }
+
+        byte[] bytes() {
+            return Arrays.copyOf(bits.toByteArray(), (size + 7) / 8);
+        }
+    }
+
+    /**
+     * A block whose header counts `literals` and `distances` codes, and whose first symbol is a match
+     * before anything was written. The header repeats a length with 16 where `repeat` says so.
+     */
+    static byte[] dynamic(final int literals, final int distances, final boolean repeat) {
+        final int[] lengths = new int[literals + distances];
+        final int[] used = {'\n', '>', 'A', 'C', 'G', 'K', 'N', 'R', 'T', 'Y', 'a', 'c', 'g', 't', 256, 257};
+        for (final int symbol : used) {
+            lengths[symbol] = 4;
+        }
+        lengths[literals] = 1;
+        lengths[literals + 1] = 1;
+        final Bits bits = new Bits().number(1, 1).number(2, 2)
+                .number(literals - 257, 5).number(distances - 1, 5).number(15, 4);
+        // The lengths 0 to 13 have codes of four bits, 14 to 17 of five.
+        for (final int length : new int[] {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}) {
+            bits.number(length < 14 ? 4 : length < 18 ? 5 : 0, 3);
+        }
+        for (int at = 0; at < lengths.length; at++) {
+            int same = 0;
+            while (repeat && at > 0 && same < 6 && at + same < lengths.length && lengths[at + same] == lengths[at - 1]) {
+                same++;
+            }
+            if (same < 3) {
+                bits.code(lengths[at], 4);
+            } else {
+                bits.code(30, 5).number(same - 3, 2);
+                at += same - 1;
+            }
+        }
+        return bits.code(15, 4).code(0, 1).code(0, 4).bytes();
+    }
+
+    /** A block that writes 65536 bytes and `more`, then ends in a refusal, in itself or in `another` block. */
+    static byte[] window(final int more, final boolean another) {
+        final Bits bits = new Bits().number(another ? 0 : 1, 1).number(1, 2).fixed('>').fixed('c').fixed('\n').fixed('A');
+        int left = 65531 + more;
+        for (; left >= 258; left -= 258) {
+            bits.fixed(285).code(0, 5);
+        }
+        for (; left > 0; left--) {
+            bits.fixed('A');
+        }
+        bits.fixed('\n');
+        // The third type of block is none, and neither is the length 286.
+        return (another ? bits.fixed(256).number(7, 3) : bits.fixed(286)).bytes();
+    }
+
+    static void madeBlocks(final Path dir) throws Exception {
+        final String text = "ACGTACGTAC", window = "A".repeat(65532);
+        made(dir, "codes-286-30", text, dynamic(286, 30, false));
+        made(dir, "codes-287-30", text, dynamic(287, 30, false));
+        made(dir, "codes-286-31", text, dynamic(286, 31, false));
+        made(dir, "codes-repeated", text, dynamic(286, 30, true));
+        made(dir, "one-too-far", text, new Bits().number(1, 1).number(1, 2).fixed('>').fixed(257).code(1, 5).bytes());
+        // Where igzip hands over what it has, a refusal further on is not met.
+        for (final int more : new int[] {-1, 0, 1, 2, 29, 30, 31, 258, 287, 288, 289, 290, 547, 1000}) {
+            made(dir, "window" + more, window, window(more, false));
+            made(dir, "window" + more + "-next", window, window(more, true));
+        }
+    }
+
+    static void made(final Path dir, final String name, final String bases, final byte[] data) throws Exception {
+        final byte[] file = block(data, ascii(">c\n" + bases + "\n"));
+        System.out.printf("block\t%s=%s%n", name, java.util.Base64.getEncoder().encodeToString(file));
+        for (final String how : new String[] {"indexed", "alone"}) {
+            final Path here = dir.resolve("blocks").resolve(name).resolve(how);
+            Files.createDirectories(here);
+            damaged(here, "made\t" + name + "\t" + how + "\t0", file, bases.length());
         }
     }
 
