@@ -13,6 +13,8 @@
  *   - THE ALLELE-SPECIFIC RAW ANNOTATIONS ARE COMBINED, element-wise or as histograms;
  *   - FORMAT DP IS LAST, and a sample with no call has `.` in every field, GT included;
  *   - A QUERY CLIPS THE BLOCKS TO ITS INTERVAL, so `-L` is not a filter over the whole stream;
+ *   - INFO DP IS WRITTEN ONLY WHERE THE HEADER DECLARES IT: `bcf_update_info` refuses a key the
+ *     header lacks, and nobody reads its answer;
  *   - AND THE CALLERS FORCE --call-genotypes, which SelectVariants takes from its own argument.
  *
  * The inputs are the shared corpus's `cg_a`, `cg_b` and `cg_c` and their reference, imported into
@@ -83,6 +85,27 @@ public class GenomicsDBQueryDump {
                 "--add-output-vcf-command-line", "false");
         run("no-workspace", "x", "SelectVariants", "-R", REF, "-V", "gendb://" + DIR.resolve("none"),
                 "-O", out("no-workspace"), "--add-output-vcf-command-line", "false");
+
+        // The same samples where no header declares INFO DP and no record carries it.
+        final List<String> bare = new ArrayList<>(List.of("GenomicsDBImport"));
+        for (final String name : List.of("cg_a", "cg_b", "cg_c")) {
+            final String file = name + "-no-info-dp.g.vcf";
+            final String text = Files.readString(DIR.resolve(name + ".g.vcf"), StandardCharsets.UTF_8)
+                    .replaceAll("##INFO=<ID=DP,[^\n]*\n", "").replaceAll("([\t;])DP=[0-9]+;", "$1");
+            final byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+            Files.write(DIR.resolve(file), bytes);
+            System.out.printf("input\t%s\t%s%n", file, Base64.getEncoder().encodeToString(bytes));
+            new Main().instanceMain(new String[] {"IndexFeatureFile", "-I", DIR.resolve(file).toString()});
+            bare.addAll(List.of("-V", DIR.resolve(file).toString()));
+        }
+        final String workspace = DIR.resolve("ws-no-info-dp").toString();
+        bare.addAll(List.of("-L", "chr1", "-L", "chr2", "--genomicsdb-workspace-path", workspace));
+        run("import-no-info-dp", null, bare.toArray(new String[0]));
+        for (final String tool : List.of("SelectVariants", "GenotypeGVCFs", "GnarlyGenotyper")) {
+            final String label = "no-info-dp-" + tool;
+            run(label, out(label), tool, "-R", REF, "-V", "gendb://" + workspace, "-O", out(label),
+                    "--add-output-vcf-command-line", "false");
+        }
 
         // The importer leaves threads behind that instanceMain, unlike main, does not exit past.
         System.out.flush();

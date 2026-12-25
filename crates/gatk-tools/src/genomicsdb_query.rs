@@ -2722,6 +2722,9 @@ struct Operator<'a> {
     histograms: Vec<(usize, usize, usize)>,
     format_slots: Vec<usize>,
     dp_info_slot: Option<usize>,
+    /// Whether the header declares INFO `DP`, which is computed for every record: `bcf_update_info`
+    /// refuses an undeclared key, and its answer is not read.
+    declares_info_dp: bool,
     allele_slots: Vec<usize>,
     /// Each call's allele table, kept from one record to the next for its capacity.
     luts: Vec<Lut>,
@@ -2738,7 +2741,6 @@ impl<'a> Operator<'a> {
         contig: &'a WorkspaceContig,
         reference: &'a mut dyn ReferenceBase,
     ) -> Operator<'a> {
-        let _ = workspace;
         let mut info_slots = Vec::new();
         let mut format_slots = Vec::new();
         let mut dp_info_slot = None;
@@ -2785,11 +2787,16 @@ impl<'a> Operator<'a> {
         let allele_slots = (0..config.slots.len())
             .filter(|index| config.field(*index).len().allele_dependent())
             .collect();
+        // The field is added to a header that lacks it only where it is queried.
+        let declares_info_dp = dp_info_slot.is_some()
+            || (workspace.header_lines.iter()).any(|line| header_id(line) == Some(("INFO", "DP")))
+            || (info_slots.iter()).any(|slot| config.field(*slot).vcf_name == "DP");
         Operator {
             config,
             options: *options,
             contig,
             reference,
+            declares_info_dp,
             info_slots,
             histograms,
             format_slots,
@@ -3471,7 +3478,7 @@ impl<'a> Operator<'a> {
             if any_format {
                 format.push(("DP", FormatValue::Ints(format_values)));
             }
-            if sum > 0 && !reference_block_only {
+            if sum > 0 && !reference_block_only && self.declares_info_dp {
                 info.push(("DP", InfoValue::Ints(vec![sum])));
             }
         }

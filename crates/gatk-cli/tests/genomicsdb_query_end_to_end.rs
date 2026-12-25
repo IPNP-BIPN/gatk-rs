@@ -67,20 +67,19 @@ fn replay(text: &str, root: &std::path::Path) {
     for line in text.lines() {
         let fields: Vec<&str> = line.splitn(3, '\t').collect();
         match fields[..] {
-            ["input", name, encoded] => std::fs::write(
-                format!("genomicsdb-query-dump/{name}"),
-                corpus::decode_base64(encoded),
-            )
-            .expect("a fixture"),
+            ["input", name, encoded] => {
+                let path = format!("genomicsdb-query-dump/{name}");
+                std::fs::write(&path, corpus::decode_base64(encoded)).expect("a fixture");
+                if name.ends_with(".g.vcf") {
+                    // The importer reads the whole input and asks only that its index be there.
+                    std::fs::write(format!("{path}.idx"), b"").expect("an index");
+                }
+            }
             ["argv", label, _] => labels.push(label.to_string()),
             _ => {}
         }
     }
     assert!(!labels.is_empty(), "the golden holds no runs");
-    for name in ["cg_a", "cg_b", "cg_c"] {
-        // The importer reads the whole input and asks only that its index be there.
-        std::fs::write(format!("genomicsdb-query-dump/{name}.g.vcf.idx"), b"").expect("an index");
-    }
 
     let row = |kind: &str, label: &str| -> Option<String> {
         let prefix = format!("{kind}\t{label}\t");
