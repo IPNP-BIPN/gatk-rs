@@ -25364,6 +25364,7 @@ fn tar_gz(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
 pub fn path_seq_build_kmers(parser: &Parser) -> Outcome {
     use gatk_engine::hopscotch::LargeLongHopscotchSet;
     use gatk_tools::pathseq_kmers::{self, KmerError};
+    use gatk_tools::reference_sequences::{self as sequences, ReferenceSequences};
 
     let refused = |error: KmerError| Thrown::non_user(error.java_class(), error.message());
     let reference = argument(parser, "reference").ok_or_else(|| {
@@ -25397,40 +25398,50 @@ pub fn path_seq_build_kmers(parser: &Parser) -> Outcome {
     let positions = pathseq_kmers::parse_mask(&mask_argument, kmer_size).map_err(refused)?;
     let mask = pathseq_kmers::get_mask(&positions, kmer_size);
 
-    let could_not_read =
-        |error| Thrown::non_user(PORT_FAILURE, format!("could not read {reference}: {error}"));
-    let open = || std::fs::File::open(&reference).map(std::io::BufReader::new);
-    let mut fasta = open().map_err(could_not_read)?;
-    if gatk_tools::read_walker_refusal::is_block_compressed(
-        std::io::BufRead::fill_buf(&mut fasta).map_err(could_not_read)?,
-    ) {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "PathSeqBuildKmers reads a block-compressed FASTA through its .gzi, which is not ported",
-        ));
-    }
+    // The name is looked at before the file.
+    let dictionary = sequences::dictionary_of(&reference, &dictionary_path(&reference)?)
+        .map(|dictionary| dictionary_at(&reference, &dictionary))
+        .transpose()?
+        .map(|header| {
+            let contigs = header.sequences.iter();
+            let contigs = contigs.map(|contig| (contig.name.clone(), contig.length as i64));
+            contigs.collect::<Vec<_>>()
+        })
+        .filter(|contigs| !contigs.is_empty());
+    let source = java_absolute_path(&reference);
+    let sequences = ReferenceSequences::open(&reference, source, dictionary)?;
     // The k-mers are counted, then made again as they are added: held, they outweigh the set. Only
     // an even size refuses, and it refuses the first one.
-    let mut total = 0i64;
+    let mut totals: Vec<i64> = Vec::new();
     let mut first = Ok(0);
-    fasta_kmers(fasta, kmer_size, spacing, |kmer| {
-        if total == 0 {
+    let names = reference_kmers(&sequences, kmer_size, spacing, |at, kmer| {
+        if totals.is_empty() {
             first = pathseq_kmers::canonicalize_and_mask(kmer, kmer_size, mask);
         }
-        total += 1;
-    })
-    .map_err(could_not_read)?;
+        if totals.len() <= at {
+            totals.resize(at + 1, 0);
+        }
+        totals[at] += 1;
+    })?;
     first.map_err(refused)?;
+    let kept = sequences::kept(&names);
+    let total: i64 = kept.iter().filter_map(|&at| totals.get(at)).sum();
+    // In the file's order unless a name comes back, and then a sequence at a time.
+    let passes: Vec<Option<usize>> = match kept.iter().copied().eq(0..names.len()) {
+        true => vec![None],
+        false => kept.into_iter().map(Some).collect(),
+    };
     let each = |add: &mut dyn FnMut(i64)| {
-        open()
-            .and_then(|fasta| {
-                fasta_kmers(fasta, kmer_size, spacing, |kmer| {
+        for only in &passes {
+            reference_kmers(&sequences, kmer_size, spacing, |at, kmer| {
+                if only.is_none_or(|only| only == at) {
                     if let Ok(value) = pathseq_kmers::canonicalize_and_mask(kmer, kmer_size, mask) {
                         add(value as i64);
                     }
-                })
-            })
-            .map_err(could_not_read)
+                }
+            })?;
+        }
+        Ok::<(), Thrown>(())
     };
     let named = |extension: &str| {
         if output.to_lowercase().ends_with(extension) {
@@ -25479,35 +25490,25 @@ pub fn path_seq_build_kmers(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// The k-mers of each record of a FASTA, in the file's order and over its own bytes.
-///
-/// `nextSequence` hands back what is written: a lower-case base stays lower-case and an IUPAC code
-/// stays itself, which is what `SVKmerizer` then refuses a window over.
-fn fasta_kmers(
-    mut fasta: impl std::io::BufRead,
+/// The k-mers of each sequence of a reference, with the sequence's place in it.
+fn reference_kmers(
+    sequences: &gatk_tools::reference_sequences::ReferenceSequences,
     kmer_size: usize,
     spacing: usize,
-    mut each: impl FnMut(gatk_tools::pathseq_kmers::Kmer),
-) -> std::io::Result<()> {
+    mut each: impl FnMut(usize, gatk_tools::pathseq_kmers::Kmer),
+) -> Result<Vec<String>, Thrown> {
     let mut kmerizer = gatk_tools::pathseq_kmers::Kmerizer::new(kmer_size, spacing);
-    let mut line = Vec::new();
-    let mut in_record = false;
-    while fasta.read_until(b'\n', &mut line)? > 0 {
-        let bases = line.strip_suffix(b"\n").unwrap_or(&line);
-        let bases = bases.strip_suffix(b"\r").unwrap_or(bases);
-        if bases.first() == Some(&b'>') {
-            in_record = true;
-            // Not a base: no k-mer spans two records.
+    let mut sequence = 0;
+    sequences.read(&mut |at, bases| {
+        if at != sequence {
+            sequence = at;
+            // Not a base: no k-mer spans two sequences.
             kmerizer.push(b'>');
-        } else if in_record {
-            bases
-                .iter()
-                .filter_map(|base| kmerizer.push(*base))
-                .for_each(&mut each);
         }
-        line.clear();
-    }
-    Ok(())
+        for kmer in bases.iter().filter_map(|&base| kmerizer.push(base)) {
+            each(at, kmer);
+        }
+    })
 }
 
 /// `CondenseDepthEvidence`: adjacent depth-evidence bins merged.

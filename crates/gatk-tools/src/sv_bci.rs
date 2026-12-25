@@ -48,7 +48,7 @@ pub enum BciError {
 
 /// What reading was refused, `wrapped` being what the reference's reader makes of an `IOException`:
 /// what `BlockGunzipper` throws passes it by.
-fn refused(error: io::Error, wrapped: BciError) -> BciError {
+pub(crate) fn refused(error: io::Error, wrapped: BciError) -> BciError {
     const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
     let block = error.get_ref().and_then(|inner| inner.downcast_ref());
     let (class, message) = match block {

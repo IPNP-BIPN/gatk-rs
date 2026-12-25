@@ -37,6 +37,14 @@
  *     bloom\t<label>\t<key>=<value>
  *     error\t<label>\t<exception class>:<message>
  *
+ * Then what stands beside the FASTA and in it: which reader htsjdk picks (a `.fai`, and a `.gzi`
+ * where the file is BGZF), what each makes of an index, a dictionary or a file that is damaged or
+ * another's, each run with its files:
+ *
+ *     file\t<label>\t<name>=<base64>
+ *     set\t<label>=<base64 of the file written>
+ *     refused\t<label>=<exception class>:<message>
+ *
  * Usage: PathSeqBuildKmersDump
  */
 
@@ -86,6 +94,263 @@ public class PathSeqBuildKmersDump {
         run(dir, "mask-out-of-range", fasta, 5, "9", 1, 0);
         // A k longer than either contig, which produces nothing at all.
         run(dir, "k-longer-than-reference", fasta, 31, "", 1, 0);
+        files(dir);
+    }
+
+    // ------------------------------------------------ what stands beside the FASTA, and in it
+
+    static final String ONE = "ACGTTGCAAGGCTTACCGATNNacgatcgrykTTGACCATGCAGT";
+    static final String TWO = "GGATCCATTGCAACGTACGGTTAACCGGATATCCGCGTAATGC";
+    static final String TEXT = record("one", ONE, 10, "\n") + record("two", TWO, 10, "\n");
+
+    static String record(final String name, final String bases, final int width, final String end) {
+        final StringBuilder text = new StringBuilder(">" + name + end);
+        for (int at = 0; at < bases.length(); at += width) {
+            text.append(bases, at, Math.min(bases.length(), at + width)).append(end);
+        }
+        return text.toString();
+    }
+
+    static byte[] ascii(final String text) {
+        return text.getBytes(StandardCharsets.ISO_8859_1);
+    }
+
+    /** Blocks of `size` bytes, so that a short text has several. */
+    static byte[] bgzf(final String text, final int size) throws Exception {
+        final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (htsjdk.samtools.util.BlockCompressedOutputStream out =
+                new htsjdk.samtools.util.BlockCompressedOutputStream(bytes, (Path) null)) {
+            for (int at = 0; at < text.length(); at += size) {
+                out.write(ascii(text.substring(at, Math.min(text.length(), at + size))));
+                out.flush();
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    static byte[] gzip(final String text) throws Exception {
+        final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream out = new java.util.zip.GZIPOutputStream(bytes)) {
+            out.write(ascii(text));
+        }
+        return bytes.toByteArray();
+    }
+
+    static byte[] joined(final byte[] first, final byte[] second) {
+        final byte[] both = Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, both, first.length, second.length);
+        return both;
+    }
+
+    /** The `.gzi` of these blocks: a count, then the two offsets of each. */
+    static byte[] gzi(final long count, final long... offsets) {
+        final java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(8 + 8 * offsets.length)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(count);
+        for (final long offset : offsets) {
+            buffer.putLong(offset);
+        }
+        return buffer.array();
+    }
+
+    /** The offsets htsjdk finds in a BGZF file, for the cases that alter them. */
+    static long[] blocks(final Path dir, final byte[] bgzf) throws Exception {
+        final Path file = dir.resolve("blocks.gz");
+        Files.write(file, bgzf);
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        htsjdk.samtools.util.GZIIndex.buildIndex(file).writeIndex(out);
+        final java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(out.toByteArray())
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        final long[] offsets = new long[2 * (int) buffer.getLong()];
+        for (int i = 0; i < offsets.length; i++) {
+            offsets[i] = buffer.getLong();
+        }
+        return offsets;
+    }
+
+    static long[] with(final long[] offsets, final int at, final long value) {
+        final long[] copy = offsets.clone();
+        copy[at] = value;
+        return copy;
+    }
+
+    static String dict(final Object... contigs) {
+        final StringBuilder text = new StringBuilder("@HD\tVN:1.6\n");
+        for (int i = 0; i < contigs.length; i += 2) {
+            text.append("@SQ\tSN:").append(contigs[i]).append("\tLN:").append(contigs[i + 1]).append("\n");
+        }
+        return text.toString();
+    }
+
+    static void files(final Path dir) throws Exception {
+        final int one = ONE.length();
+        final int two = TWO.length();
+        final String fai = "one\t" + one + "\t5\t10\t11\ntwo\t" + two + "\t" + (one + 15) + "\t10\t11\n";
+        final String dict = dict("one", one, "two", two);
+        final byte[] packed = bgzf(TEXT, 13);
+        final long[] at = blocks(dir, packed);
+        final long n = at.length / 2;
+        final byte[] index = gzi(n, at);
+        final String gz = "host.fasta.gz";
+
+        file(dir, "plain-alone", "host.fasta", TEXT);
+        file(dir, "plain-fai", "host.fasta", TEXT, "host.fasta.fai", fai, "host.dict", dict);
+        file(dir, "bgzf-indexed", gz, packed, gz + ".fai", fai, gz + ".gzi", index, "host.dict", dict);
+        file(dir, "bgzf-no-dict", gz, packed, gz + ".fai", fai, gz + ".gzi", index);
+        file(dir, "bgzf-no-gzi", gz, packed, gz + ".fai", fai, "host.dict", dict);
+        file(dir, "bgzf-no-fai", gz, packed, gz + ".gzi", index, "host.dict", dict);
+        file(dir, "bgzf-alone", gz, packed);
+        file(dir, "bgzf-one-block", gz, bgzf(TEXT, 1000), gz + ".fai", fai, gz + ".gzi", gzi(0));
+        file(dir, "bgzf-named-plain", "host.fasta", packed);
+        file(dir, "bgzf-named-plain-fai", "host.fasta", packed, "host.fasta.fai", fai);
+        file(dir, "gzip-alone", gz, gzip(TEXT));
+        file(dir, "gzip-fai", gz, gzip(TEXT), gz + ".fai", fai);
+        file(dir, "gzip-fai-short", gz, gzip(TEXT), gz + ".fai", "one\t400\t5\t10\t11\n");
+        file(dir, "gzip-gzi", gz, gzip(TEXT), gz + ".fai", fai, gz + ".gzi", index);
+        file(dir, "gzip-two-members", gz, joined(gzip(TEXT.substring(0, 30)), gzip(TEXT.substring(30))));
+        file(dir, "gzip-then-junk", gz, joined(gzip(TEXT), ascii("not a member, and long enough")));
+        file(dir, "gzip-cut", gz, Arrays.copyOf(gzip(TEXT), 60));
+        file(dir, "gzip-not", gz, TEXT);
+        file(dir, "gzip-empty", gz, "");
+
+        // A .gzi that is damaged, or another file's.
+        final Object[][] indexes = {
+            {"empty", ascii("")}, {"four-bytes", new byte[4]}, {"short", gzi(n, Arrays.copyOf(at, 3))},
+            {"none", gzi(0)}, {"negative-count", gzi(-1, at)}, {"wide-count", gzi(1L << 33, at)},
+            {"first-only", gzi(1, at)}, {"more-than-said", gzi(n - 1, at)},
+            {"with-first-block", gzi(n + 1, joinedLongs(new long[] {0, 0}, at))},
+            {"out-of-order", gzi(2, at[2], at[3], at[0], at[1])}, {"twice", gzi(2, at[0], at[1], at[0], at[1])},
+            {"negative-offset", gzi(n, with(at, 0, -5))}, {"negative-uncompressed", gzi(n, with(at, 1, -5))},
+            {"uncompressed-early", gzi(n, with(at, 3, at[3] - 2))},
+            {"uncompressed-late", gzi(n, with(at, 3, at[3] + 2))},
+            {"uncompressed-far", gzi(1, at[0], 1L << 40)},
+            {"compressed-mid-block", gzi(n, with(at, 2, at[2] + 3))},
+            {"compressed-next", gzi(1, at[2], at[1])},
+            {"compressed-past-end", gzi(1, 100000, at[1])},
+            {"compressed-huge", gzi(1, 1L << 50, at[1])},
+            {"other-file", gzi(2, 70, 40, 140, 80)},
+        };
+        for (final Object[] index2 : indexes) {
+            file(dir, "gzi-" + index2[0], gz, packed, gz + ".fai", fai, gz + ".gzi", index2[1]);
+        }
+        file(dir, "gzi-wide-block", gz, bgzf(TEXT, 13), gz + ".fai", "one\t44\t70005\t10\t11\n", gz + ".gzi",
+                gzi(0));
+        // A BGZF file that is damaged under a sound index.
+        file(dir, "bgzf-cut", gz, Arrays.copyOf(packed, (int) at[4] + 9), gz + ".fai", fai, gz + ".gzi", index);
+        file(dir, "bgzf-cut-at-block", gz, Arrays.copyOf(packed, (int) at[4]), gz + ".fai", fai, gz + ".gzi", index);
+        for (final int offset : new int[] {0, 16, 20, 28}) {
+            final byte[] damaged = packed.clone();
+            damaged[(int) at[4] + offset] ^= 0x55;
+            file(dir, "bgzf-damaged-" + offset, gz, damaged, gz + ".fai", fai, gz + ".gzi", index);
+        }
+
+        // The .fai.
+        final String[][] fais = {
+            {"empty", ""}, {"blank-line", fai.replace("two", "\ntwo")}, {"blank-end", fai + "\n\n"},
+            {"crlf", fai.replace("\n", "\r\n")}, {"no-end", fai.trim()}, {"short-line", "one\t44\t5\t10\n"},
+            {"letters", "one\tx\t5\t10\t11\n"}, {"more-columns", fai.replace("\t11\n", "\t11\t7\n")},
+            {"described", fai.replace("one", "one two three")}, {"spaces", fai.replace('\t', ' ')},
+            {"twice", fai + "one\t3\t5\t10\t11\n"}, {"one-of-two", fai.substring(fai.indexOf("two"))},
+            {"reversed", fai.substring(fai.indexOf("two")) + fai.substring(0, fai.indexOf("two"))},
+            {"renamed", fai.replace("two", "deux")}, {"wide-size", "one\t99999999999999999999\t5\t10\t11\n"},
+            {"wide-line", "one\t44\t5\t4294967296\t11\n"}, {"zero-line", "one\t44\t5\t0\t0\n"},
+            {"zero-size", "one\t0\t5\t10\t11\n"}, {"zero-both", "one\t0\t5\t0\t0\n"},
+            {"shifted", "one\t44\t8\t10\t11\n"}, {"past-end", "one\t300\t5\t10\t11\n"},
+            {"starts-past-end", "one\t44\t5000\t10\t11\n"}, {"shorter", "one\t20\t5\t10\t11\n"},
+            {"other-width", "one\t44\t5\t12\t13\n"}, {"no-terminator", "one\t44\t5\t10\t10\n"},
+            {"wide-terminator", "one\t44\t5\t8\t11\n"},
+        };
+        for (final String[] other : fais) {
+            file(dir, "fai-" + other[0], "host.fasta", TEXT, "host.fasta.fai", other[1]);
+            file(dir, "fai-bgzf-" + other[0], gz, packed, gz + ".fai", other[1], gz + ".gzi", index);
+        }
+
+        // The dictionary, with an index and without.
+        final String[][] dictionaries = {
+            {"one-of-two", dict("one", one)}, {"three", dict("one", one, "two", two, "three", 9)},
+            {"renamed", dict("one", one, "deux", two)}, {"shorter", dict("one", one - 6, "two", two)},
+            {"longer", dict("one", one + 6, "two", two)}, {"last-shorter", dict("one", one, "two", two - 6)},
+            {"at-line-end", dict("one", 40, "two", two)}, {"no-contig", dict()}, {"empty", ""},
+        };
+        for (final String[] other : dictionaries) {
+            file(dir, "dict-" + other[0], "host.fasta", TEXT, "host.dict", other[1]);
+            file(dir, "dict-fai-" + other[0], "host.fasta", TEXT, "host.fasta.fai", fai, "host.dict", other[1]);
+        }
+        file(dir, "dict-named-whole", "host.fasta", TEXT, "host.fasta.dict", dict("one", one));
+        file(dir, "dict-both-names", "host.fasta", TEXT, "host.fasta.dict", dict("one", one), "host.dict", dict);
+
+        // The text, read from its start.
+        final String[][] texts = {
+            {"crlf", TEXT.replace("\n", "\r\n")}, {"cr", TEXT.replace('\n', '\r')}, {"empty", ""},
+            {"blank-lines", TEXT.replace("\n", "\n\n")}, {"no-end", TEXT.trim()},
+            {"trailing-spaces", TEXT.replace("\n", " \t\n")}, {"inner-space", ">one\nACGT ACGTTGA\nCCA\n"},
+            {"described", TEXT.replace("one", "one of two").replace(">two", "> two\tx")},
+            {"no-name", ">\nACGTTGCA\n"}, {"blank-name", "> \nACGTTGCA\n"},
+            {"no-header", "ACGTTGCA\n>one\nACGTACC\n"}, {"comment", ";c\n" + TEXT},
+            {"high-byte", "\u00e9\n" + TEXT}, {"long-name", ">" + "n".repeat(4096) + "\nACGTTGCA\n"},
+            {"longer-name", ">" + "n".repeat(4097) + "\nACGTTGCA\n"},
+            {"twice", TEXT + record("one", "TTTTTCCCCCAAAAAGATTACA", 10, "\n")},
+            {"empty-sequence", ">none\n" + TEXT}, {"empty-last", TEXT + ">none\n"},
+            {"spaces-only", ">none\n  \n" + TEXT}, {"split-kmer", ">a\nACGT\n>b\nTGCA\n>c\nACGTTGC\n"},
+        };
+        for (final String[] other : texts) {
+            file(dir, "text-" + other[0], "host.fasta", other[1]);
+        }
+        file(dir, "crlf-fai", "host.fasta", TEXT.replace("\n", "\r\n"), "host.fasta.fai",
+                "one\t" + one + "\t6\t10\t12\n");
+
+        for (final String name : new String[] {"host.fa", "host.txt", "host.fna", "host.fas", "host.fasta.bgz",
+                "host.FASTA", "host.fast", "host"}) {
+            file(dir, "name-" + name, name, TEXT);
+        }
+
+        // Longer than the reader's buffer of 131072 bytes, a k-mer in five thousand.
+        final StringBuilder wide = new StringBuilder();
+        for (int i = 0; i < 300000; i++) {
+            wide.append("ACGT".charAt((i * 7 + i / 5 + i % 997 % 13) % 4));
+        }
+        for (final int width : new int[] {60, 97, 300000}) {
+            for (final String end : new String[] {"\n", "\r\n"}) {
+                final String text = record("w", wide.toString(), width, end);
+                final String line = "w\t300000\t" + (2 + end.length()) + "\t" + width + "\t"
+                        + (width + end.length()) + "\n";
+                final String label = "wide-" + width + (end.length() == 1 ? "" : "-crlf");
+                file(dir, label, "host.fasta", text, "host.fasta.fai", line);
+                final byte[] blocks = bgzf(text, 50000);
+                final long[] offsets = blocks(dir, blocks);
+                file(dir, label + "-bgzf", gz, blocks, gz + ".fai", line, gz + ".gzi",
+                        gzi(offsets.length / 2, offsets));
+            }
+        }
+    }
+
+    static long[] joinedLongs(final long[] first, final long[] second) {
+        final long[] both = Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, both, first.length, second.length);
+        return both;
+    }
+
+    /** A run over files of its own, the first of them the reference: they and the set are printed whole. */
+    static void file(final Path dir, final String label, final Object... files) throws Exception {
+        final Path here = dir.resolve("files").resolve(label);
+        Files.createDirectories(here);
+        for (int i = 0; i < files.length; i += 2) {
+            final byte[] bytes = files[i + 1] instanceof String ? ascii((String) files[i + 1])
+                    : (byte[]) files[i + 1];
+            Files.write(here.resolve((String) files[i]), bytes);
+            System.out.printf("file\t%s\t%s=%s%n", label, files[i],
+                    java.util.Base64.getEncoder().encodeToString(bytes));
+        }
+        final Path out = here.resolve("out.hss");
+        try {
+            new PathSeqBuildKmers().instanceMain(new String[] {
+                    "--reference", here.resolve((String) files[0]).toString(), "--output", out.toString(),
+                    "--kmer-size", "5", "--kmer-spacing", label.startsWith("wide") ? "5000" : "1"});
+            System.out.printf("set\t%s=%s%n", label,
+                    java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(out)));
+        } catch (final Exception | Error e) {
+            System.out.printf("refused\t%s=%s:%s%n", label, e.getClass().getName(),
+                    ReferenceQueryDump.escape(masked(String.valueOf(e.getMessage()), here)));
+        }
     }
 
     static Path writeReference(final Path dir) throws Exception {
