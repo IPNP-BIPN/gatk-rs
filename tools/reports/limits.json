@@ -86,13 +86,17 @@
       "tools": [
         "NVScoreVariants"
       ],
-      "verdict": "byte-identical in what the tool writes (the VCF and its `%.3f` scores); the intermediate floats are not claimed",
+      "verdict": "what the tool writes (the VCF and its `%.3f` scores) is the reference's but where a score lies within those floats' own variation of a rounding boundary; the intermediate floats are not claimed",
       "proof": [
         "MKL's `SGEMM` sums the dense layers in an order set by the thread count and the batch size,",
         "so the reference's own floats move with them: against one thread at batch 64, four threads",
         "differ on 2047 of 2840 dense_2.0 values and on 20 of 71 scores by up to 5 ulp, one thread at",
         "batch 1 on 43 of 71 scores. Its VCF and score file are identical at 1, 2, 4 and 16 threads,",
-        "and its score file at batch sizes 1, 7 and 64. `docs/nvscorevariants.md`, suite `nvscorevariants`."
+        "and its score file at batch sizes 1, 7 and 64. `docs/nvscorevariants.md`, suite `nvscorevariants`.",
+        "One row printed falls on either side: `NVScoreVariantsIntegrationTest#test2DModel`, 20:110980, is",
+        "`CNN_2D=1.756` in GATK on the CI runner (run 51693782743) and 1.755 in the port. The same image and",
+        "command under Rosetta (2026-12-25) print 1.755, from 1.755499840 at four threads and 1.755498886 at",
+        "one: GATK's own runs lie eight units in the last place apart, two under the 1.7555 that rounds up."
       ]
     },
     {
