@@ -747,13 +747,9 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     first_refusal(parser, first, whole, shard_size)?;
     refuse_vcf_name(&output)?;
     if genotypes {
-        // shortcut: the executor's message names the lost task and its host, which no two runs
-        // share; the stage's log line is what the covering array compares, and it is exact.
+        // The covering array compares this line of the log.
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
-        return Err(Thrown::non_user(
-            "org.apache.spark.SparkException",
-            format!("Job aborted due to stage failure: Task 0 in stage 1.0 failed 1 times: {KRYO}"),
-        ));
+        return Err(job_aborted(KRYO));
     }
     if kept.is_empty()
         && !touches_block
@@ -777,7 +773,9 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     let sizes = (shard_size, 0);
     let kept = kept.into_iter().map(Ok);
     for shard in per_shard(&contigs, whole, sizes, shuffle, kept, at, name) {
-        let (shard, variants) = shard?;
+        // The shards are cut inside the job that writes them.
+        let (shard, variants) =
+            shard.map_err(|refused| job_aborted(&refused.message.unwrap_or_default()))?;
         // `getVariantsFunction`: a variant is written from the shard it starts in, if there is one.
         for locus in variants {
             if !(shard.start..=shard.end).contains(&locus.start) {
@@ -2376,6 +2374,11 @@ fn write_job(thrown: Thrown) -> Thrown {
     let Some(cause) = thrown.message.as_ref().and_then(cause) else {
         return thrown;
     };
+    job_aborted(&cause)
+}
+
+/// What the driver throws over a failure in the job that writes, `cause` staying in the log.
+pub(super) fn job_aborted(cause: &str) -> Thrown {
     eprintln!("ERROR Utils - Aborting task\n{cause}");
     Thrown::non_user("org.apache.spark.SparkException", "Job aborted.")
 }
@@ -2552,7 +2555,7 @@ fn write_sv_vcf(
         text.push('\n');
     }
     let text = gatk_engine::vcf_text::fill_text(&text);
-    create_file(output, text.as_bytes())
+    create_file(output, &gatk_engine::vcf_text::written(&text))
 }
 
 /// `DiscoverVariantsFromContigAlignmentsArgumentCollection.validate`.

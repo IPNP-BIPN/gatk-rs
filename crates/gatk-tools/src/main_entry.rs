@@ -192,9 +192,22 @@ impl Thrown {
         is_user_exception(self.failure)
     }
 
+    /// An `Error` other than running out of memory is no `Exception`: `mainEntry` catches neither, so
+    /// the JVM's own handler prints it and exits 1.
+    fn is_uncaught(&self) -> bool {
+        self.failure == Failure::Other
+            && self.exception.starts_with("java.lang.")
+            && self.exception.ends_with("Error")
+            && self.exception != "java.lang.OutOfMemoryError"
+    }
+
     /// The status `mainEntry` exits with.
     pub fn status(&self) -> i32 {
-        exit_status(self.failure)
+        if self.is_uncaught() {
+            1
+        } else {
+            exit_status(self.failure)
+        }
     }
 
     /// What the handler writes to stderr, which is not the same text for the two of them.
@@ -202,7 +215,12 @@ impl Thrown {
         if self.is_user() {
             user_exception_report(self.message.as_deref().unwrap_or_default())
         } else {
-            non_user_exception_report(self.exception, self.message.as_deref())
+            let report = non_user_exception_report(self.exception, self.message.as_deref());
+            if self.is_uncaught() {
+                format!("Exception in thread \"main\" {report}")
+            } else {
+                report
+            }
         }
     }
 }

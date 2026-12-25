@@ -54,6 +54,10 @@ PARALLEL = {
 REGIONS = {"HaplotypeCaller", "HaplotypeCallerSpark", "RampedHaplotypeCaller", "Mutect2"}
 
 
+# The tools that fit their model on `RAYON_NUM_THREADS` threads: every row as well.
+MODELS = {"FilterMutectCalls", "VariantRecalibrator"}
+
+
 # The arrays' BWA fixtures hold a few reads, too few to fill a batch per thread: this holds
 # thousands.
 LARGER = (
@@ -64,17 +68,18 @@ LARGER = (
 
 
 def spark_arrays():
-    """Every non-empty t=2 array of a Spark tool or of a region caller, as `(tool, array)` pairs.
+    """Every non-empty t=2 array of a Spark tool, a region caller or a model tool, as `(tool, array)` pairs.
 
     A Spark tool is one whose arguments name a Spark master; it is recognised here by its array
-    file's name ending in `Spark`. A region caller is one of `REGIONS`.
+    file's name ending in `Spark`. A region caller is one of `REGIONS`,
+    a model tool one of `MODELS`.
     """
     found = []
     for path in sorted(run_array.ARRAYS.glob("*.t2.json")):
         array = json.loads(path.read_text())
         rows = array.get("array", [])
         name = path.name.split(".")[0]
-        if (name.endswith("Spark") or name in REGIONS) and rows:
+        if (name.endswith("Spark") or name in REGIONS | MODELS) and rows:
             found.append((array["tool"], array))
     return found
 
@@ -222,7 +227,7 @@ def main(argv):
         for tool, array in spark_arrays():
             if options.tool and tool not in options.tool:
                 continue
-            rows = array["array"] if tool in PARALLEL | REGIONS else sample(array["array"], options.rows)
+            rows = array["array"] if tool in PARALLEL | REGIONS | MODELS else sample(array["array"], options.rows)
             held = array.get("excluded", [])
             positional = run_array.positional_values(tool)
             tagged = run_array.tagged_arguments(tool)

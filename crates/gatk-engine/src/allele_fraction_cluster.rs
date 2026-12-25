@@ -218,19 +218,23 @@ pub fn learn_beta_binomial(
 ) -> Result<BetaDistributionShape, ShapeError> {
     let mut alpha = shape.alpha();
     let mut beta = shape.beta();
+    let mut steps = [[0.0; 6]; 49];
     for _ in 0..NUM_EPOCHS {
         for (index, datum) in data.iter().enumerate() {
             let alt = datum.alt_count() as f64;
             let reference = (datum.total_count() - datum.alt_count()) as f64;
             let [of_total_plus_alpha_plus_beta, of_alpha_plus_beta, of_alpha_plus_alt, of_alpha, of_beta_plus_reference, of_beta] =
-                digammas([
-                    datum.total_count() as f64 + alpha + beta,
-                    alpha + beta,
-                    alpha + alt,
-                    alpha,
-                    beta + reference,
-                    beta,
-                ]);
+                digammas(
+                    [
+                        datum.total_count() as f64 + alpha + beta,
+                        alpha + beta,
+                        alpha + alt,
+                        alpha,
+                        beta + reference,
+                        beta,
+                    ],
+                    &mut steps,
+                );
             let alpha_gradient =
                 of_alpha_plus_alt - of_total_plus_alpha_plus_beta - of_alpha + of_alpha_plus_beta;
             let beta_gradient = of_beta_plus_reference - of_total_plus_alpha_plus_beta - of_beta
@@ -248,15 +252,15 @@ fn digamma(x: f64) -> f64 {
 }
 
 /// [`digamma`] of each: below 49 it is `digamma(x + 1) - 1 / x`, up to forty-nine divisions, which
-/// the values take together here. The same operations in the same order for each of them.
-fn digammas(values: [f64; 6]) -> [f64; 6] {
+/// the values take together here. The same operations in the same order for each of them. `steps` is
+/// room to work in.
+fn digammas(values: [f64; 6], steps: &mut [[f64; 6]; 49]) -> [f64; 6] {
     // `Gamma.S_LIMIT` and `Gamma.C_LIMIT`.
     if values.iter().any(|value| *value <= 1e-5) {
         return values.map(digamma);
     }
     let mut at = values;
-    let mut steps = [[0.0; 6]; 49];
-    for step in &mut steps {
+    for step in steps.iter_mut() {
         *step = at;
         for at in &mut at {
             *at = if *at < 49.0 { *at + 1.0 } else { *at };
@@ -388,7 +392,7 @@ mod tests {
         }
         for values in sets {
             assert_eq!(
-                digammas(values).map(f64::to_bits),
+                digammas(values, &mut [[0.0; 6]; 49]).map(f64::to_bits),
                 values.map(|value| digamma(value).to_bits()),
                 "{values:?}"
             );

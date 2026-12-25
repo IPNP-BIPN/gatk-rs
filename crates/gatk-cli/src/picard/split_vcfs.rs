@@ -189,12 +189,19 @@ fn file_positions(parser: &Parser, text: &str, output: &str) -> Result<Positions
             end,
         ));
     }
+    // `vcf_text::written` makes a byte of each character.
+    let more: Vec<usize> = (text.bytes().enumerate())
+        .filter(|(_, byte)| byte & 0xc0 == 0x80)
+        .map(|(offset, _)| offset)
+        .collect();
+    let place = move |offset| offset - more.partition_point(|&at| at < offset);
     if !block(output) {
-        return Ok((Box::new(|offset| offset as i64), text.len() as i64));
+        let end = place(text.len()) as i64;
+        return Ok((Box::new(move |offset| place(offset) as i64), end));
     }
     let (level, _) = output_compression(parser);
     let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-    std::io::Write::write_all(&mut writer, text.as_bytes())
+    std::io::Write::write_all(&mut writer, &gatk_engine::vcf_text::written(text))
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
     let compressed = writer
         .finish()
@@ -202,7 +209,9 @@ fn file_positions(parser: &Parser, text: &str, output: &str) -> Result<Positions
     let end = compressed
         .len()
         .saturating_sub(gatk_engine::bgzf::EOF_BLOCK.len());
-    Ok((Box::new(virtual_offsets(&compressed)), (end as i64) << 16))
+    let at = virtual_offsets(&compressed);
+    let end = (end as i64) << 16;
+    Ok((Box::new(move |offset| at(place(offset))), end))
 }
 
 #[cfg(test)]

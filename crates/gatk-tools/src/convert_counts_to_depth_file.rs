@@ -137,11 +137,20 @@ fn decode(line: &str) -> Result<DepthEvidence, Refused> {
             message: format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
         });
     }
+    let count = number(3)?;
+    if count < 0 {
+        return Err(Refused {
+            java_class: "java.lang.IllegalArgumentException",
+            message: format!(
+                "Can't construct SimpleCount with negative count at {contig}:{start}-{end}."
+            ),
+        });
+    }
     Ok(DepthEvidence {
         contig: contig.to_string(),
         start,
         end,
-        counts: vec![number(3)?],
+        counts: vec![count],
     })
 }
 

@@ -537,6 +537,21 @@ impl BlockMap {
     }
 }
 
+/// The text of `bytes`, each byte that is not UTF-8 being a `?`: what an index says of a line is where
+/// its bytes are.
+pub fn text_in_place(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| {
+        let mut bytes = error.into_bytes();
+        let mut from = 0;
+        while let Err(error) = std::str::from_utf8(&bytes[from..]) {
+            let bad = from + error.valid_up_to();
+            from = error.error_len().map_or(bytes.len(), |length| bad + length);
+            bytes[bad..from].fill(b'?');
+        }
+        String::from_utf8(bytes).expect("what was not UTF-8 is replaced")
+    })
+}
+
 /// Decompress the stream and record where each block began on both sides of it.
 fn block_map(compressed: &[u8], path: &str) -> Result<(String, BlockMap), Refusal> {
     let refused = |detail: String| Refusal::NotBlockCompressed {
@@ -557,9 +572,8 @@ fn block_map(compressed: &[u8], path: &str) -> Result<(String, BlockMap), Refusa
         return Err(refused("the file is empty".to_string()));
     }
     let text_length = text.len();
-    let text = String::from_utf8(text).map_err(|error| refused(format!("{error}")))?;
     Ok((
-        text,
+        text_in_place(text),
         BlockMap {
             blocks,
             text_length,
@@ -834,10 +848,9 @@ impl DisqTabix {
 }
 
 /// [`build_tabix`] in one pass over the blocks, holding a line at a time rather than the text and
-/// every feature. `None` wherever `build_tabix`, or the whole text's UTF-8 check before it, would
-/// refuse (a block that does not decode, an empty file, text that is not UTF-8, a line the codec
-/// refuses, features out of order, a feature the creator refuses), so the caller then runs the
-/// whole one, which refuses in its own words and order.
+/// every feature. `None` wherever `build_tabix` would refuse (a block that does not decode, an empty
+/// file, a line the codec refuses, features out of order, a feature the creator refuses), so the
+/// caller then runs the whole one, which refuses in its own words and order.
 ///
 /// Each line's pointer is the block its first byte is in and that byte's offset there, as
 /// `BlockMap` gives it, and the end is the address past the last block.
@@ -854,7 +867,7 @@ pub fn build_tabix_streamed(
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last: Option<Feature> = None;
     let mut add = |line: &[u8], pointer: i64| -> Option<()> {
-        let line = std::str::from_utf8(line).ok()?;
+        let line = &*String::from_utf8_lossy(line);
         let Some((feature, pointer)) = lines.feature(line, pointer).ok()? else {
             return Some(());
         };

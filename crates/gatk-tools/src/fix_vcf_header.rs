@@ -39,6 +39,7 @@ use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::standard_header_lines::{standard_format_line, PRIMARY_KEYS};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
+use std::collections::HashSet;
 
 /// The descriptions the tool invents, one per kind of line.
 pub const FILTER_DESCRIPTION: &str =
@@ -157,7 +158,8 @@ pub fn fix(input: &str, check_first_n_records: i32) -> Result<String, FixError> 
 pub struct Invented {
     existing: VcfHeader,
     added: Vec<HeaderLine>,
-    seen: Vec<(String, String)>,
+    /// The names met, of filters, of INFO and of FORMAT.
+    seen: [HashSet<String>; 3],
 }
 
 impl Invented {
@@ -165,35 +167,40 @@ impl Invented {
         Invented {
             existing: existing.clone(),
             added: Vec::new(),
-            seen: Vec::new(),
+            seen: Default::default(),
         }
     }
 
     pub fn look(&mut self, record: &VariantContext) {
-        let existing = &self.existing;
+        let Invented {
+            existing,
+            added,
+            seen: [filters, infos, formats],
+        } = self;
+        let mut meet =
+            |seen: &mut HashSet<String>, key, id: &str, line: &dyn Fn() -> HeaderLine| {
+                if !seen.contains(id) {
+                    seen.insert(id.to_string());
+                    if !has_line(existing, key, id) {
+                        added.push(line());
+                    }
+                }
+            };
         // `getFilters()` is empty for a passing record, so PASS invents nothing.
-        for filter in record.filters.iter().flatten() {
-            let key = ("FILTER".to_string(), filter.clone());
-            if !has_line(existing, "FILTER", filter) && !self.seen.contains(&key) {
-                self.added.push(invented_filter(filter));
-                self.seen.push(key);
-            }
+        for id in record.filters.iter().flatten() {
+            meet(filters, "FILTER", id, &|| invented_filter(id));
         }
         for (id, _) in &record.attributes {
-            let key = ("INFO".to_string(), id.clone());
-            if !has_line(existing, "INFO", id) && !self.seen.contains(&key) {
-                self.added.push(invented("INFO", id, INFO_DESCRIPTION));
-                self.seen.push(key);
-            }
+            meet(infos, "INFO", id, &|| {
+                invented("INFO", id, INFO_DESCRIPTION)
+            });
         }
         for genotype in &record.genotypes {
             // `getExtendedAttributes()`, which is everything but the typed fields.
             for (id, _) in &genotype.extended {
-                let key = ("FORMAT".to_string(), id.clone());
-                if !has_line(existing, "FORMAT", id) && !self.seen.contains(&key) {
-                    self.added.push(invented("FORMAT", id, FORMAT_DESCRIPTION));
-                    self.seen.push(key);
-                }
+                meet(formats, "FORMAT", id, &|| {
+                    invented("FORMAT", id, FORMAT_DESCRIPTION)
+                });
             }
         }
     }

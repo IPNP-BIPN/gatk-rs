@@ -13,12 +13,13 @@ use gatk_barclay::Parser;
 use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::picard_gather_vcfs::{
-    assert_same_dictionary, checked_order, dictionary, gather, Arguments, Failure, Input,
+    assert_same_dictionary, checked_order, comparator_of, dictionary, gather, gathered_header,
+    Arguments, Failure, Input,
 };
 
 use super::{
-    absolute, assert_readable, assert_writable, read_refusal, thrown, unroll_paths, vcf_prefix,
-    vcf_text, write_vcf,
+    absolute, assert_readable, assert_writable, in_turn, read_refusal, thrown, unroll_paths,
+    vcf_lines, vcf_prefix, vcf_text, write_vcf, VcfStream,
 };
 use crate::runners::{argument, arguments, flag, java_path_uri, output_compression, unread_vcf};
 
@@ -38,6 +39,14 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
                 .iter()
                 .any(|extension| lower.ends_with(extension))
     });
+    let args = Arguments {
+        comments: arguments(parser, "COMMENT"),
+        create_index: flag(parser, "CREATE_INDEX"),
+        reorder_input_by_first_variant: flag(parser, "REORDER_INPUT_BY_FIRST_VARIANT"),
+    };
+    if !block_copy && streamed(parser, &paths, &output, &args).is_some() {
+        return Ok(0);
+    }
     // Block copying reads each file's first record, which `VCFFileReader` decodes with the one
     // after it; the records past those are copied as bytes and never decoded.
     let texts: Vec<String> = paths
@@ -55,11 +64,6 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
         .zip(&texts)
         .map(|(path, text)| Input { path, text })
         .collect();
-    let args = Arguments {
-        comments: arguments(parser, "COMMENT"),
-        create_index: flag(parser, "CREATE_INDEX"),
-        reorder_input_by_first_variant: flag(parser, "REORDER_INPUT_BY_FIRST_VARIANT"),
-    };
 
     // The first header is read before the `try`.
     let header = &texts[0][..crate::vcf_stream::header_end(&texts[0]).unwrap_or(texts[0].len())];
@@ -130,6 +134,36 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
             Ok(1)
         }
     }
+}
+
+/// The conventional gathering, a record at a time. `None` on any refusal, having written nothing, so
+/// the run above refuses in its own words and order.
+fn streamed(parser: &Parser, paths: &[String], output: &str, args: &Arguments) -> Option<()> {
+    // Each input is opened twice.
+    let plain = |path: &String| {
+        !crate::bcf::is_bcf(path) && std::fs::metadata(path).is_ok_and(|file| file.is_file())
+    };
+    if !paths.iter().all(plain) {
+        return None;
+    }
+    let texts: Vec<String> = (paths.iter())
+        .map(|path| vcf_prefix(path, 2).ok())
+        .collect::<Option<_>>()?;
+    let inputs: Vec<Input> = (paths.iter().zip(&texts))
+        .map(|(path, text)| Input { path, text })
+        .collect();
+    let order = checked_order(&inputs, args).ok()?;
+    let (text, _) = vcf_lines(&order[0])?.read_header().ok()?;
+    let first = gatk_engine::feature_reader::read_vcf(&text).ok()?;
+    let header = gathered_header(first.header, args);
+    let comparator = comparator_of(&header);
+    let mut out = VcfStream::create(parser, output, &header, args.create_index, None)?;
+    in_turn(
+        &order,
+        |next, last| comparator.compare(next, last).is_ok_and(|order| order > 0),
+        |record| out.write(record),
+    )?;
+    out.finish(parser)
 }
 
 fn log(level: &str, message: &str) -> String {

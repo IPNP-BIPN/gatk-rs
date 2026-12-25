@@ -18,6 +18,7 @@ use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::tool_declarations::Declaration;
 use htsjdk_bgzf::read::is_valid_block_header;
+use htsjdk_vcf::variant::VariantContext;
 use std::io::{BufRead, BufReader};
 
 use crate::runners::{argument, flag, java_path_uri, scalar};
@@ -218,23 +219,6 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
                 stdout,
                 stderr,
                 status,
-            }
-        }
-        // An `Error` other than running out of memory is no `Exception`: `mainEntry` catches
-        // neither, so the JVM's own handler prints it and exits 1.
-        Err(thrown)
-            if thrown.exception.starts_with("java.lang.")
-                && thrown.exception.ends_with("Error")
-                && thrown.exception != "java.lang.OutOfMemoryError" =>
-        {
-            stderr.push_str(&format!(
-                "Exception in thread \"main\" {}",
-                main_entry::non_user_exception_report(thrown.exception, thrown.message.as_deref())
-            ));
-            crate::Outcome {
-                stdout,
-                stderr,
-                status: 1,
             }
         }
         Err(thrown) => {
@@ -674,6 +658,32 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
     let bytes = inflating(BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
     Some(crate::vcf_stream::LineReader::new(bytes, false))
+}
+
+/// The records of `paths`, one file after the other, handed to `write` as they are read. `None` when
+/// `follows` refuses a file's first record after the one written last, or at any other refusal.
+pub(crate) fn in_turn(
+    paths: &[String],
+    follows: impl Fn(&VariantContext, &VariantContext) -> bool,
+    mut write: impl FnMut(&VariantContext) -> Option<()>,
+) -> Option<()> {
+    use crate::vcf_stream::{Body, Records};
+    let mut last: Option<VariantContext> = None;
+    for path in paths {
+        let mut lines = vcf_lines(path)?;
+        let (text, header_lines) = lines.read_header().ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
+        let records = Records::new(Body::Stream(lines), &file, header_lines).deferring(&file);
+        for (at, record) in records.enumerate() {
+            let record = record.ok()?;
+            if at == 0 && last.as_ref().is_some_and(|last| !follows(&record, last)) {
+                return None;
+            }
+            write(&record)?;
+            last = Some(record);
+        }
+    }
+    Some(())
 }
 
 /// The end of a file that `check_termination` looks at: the last block's worth, or all of it.

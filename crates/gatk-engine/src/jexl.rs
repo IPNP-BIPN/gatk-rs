@@ -58,6 +58,7 @@
 //! [`JexlError::Unsupported`]. A wrong answer would be indistinguishable from a right one in a
 //! filter that returns a boolean; a refusal is not.
 
+use htsjdk_vcf::genotype_likelihoods::parse_java_double;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -193,8 +194,10 @@ fn to_double(value: &Value) -> Result<f64, JexlError> {
             if trimmed.is_empty() {
                 Ok(f64::NAN)
             } else {
-                parse_java_double(trimmed)
-                    .ok_or_else(|| JexlError::NumberFormat(format!("For input string: \"{s}\"")))
+                // `Double.parseDouble` quotes the text without the space around it.
+                parse_java_double(trimmed).ok_or_else(|| {
+                    JexlError::NumberFormat(format!("For input string: \"{trimmed}\""))
+                })
             }
         }
     }
@@ -260,19 +263,6 @@ fn parse_java_long(text: &str) -> Option<i64> {
     }
     let magnitude: i64 = text[start..].parse().ok()?;
     Some(if negative { -magnitude } else { magnitude })
-}
-
-/// `Double.parseDouble`, restricted to what a read attribute can hold: an optional sign, digits, a
-/// decimal point and an exponent. Java also accepts hexadecimal floats and a trailing `d`/`f`,
-/// which are refused here rather than mis-parsed.
-fn parse_java_double(text: &str) -> Option<f64> {
-    let ok = text
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
-    if !ok {
-        return None;
-    }
-    text.parse::<f64>().ok()
 }
 
 /// `Float.toString`, as the pinned Java 17 prints it (htsjdk-rs decision 0046). Rust's `{}`

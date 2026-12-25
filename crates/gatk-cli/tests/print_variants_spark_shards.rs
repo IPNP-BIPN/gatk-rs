@@ -11,6 +11,26 @@ const SITES: &str = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
                      chr1\t301\t.\tA\tC\t.\t.\t.\n\
                      chr2\t120\t.\tT\tA\t.\t.\t.\n";
 
+/// What GATK 4.7.0.0 ends with where the job that writes the variants fails.
+const ABORTED: &str = "org.apache.spark.SparkException: Job aborted.\n";
+
+struct Outcome {
+    status: i32,
+    stderr: String,
+}
+
+/// The binary by itself, whose log has what a failed job's "Job aborted." leaves out.
+fn spawned(args: &[String]) -> Outcome {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(args)
+        .output()
+        .expect("the binary");
+    Outcome {
+        status: run.status.code().expect("an exit code"),
+        stderr: String::from_utf8(run.stderr).expect("text"),
+    }
+}
+
 #[test]
 fn a_variant_is_printed_from_the_shard_it_starts_in() {
     let dir = std::env::temp_dir().join(format!("gatk-cli-shards-{}", std::process::id()));
@@ -30,7 +50,7 @@ fn a_variant_is_printed_from_the_shard_it_starts_in() {
     }
     let run = |args: &[&str]| {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
-        gatk_cli::run(&args)
+        spawned(&args)
     };
     let unsharded = "Can't do comparison because Locatables' contigs not found in sequence \
                      dictionary";
@@ -84,7 +104,7 @@ fn variants_that_come_after_their_shard_are_lost() {
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let run = |args: &[&str]| {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
-        gatk_cli::run(&args)
+        spawned(&args)
     };
     let (long, short) = (
         "##contig=<ID=chr1,length=20000>\n",
@@ -170,6 +190,8 @@ fn variants_that_come_after_their_shard_are_lost() {
         );
         if let Err(refusal) = expected {
             assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
+            let aborted = outcome.stderr.contains(ABORTED);
+            assert_eq!(aborted, refusal == too_long, "{}", outcome.stderr);
             continue;
         }
         let written = std::fs::read_to_string(&output).expect("the output");
@@ -208,7 +230,7 @@ fn an_output_that_disq_has_no_format_for_is_refused() {
     ] {
         let output = path(name);
         let print = ["PrintVariantsSpark", "-V", &input, "-O", &output];
-        let outcome = gatk_cli::run(&print.map(String::from));
+        let outcome = spawned(&print.map(String::from));
         assert_eq!(outcome.status, expected, "{name}: {}", outcome.stderr);
         assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
         let made = std::path::Path::new(&output).exists();
@@ -237,7 +259,7 @@ fn the_index_of_the_variants_is_over_every_contig() {
         std::fs::write(&input, text).expect("the variants");
         let args = ["PrintVariantsSpark", "-V", &input, "-O", &output];
         let args = [&args[..], more].concat();
-        gatk_cli::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+        spawned(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
     };
     let (jump, back) = (
         "chr1:9000 chr1:12000 chr1:50 chr2:100 chr1:300 chr2:50",
@@ -274,6 +296,7 @@ fn the_index_of_the_variants_is_over_every_contig() {
         let outcome = print(sites, &[]);
         assert_eq!(outcome.status, 3, "{sites}: {}", outcome.stderr);
         assert!(outcome.stderr.contains(&refusal), "{}", outcome.stderr);
+        assert!(outcome.stderr.contains(ABORTED), "{}", outcome.stderr);
         assert!(!std::path::Path::new(&output).exists(), "{sites}");
         let outcome = print(sites, &["--create-output-variant-index", "false"]);
         assert_eq!(outcome.status, 0, "{sites}: {}", outcome.stderr);

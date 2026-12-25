@@ -20,10 +20,12 @@ pub struct Driving {
     pub path: String,
     /// The file's text, decompressed if it was block compressed.
     pub text: String,
-    /// The file, without its records when `queried` is to have them.
+    /// The file, without its records when the codec refuses one: `queried` is to have them.
     pub file: htsjdk_vcf::reader::VcfFile,
-    /// The records [`DrivingVariants::reached`] asks for of a file that holds one the codec refuses.
-    queried: Option<std::sync::OnceLock<Vec<VariantContext>>>,
+    refused: bool,
+    /// The records [`DrivingVariants::reached`] asks for of such a file, and of one whose index does
+    /// not have its lines where they are.
+    queried: std::sync::OnceLock<Vec<VariantContext>>,
 }
 
 /// `MultiVariantDataSource` once constructed.
@@ -106,15 +108,12 @@ pub fn open_unchecked(
         super::variant_type_refusal(&path)?;
         super::feature_index_refusal(&input.display(), &path)?;
         let (_, text) = super::open_feature_input(&path)?;
-        let (file, queried) = match super::read_driving_vcf(&path, &text, None) {
-            Ok(file) => (file, None),
+        let (file, refused) = match super::read_driving_vcf(&path, &text, None) {
+            Ok(file) => (file, false),
             // The queries tell whether they meet the record.
             Err(_) if queried => {
                 let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
-                (
-                    super::parsed_vcf(&path, &text[..end])?,
-                    Some(<_>::default()),
-                )
+                (super::parsed_vcf(&path, &text[..end])?, true)
             }
             Err(bad) => return Err(bad_record(&input, bad)),
         };
@@ -123,7 +122,8 @@ pub fn open_unchecked(
             path,
             text,
             file,
-            queried,
+            refused,
+            queried: <_>::default(),
         });
     }
     assemble(opened, cross_validate)
@@ -153,17 +153,19 @@ pub fn open_streamed(
             path,
             text,
             file,
-            queried: None,
+            refused: false,
+            queried: <_>::default(),
         });
         readers.push((reader, lines));
     }
     Some((assemble(opened, cross_validate).ok()?, readers))
 }
 
-/// The lines of the VCF at `path` that a traversal of `intervals` reaches, some before the first
-/// interval's among them, `lines` being its reader past the header, and the traversal their records
-/// go through: read from where the index puts the first interval. `None` when there is no index to
-/// query or the file has the contigs in another order, which the whole read answers.
+/// The lines of the VCF at `path` that a traversal of `intervals` reaches, some of those between
+/// them and before the first among them, `lines` being its reader past the header, and the traversal
+/// their records go through. `None` when there is no index to query or the file has the contigs in
+/// another order, which the whole read answers; it also answers where the lines end in an error, as
+/// they do when the index does not have them where they are.
 pub(super) fn reached_lines(
     path: &str,
     mut lines: LineReader,
@@ -174,18 +176,12 @@ pub(super) fn reached_lines(
         if !super::follows(path, spans.iter().map(|span| span.contig.as_str())) {
             return None;
         }
-        let (first, index) = (&spans[0], format!("{path}.tbi"));
-        if let Some(seeked) =
-            super::genomicsdb_import_runner::seek_to(path, &index, &first.contig, first.start)
-        {
-            lines = seeked;
+        let long = crate::index_places::LongReader::beside(path)?;
+        lines = crate::index_places::lines_near(long, spans).of(path);
+        // A block compressed file's reader decodes no line outside a query.
+        if !super::has_block_compressed_extension(path) {
+            traversal = traversal.map(Traversal::decoding);
         }
-        let (asked, blocks) = (path.to_string(), queried_blocks(path, spans));
-        let spans = spans.to_vec();
-        let unplaced = move |from: usize, contig: &str, start| {
-            super::feature_queries::read_unplaced(&asked, &spans[from..], (contig, start))
-        };
-        traversal = traversal.map(|traversal| traversal.queried(blocks, unplaced));
     }
     Some((lines, traversal))
 }
@@ -199,23 +195,6 @@ pub(super) fn reached_records<'a>(
 ) -> Option<Records<'a>> {
     let (lines, traversal) = reached_lines(path, lines, intervals)?;
     Some(Records::new(Body::Stream(lines), file, header_lines).through(traversal))
-}
-
-/// The bytes of the plain VCF at `path` that htsjdk reads for a query of each of `spans`, by its
-/// Tribble index; none for a block compressed one, whose reader decodes no line outside a query.
-fn queried_blocks(path: &str, spans: &[gatk_engine::interval::SimpleInterval]) -> Vec<(u64, u64)> {
-    let index = super::index_feature_file::default_output(path);
-    let bytes = std::fs::read(&index).unwrap_or_default();
-    let Ok(index) = htsjdk_tribble::index::TribbleIndex::read(&bytes) else {
-        return Vec::new();
-    };
-    let of = |span: &gatk_engine::interval::SimpleInterval| {
-        let blocks = (index.blocks(&span.contig, span.start - 1, span.end)).unwrap_or_default();
-        let from = blocks.first().map_or(0, |first| first.start);
-        let to = blocks.last().map_or(0, |last| last.start + last.size);
-        (from as u64, to as u64)
-    };
-    spans.iter().map(of).collect()
 }
 
 /// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.
@@ -370,16 +349,16 @@ impl DrivingVariants {
         }
         (self.inputs.iter())
             .map(|driving| {
-                let records = match &driving.queried {
-                    None => &driving.file.records,
-                    Some(queried) => match queried.get() {
-                        Some(records) => records,
-                        None => {
-                            let read = super::read_driving_vcf(&driving.path, &driving.text, spans)
-                                .map_err(|bad| bad_record(&driving.input, bad))?;
-                            queried.get_or_init(|| read.records)
-                        }
-                    },
+                let records = match driving.queried.get() {
+                    Some(records) => records,
+                    None if !driving.refused && super::scanned(&driving.path, spans) => {
+                        &driving.file.records
+                    }
+                    None => {
+                        let read = super::read_driving_vcf(&driving.path, &driving.text, spans)
+                            .map_err(|bad| bad_record(&driving.input, bad))?;
+                        driving.queried.get_or_init(|| read.records)
+                    }
                 };
                 let loci: Vec<Spanned> = (records.iter())
                     .filter(|record| super::iterated(&driving.path, record.stop))

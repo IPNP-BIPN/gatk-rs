@@ -281,6 +281,7 @@ impl Sink {
 
     /// Text that ends in a newline: the header, or one record.
     fn write(&mut self, text: &str) -> Option<()> {
+        let bytes = gatk_engine::vcf_text::written(text);
         match (&mut self.body, &mut self.index) {
             (Written::Text(file), index) => {
                 if let Index::Tribble(index) = index {
@@ -288,7 +289,7 @@ impl Sink {
                         index.add_line(line);
                     }
                 }
-                file.write_all(text.as_bytes()).ok()
+                file.write_all(&bytes).ok()
             }
             (Written::Block(writer), index) => {
                 if let Index::Tabix(creator, order) = index {
@@ -309,7 +310,7 @@ impl Sink {
                         creator.add_feature(entry, at).ok()?;
                     }
                 }
-                writer.write_all(text.as_bytes()).ok()
+                writer.write_all(&bytes).ok()
             }
         }
     }

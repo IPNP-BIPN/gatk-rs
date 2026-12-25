@@ -531,7 +531,7 @@ pub struct Arguments {
     pub eval_filter_names: Vec<String>,
     pub strat_intervals: Option<Track>,
     pub known_cnvs: Option<Track>,
-    pub gold_standard: Option<Vec<VariantContext>>,
+    pub gold_standard: Option<Track>,
     /// `createSampleDBFromPedigreeAndDataSources`: the PED, with the driving inputs' samples
     /// added. Empty without `--pedigree`.
     pub sample_db: gatk_engine::sample_db::SampleDb,
@@ -1832,13 +1832,10 @@ impl Evaluator {
                         }
                     }
                     VcType::Indel => {
-                        let gold = arguments.gold_standard.as_ref().is_some_and(|gold| {
-                            gold.iter().any(|record| {
-                                record.contig == eval.contig
-                                    && record.start <= eval.start
-                                    && eval.start <= record.stop
-                            })
-                        });
+                        let gold = match &arguments.gold_standard {
+                            Some(track) => !track(&eval.contig, eval.start, eval.start)?.is_empty(),
+                            None => false,
+                        };
                         summary.indel_sites += 1;
                         if !is_biallelic(eval) {
                             summary.multiallelic_indel_sites += 1;

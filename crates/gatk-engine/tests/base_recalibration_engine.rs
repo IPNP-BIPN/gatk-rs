@@ -394,11 +394,20 @@ fn known_site_edges_are_the_references() {
             end,
         };
         let covered: String = calculate_known_sites(&record, &[site])
+            .expect("a site")
             .iter()
             .map(|&b| if b { '1' } else { '0' })
             .collect();
         assert_eq!(covered, expected, "{cigar} at 100, site {start}-{end}");
     }
+    let reversed = SimpleInterval {
+        contig: "chr1".to_string(),
+        start: 105,
+        end: 103,
+    };
+    let refused = calculate_known_sites(&read("r", "10M", 100, "AAAAAAAAAA", 0), &[reversed])
+        .expect_err("Arrays.fill takes no such range");
+    assert_eq!(refused.message(), "fromIndex(5) > toIndex(4)");
 }
 
 /// An `N` moves the reference cursor and not the read's. The corpus's reference repeats `ACGT`,

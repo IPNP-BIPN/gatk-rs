@@ -108,71 +108,17 @@ pub fn filter_records(
     records: &[VariantContext],
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
-    mask: &Mask,
+    masked: &dyn Fn(&VariantContext) -> bool,
     arguments: &Arguments,
 ) -> Result<Vec<Filtered>, Refusal> {
     let clusters = Clusters::new(records, arguments);
     let (site, genotype) = (site_expressions, genotype_expressions);
-    filter_among(records, &clusters, site, genotype, mask, arguments)
-}
-
-/// The filters of `records`, whose neighbours `clusters` holds.
-pub fn filter_among(
-    records: &[VariantContext],
-    clusters: &Clusters,
-    site_expressions: &[MatchExp],
-    genotype_expressions: &[MatchExp],
-    mask: &Mask,
-    arguments: &Arguments,
-) -> Result<Vec<Filtered>, Refusal> {
-    records
-        .iter()
+    (records.iter())
         .map(|record| {
-            filter_one(
-                record,
-                clusters,
-                site_expressions,
-                genotype_expressions,
-                mask,
-                arguments,
-            )
+            let masked = masked(record);
+            filter_one(record, &clusters, site, genotype, masked, arguments)
         })
         .collect()
-}
-
-/// Where the mask's features are: by contig, the starts in order, each with the furthest stop of the
-/// features up to it.
-#[derive(Default)]
-pub struct Mask(std::collections::HashMap<String, Vec<(i32, i32)>>);
-
-impl FromIterator<(String, i32, i32)> for Mask {
-    fn from_iter<I: IntoIterator<Item = (String, i32, i32)>>(features: I) -> Self {
-        let mut contigs: std::collections::HashMap<String, Vec<(i32, i32)>> = Default::default();
-        for (contig, start, stop) in features {
-            contigs.entry(contig).or_default().push((start, stop));
-        }
-        for spans in contigs.values_mut() {
-            spans.sort_unstable();
-            let mut furthest = i32::MIN;
-            for (_, stop) in spans {
-                furthest = furthest.max(*stop);
-                *stop = furthest;
-            }
-        }
-        Mask(contigs)
-    }
-}
-
-impl Mask {
-    /// Whether a feature overlaps `record` extended by `extension` both ways.
-    fn overlaps(&self, record: &VariantContext, extension: i32) -> bool {
-        let from = (record.start as i32).saturating_sub(extension);
-        let to = (record.stop as i32).saturating_add(extension);
-        self.0.get(&record.contig).is_some_and(|spans| {
-            let reached = spans.partition_point(|(start, _)| *start <= to);
-            reached > 0 && from <= spans[reached - 1].1
-        })
-    }
 }
 
 /// The SNPs of every contig by start, so the cluster test of one SNP reads only those around it:
@@ -267,7 +213,7 @@ pub fn filter_one(
     clusters: &Clusters,
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
-    mask: &Mask,
+    masked: bool,
     arguments: &Arguments,
 ) -> Result<Filtered, Refusal> {
     // `invalidatePreviousFilters` empties the record BEFORE anything is added, so a filter it
@@ -280,11 +226,8 @@ pub fn filter_one(
 
     // The mask is only added when it is not already there, which is what `isMaskFilterPresent`
     // guards.
-    if !filters.contains(&arguments.mask_name) {
-        let overlaps = mask.overlaps(record, arguments.mask_extension);
-        if overlaps != arguments.filter_records_not_in_mask {
-            filters.push(arguments.mask_name.clone());
-        }
+    if !filters.contains(&arguments.mask_name) && masked != arguments.filter_records_not_in_mask {
+        filters.push(arguments.mask_name.clone());
     }
 
     if clusters.hold(record, arguments) {
@@ -534,7 +477,7 @@ mod tests {
             &records,
             &expressions,
             &[],
-            &Mask::default(),
+            &|_| false,
             &Arguments::default(),
         )
         .expect("answers");
@@ -544,7 +487,7 @@ mod tests {
             &records,
             &expressions,
             &[],
-            &Mask::default(),
+            &|_| false,
             &Arguments {
                 invalidate_previous_filters: true,
                 ..Arguments::default()
@@ -564,7 +507,7 @@ mod tests {
             &records,
             &[],
             &expressions,
-            &Mask::default(),
+            &|_| false,
             &Arguments {
                 missing_values_evaluate_as_failing: true,
                 ..Arguments::default()
@@ -582,7 +525,7 @@ mod tests {
             &records,
             &expressions,
             &[],
-            &Mask::default(),
+            &|_| false,
             &Arguments::default(),
         )
         .expect("answers");
@@ -592,35 +535,6 @@ mod tests {
             Some(vec!["OldFilter".to_string(), "LowQD".to_string()])
         );
         assert_eq!(rendered_filters(&kept[0]), "LowQD;OldFilter");
-    }
-
-    /// The scan the index replaced: every record, for every SNP.
-    #[test]
-    fn the_mask_answers_as_a_scan_of_its_features_does() {
-        let features = [(5, 40), (10, 12), (11, 11), (60, 61), (60, 80), (90, 95)];
-        let mask: Mask = features
-            .iter()
-            .map(|(start, stop)| (record(1, true, &[], None).contig, *start, *stop))
-            .collect();
-        for extension in [0, 3] {
-            for (start, length) in (1..110).flat_map(|start| [(start, 0), (start, 7)]) {
-                let mut record = record(start, true, &[], None);
-                record.stop = i64::from(start + length);
-                let scanned = features.iter().any(|(from, to)| {
-                    record.start as i32 <= to + extension && from - extension <= record.stop as i32
-                });
-                assert_eq!(
-                    mask.overlaps(&record, extension),
-                    scanned,
-                    "{start} {length}"
-                );
-                let elsewhere = VariantContext {
-                    contig: "2".to_string(),
-                    ..record
-                };
-                assert!(!mask.overlaps(&elsewhere, extension));
-            }
-        }
     }
 
     /// `areClusteredSNPs` as GATK writes it, over every record for every SNP.
@@ -735,7 +649,7 @@ mod tests {
                 cluster_window,
                 ..Arguments::default()
             };
-            let kept = filter_records(&records, &[], &[], &Mask::default(), &arguments);
+            let kept = filter_records(&records, &[], &[], &|_| false, &arguments);
             let filters: Vec<String> = (kept.expect("answers").iter())
                 .map(rendered_filters)
                 .collect();

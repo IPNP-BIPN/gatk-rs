@@ -41,6 +41,7 @@ fn a_malformed_table_is_refused_by_its_reader() {
         format!("PrintReadCounts -F @IN --output-prefix {out} --sequence-dictionary {dictionary}");
     let condense =
         format!("CondenseDepthEvidence -F @IN -O {out}.rd.txt --sequence-dictionary {dictionary}");
+    let contamination = format!("CalculateContamination -I @IN -O {out}");
     let merge = format!("MergeAnnotatedRegions --segments @IN -R {reference} -O {out}");
 
     let table = |line: usize, what: &str| {
@@ -125,6 +126,26 @@ fn a_malformed_table_is_refused_by_its_reader() {
         ),
         (
             &print,
+            "d.counts.tsv",
+            format!("{SAM}{COUNTS}chr1\t1\t9\t-3\n"),
+            3,
+            "java.lang.IllegalArgumentException: Can't construct SimpleCount with negative count \
+             at chr1:1-9."
+                .to_string(),
+        ),
+        (
+            &contamination,
+            "a.pileups",
+            "contig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n\
+             chr1\t10\t20\t18\t0\t0.1\n"
+                .to_string(),
+            3,
+            "java.lang.IllegalStateException: some data line value remains undefined: e.g. column \
+             'sample' index 0"
+                .to_string(),
+        ),
+        (
+            &print,
             "a.rd.txt",
             format!("{DEPTH}chr1\t0\t9\tx\n"),
             3,
@@ -204,8 +225,12 @@ fn a_malformed_gtf_is_refused_where_it_is_read() {
     write("genes.dict", contigs);
     write(
         "sv.vcf",
+        // A deletion's SVLEN is never asked for.
         "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
-         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+         ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"l\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr1\t20\td\tN\t<DEL>\t.\t.\tEND=30;SVLEN=.\n",
     );
     let gtf = at("genes.gtf");
     let index = format!("IndexFeatureFile -I {gtf}");

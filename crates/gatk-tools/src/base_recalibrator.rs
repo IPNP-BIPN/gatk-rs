@@ -28,6 +28,7 @@
 //! `--known-sites` is required and takes any feature file, VCF or BED. Without an index the
 //! reference refuses before reading a single read, because the traversal queries it by interval.
 
+use crate::main_entry::Thrown;
 use gatk_engine::base_recalibration_engine::{
     BaseRecalibrationEngine, EngineArguments, EngineError, ReferenceWindow,
 };
@@ -60,6 +61,8 @@ pub type SitesIn<'a> = dyn Fn(&str, i32, i32) -> std::sync::Arc<KnownSites> + Sy
 pub enum BaseRecalibratorError {
     Engine(EngineError),
     Reads(ReadsError),
+    /// What [`Sites::Over`] refused.
+    Sites(Thrown),
 }
 
 impl BaseRecalibratorError {
@@ -70,6 +73,7 @@ impl BaseRecalibratorError {
             BaseRecalibratorError::Reads(_) => {
                 "org.broadinstitute.hellbender.exceptions.UserException"
             }
+            BaseRecalibratorError::Sites(refusal) => refusal.exception,
         }
     }
 
@@ -77,8 +81,20 @@ impl BaseRecalibratorError {
         match self {
             BaseRecalibratorError::Engine(error) => error.message(),
             BaseRecalibratorError::Reads(error) => format!("{error:?}"),
+            BaseRecalibratorError::Sites(refusal) => refusal.message.clone().unwrap_or_default(),
         }
     }
+}
+
+/// Adds the sites a query of `contig:start-end` finds.
+pub type SitesOver<'a> = dyn FnMut(&str, i32, i32, &mut Vec<(i32, i32)>) -> Result<(), Thrown> + 'a;
+
+/// Where the known sites come from.
+pub enum Sites<'a> {
+    /// A window's at a time, from any thread.
+    In(&'a SitesIn<'a>),
+    /// Each read's, in the traversal's order, as GATK asks for them.
+    Over(&'a mut SitesOver<'a>),
 }
 
 /// `BaseRecalibrator`: the recalibration table this run produced, as text.
@@ -98,7 +114,7 @@ pub fn base_recalibrator(
     header: &htsjdk_bam::header::SamHeader,
     records: impl Iterator<Item = Result<BamRecord, ReadsError>>,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &SitesIn<'_>,
+    known_sites: Sites<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
 ) -> Result<String, BaseRecalibratorError> {
@@ -147,7 +163,7 @@ pub fn base_recalibrator_on(
         &header,
         records.map(|record| record.map_err(BaseRecalibratorError::Reads)),
         contig_bases,
-        known_sites,
+        Sites::In(known_sites),
         arguments,
         quantizing_levels,
         workers,
@@ -176,7 +192,7 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     header: &htsjdk_bam::header::SamHeader,
     records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
-    known_sites: &SitesIn<'_>,
+    known_sites: Sites<'_>,
     arguments: &EngineArguments,
     quantizing_levels: i32,
     workers: usize,
@@ -184,17 +200,8 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     window: usize,
 ) -> Result<String, BaseRecalibratorError> {
     let fetched = Bases::new(arguments, window);
-    let engine = if workers < 2 || arguments.enable_baq {
-        count_here(
-            header,
-            records,
-            contig_bases,
-            fetched,
-            known_sites,
-            arguments,
-        )?
-    } else {
-        count_on_threads(
+    let engine = match known_sites {
+        Sites::In(known_sites) if workers >= 2 && !arguments.enable_baq => count_on_threads(
             header,
             records,
             contig_bases,
@@ -203,7 +210,15 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
             arguments,
             workers,
             batch,
-        )?
+        )?,
+        known_sites => count_here(
+            header,
+            records,
+            contig_bases,
+            fetched,
+            known_sites,
+            arguments,
+        )?,
     };
     report(engine, arguments, quantizing_levels)
 }
@@ -214,7 +229,7 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = Result<R, BaseRecalibratorError>>,
     contig_bases: &mut ContigBases<'_>,
     mut fetched: Bases,
-    known_sites: &SitesIn<'_>,
+    mut known_sites: Sites<'_>,
     arguments: &EngineArguments,
 ) -> Result<BaseRecalibrationEngine, BaseRecalibratorError> {
     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
@@ -223,10 +238,20 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
     for record in records {
         let record = record?;
         let record = record.borrow();
+        if let Sites::Over(known_sites) = &mut known_sites {
+            overlapping.clear();
+            // A read whose span is no valid interval is handed no feature.
+            if let Some((contig, start, end)) = span(record, header) {
+                known_sites(contig, start, end, &mut overlapping)
+                    .map_err(BaseRecalibratorError::Sites)?;
+            }
+        }
         let bases = fetched.of(record, header, contig_bases)?;
-        bases
-            .sites(known_sites)
-            .overlapping(record, header, &mut overlapping);
+        if let Sites::In(known_sites) = known_sites {
+            bases
+                .sites(known_sites)
+                .overlapping(record, header, &mut overlapping);
+        }
         engine
             .process_read_spans(record, header, &bases.view(), &overlapping)
             .map_err(BaseRecalibratorError::Engine)?;

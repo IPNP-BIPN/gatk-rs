@@ -4,6 +4,7 @@
 //! Every VCF of this workspace is read through here and not through `htsjdk_vcf` directly, which
 //! takes a few records that htsjdk's `AbstractVCFCodec` refuses or reads otherwise.
 
+use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 use htsjdk_vcf::header_parse::VcfVersion;
 pub use htsjdk_vcf::reader::{GenotypeParsing, ReadError, ReadFailure, VcfFile};
 use htsjdk_vcf::record_parse::{self, DecodedRecord, InfoTypes, RecordError};
@@ -20,13 +21,13 @@ pub fn read_vcf_with(text: &str, parsing: GenotypeParsing) -> Result<VcfFile, Re
     let text = &*samples_named_once(text);
     let mut read = htsjdk_vcf::reader::read_vcf_with(text, parsing);
     if read.is_err() {
-        let lines = text.split_inclusive('\n');
+        let lines = text.split('\n');
         let plain: Vec<_> = lines.map(|line| plainly_spelt(line).ok_or(line)).collect();
         if plain.iter().any(Result::is_ok) {
-            let plain: String = (plain.iter())
+            let plain: Vec<&str> = (plain.iter())
                 .map(|line| line.as_deref().unwrap_or_else(|line| line))
                 .collect();
-            read = htsjdk_vcf::reader::read_vcf_with(&plain, parsing);
+            read = htsjdk_vcf::reader::read_vcf_with(&plain.join("\n"), parsing);
         }
     }
     let records = match &mut read {
@@ -123,10 +124,20 @@ fn plainly_spelt(line: &str) -> Option<String> {
     plain.then(|| fields.join("\t"))
 }
 
+/// `VCFHeader.samplesWereAlreadySorted`.
+pub fn samples_are_sorted(header: &VcfHeader) -> bool {
+    header.samples.windows(2).all(|pair| {
+        htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
+            != std::cmp::Ordering::Greater
+    })
+}
+
 /// `AbstractVCFCodec.decodeLoc` over the lines after a header: where each record is, refused where
-/// the codec refuses it. Its genotypes are never parsed.
+/// the codec refuses it. Its genotypes are parsed where the samples are not sorted, as
+/// `parseVCFLine` parses them whoever asks.
 pub struct Sites {
     file: VcfFile,
+    sorted: bool,
     info_types: InfoTypes,
     line_number: usize,
 }
@@ -137,6 +148,7 @@ impl Sites {
         Ok(Sites {
             info_types: InfoTypes::new(&file.header),
             line_number: header.lines().count(),
+            sorted: samples_are_sorted(&file.header),
             file,
         })
     }
@@ -148,7 +160,7 @@ impl Sites {
         }
         let header = &self.file.header;
         if let Some((contig, start, Some(stop))) = line_span(line) {
-            if ordinary(line, !header.samples.is_empty()) {
+            if self.sorted && ordinary(line, !header.samples.is_empty()) {
                 self.line_number += 1;
                 return Ok(Some((contig, start, stop)));
             }
@@ -157,19 +169,41 @@ impl Sites {
         let decoded = decode_line_with(line, header, &self.info_types, self.line_number, version)?;
         self.line_number += 1;
         let contig = line.split('\t').next().unwrap_or(line);
-        Ok(decoded.map(|decoded| (contig, decoded.variant.start, decoded.variant.stop)))
+        let Some(DecodedRecord {
+            variant,
+            genotype_block,
+            ..
+        }) = decoded
+        else {
+            return Ok(None);
+        };
+        if let Some(block) = genotype_block.filter(|_| !self.sorted) {
+            let context = GenotypeContext {
+                line,
+                header,
+                version,
+                contig,
+                pos: variant.start,
+                line_number: self.line_number,
+            };
+            parse_genotypes(&block, &variant.alleles, &context)?;
+        }
+        Ok(Some((contig, variant.start, variant.stop)))
     }
 }
 
 /// A record line's contig, start and, unless only decoding it tells, stop.
 pub fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
-    let mut fields = line.split('\t');
+    let mut fields = crate::vcf_text::columns(line);
     let contig = fields.next()?;
     let start: i32 = fields.next()?.parse().ok()?;
     let start = i64::from(start);
     let reference = fields.nth(1)?;
     let info = fields.nth(3)?;
-    let mut ends = info.split(';').filter(|field| field.starts_with("END"));
+    // Most records have none: one search is cheaper than a look at each key.
+    let has_end = memchr::memmem::find(info.as_bytes(), b"END").is_some();
+    let keys = has_end.then(|| info.split(';')).into_iter().flatten();
+    let mut ends = keys.filter(|field| field.starts_with("END"));
     let stop = match (ends.next(), ends.next()) {
         (None, _) => Some(start + reference.len() as i64 - 1),
         (Some(end), None) => (end.strip_prefix("END="))
@@ -192,7 +226,7 @@ pub fn ordinary(line: &str, genotypes: bool) -> bool {
     let named = |allele: &str| {
         allele == "*" || (allele.len() > 2 && allele.starts_with('<') && allele.ends_with('>'))
     };
-    let mut fields = line.split('\t');
+    let mut fields = crate::vcf_text::columns(line);
     let mut next = || fields.next().unwrap_or("");
     let (contig, start, id, reference) = (next(), next(), next(), next());
     let (alternates, quality, filter, info) = (next(), next(), next(), next());
@@ -209,7 +243,7 @@ pub fn ordinary(line: &str, genotypes: bool) -> bool {
         && (quality == "." || quality.parse::<f64>().is_ok_and(|quality| quality >= 0.0))
         && ordinary_filter(filter)
         && !info.is_empty()
-        && !info.contains(' ')
+        && memchr::memchr(b' ', info.as_bytes()).is_none()
         && fields.next().is_some() == genotypes
 }
 
@@ -250,12 +284,16 @@ fn settle(record: &mut VariantContext) -> Result<(), String> {
             }
         }
     }
-    // `VariantContext.validateFilters`, whose message has a stray `;'`.
+    check_filters(record.filters.as_deref())
+}
+
+/// `VariantContext.validateFilters`, whose message has a stray `;'`.
+pub fn check_filters(filters: Option<&[String]>) -> Result<(), String> {
     let named = |name: &String| {
         let plain = |byte: u8| byte.is_ascii_graphic() && byte != b';';
         !name.is_empty() && name.bytes().all(plain)
     };
-    match record.filters.iter().flatten().find(|name| !named(name)) {
+    match filters.into_iter().flatten().find(|name| !named(name)) {
         Some(name) => Err(format!(
             "Filter '{name}' contains an illegal character. It must conform to the regex \
              ;'^[!-:<-~]+$"
@@ -299,7 +337,8 @@ pub fn unread(
                 )
             },
         ),
-        Some(source) if class.starts_with("htsjdk.tribble.") => {
+        // Not `CodecLineParsingException`, which keeps its message as it is.
+        Some(source) if class.starts_with("htsjdk.tribble.TribbleException") => {
             (class, format!("{message}, for input source: {source}"))
         }
         _ => (class, message.to_string()),

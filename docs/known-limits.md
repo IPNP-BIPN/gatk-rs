@@ -51,18 +51,15 @@ about 52 sites in picard-rs and 9 in htsjdk-rs.
 through its codecs' rules, with these gaps, none of them silent:
 
 - `VariantFiltration --mask`, BaseRecalibrator `--known-sites` and VariantEval `--strat-intervals` and
-  `--known-cnvs` read VCF, BCF, BED, interval_list, table and GFF3, through the index as GATK does.
-  The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
-  `PortLimitation`: `VariantFiltration --mask g.seg` is exit 0 in GATK 4.7.0.0 and exit 3 in the
-  port, and so are `g.refseq`, `g.pileup`, `g.counts.tsv`, `g.rd.txt` and `g.baf.txt`. Pileup
-  `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
-  a `PortLimitation`.
-- A line its codec refuses ends the run wherever it is in the side files still read whole, VariantEval
-  `--gold-standard` and GroundTruthScorer `--features-file`. GATK reads them by the index and never
-  meets a line its queries stay short of. Mutect2 reads a plain `.vcf` given as
-  `--germline-resource` or `--panel-of-normals` over the whole of each interval, and a `.vcf.gz` near
-  the loci it asks for: `Mutect2 -L c1:500-1300 --germline-resource x.vcf`, where the record at
-  c1:1008 has the `QUAL` `50x`, is exit 3 in the port and exit 0 in GATK 4.7.0.0.
+  `--known-cnvs` read VCF, BCF, BED, interval_list, table, GFF3, pileup, counts and SV evidence
+  as text, through the index as GATK does. The other codecs' files (RefSeq, SEG, MAF, GTF, `.config`,
+  binary evidence) are a `PortLimitation`: `VariantFiltration --mask g.seg` and `--mask g.refseq` are
+  exit 0 in GATK 4.7.0.0 and exit 3 in the port. Pileup `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
+  a `PortLimitation`, since GATK prints it as `htsjdk.tribble.bed.FullBEDFeature@6b14e7fb`, a number
+  that changes from run to run.
+- A line its codec refuses ends the run wherever it is in GroundTruthScorer's `--features-file`, which
+  is read whole. GATK reads it by the index, so by its source it would not meet a line its queries
+  stay short of; no run of GATK was made on such a file.
 - A genotype that does not parse (`0/7` with one alternate, at c1:1008) is refused by CombineGVCFs and
   VariantEval in GATK's class and exit code, but GATK's "Exception thrown at" names the record after
   it (c1:1221), at which these walkers handle the ones before. In a VariantEval `--comp` or `--dbsnp`
@@ -82,16 +79,70 @@ with `DB=3` writes `DB` in GATK 4.7.0.0 and `DB=3` in the port, as every tool th
 The encoder is htsjdk-rs's, at the revision pinned in `Cargo.toml`. Its index takes a `POS` of `-1`,
 where GATK's `IndexFeatureFile` and the Picard tools are exit 3 ("Start must be greater than 0!").
 
-**`IndexFeatureFile` indexes VCF, BCF, BED, GTF and pileup.** GATK 4.7.0.0 also indexes an
-interval_list, a `.table`, a GFF3, a RefSeq table, a `.seg`, `.counts.tsv`, `.rd.txt` and `.baf.txt`
-(exit 0 on each); the port refuses them, exit 2, "no suitable codecs found".
+**`IndexFeatureFile` indexes VCF, BCF, BED, GTF, pileup, `.counts.tsv` and SV evidence.** GATK
+4.7.0.0 also indexes an interval_list, a `.table`, a GFF3, a RefSeq table and a `.seg` (exit 0 on
+each); the port refuses them, exit 2, "no suitable codecs found".
 
-**A run refused part way leaves no output.** GATK opens its output before the first record and leaves
-there what it had written: `VariantFiltration` with a `--mask` whose line at c1:482000 does not parse
-is exit 3 with a VCF of 84 records, up to c1:417000, and its index. The port puts an output in place
-once the run is over: the exit code and the message are the same, there is no new file, and one that
-was there stays as it was. Two refusals leave what GATK leaves: `VariantFiltration`'s of a record with
-a `FILTER` the header does not declare, and `FilterVariantTranches`' of resources that overlap nothing.
+**Odd values and malformed files that end otherwise.** Measured on GATK 4.7.0.0, with the exit codes
+of GATK and of the port:
+
+| input | GATK | port |
+|---|---|---|
+| a FORMAT number with a Java suffix or in hexadecimal: `GQ` `5f` or `0x1p3` (`SelectVariants -sn`, `VariantAnnotator`, `CombineGVCFs`, …) | 0 | 3, `NumberFormatException` |
+| a block-compressed VCF named `.vcf` (`CountVariants`, `SelectVariants`, `MakeSitesOnlyVcf`) | 3 | 0, it is read |
+| a `VariantFiltration --mask` named `mid#.bed`: GATK reads the index's path as a URI | 3, "URI has a fragment component" | 0, it is read |
+| a record past the end of its contig, c1:39999 of 30000 (`VariantEval`) | 3 | 0 |
+| a genotype-select over a `DP` of `abc` (`SelectVariants -select-genotype`) | 2 | 3 |
+| a genotype allele of `-1` where the samples are not in alphabetical order (`IndexFeatureFile`) | 3 | 2 |
+| `GenotypeGVCFs -L c1:1-1150` with `--include-non-variant-sites` or `--force-output-intervals`, and a malformed line at c1:3307: GATK reads ahead of the interval | 3, `Error parsing` | 0, the sites of the interval |
+| FilterMutectCalls `--stats` whose `callable` is `NaN` | 3, "logValues must be non-infinite and non-NAN" | 0 |
+| `SelectVariants -select 'vc.isSNP()'` over a record whose FORMAT holds GT but not first, whose genotypes the expression does not need | 0 | 3, "Saw GT field at position 2" |
+| the same over it with `vc.getGenotype("s1").isHet()` | 2, "Invalid JEXL expression detected for select-0" | 3, "Saw GT field at position 2" |
+| an input named by a URI with a host, `-V file://localhost/v.vcf` | 3, "URI has an authority component" | 2, "Couldn't read file" |
+
+**The same refusal, told otherwise.** The exit code and what is wrong are GATK's; a detail of the text
+is not:
+
+- The line number of a malformed record in a file asked for region by region counts the lines as the
+  queries read them again. `FastaAlternateReferenceMaker` on a record at c1:12558 that lacks a
+  genotype says "line number 312" in GATK 4.7.0.0 and 61 in the port; `ASEReadCounter` and
+  `HaplotypeCaller --alleles` differ in the same way. The message is right about the record in both.
+- A file with two defects may be refused for the other one, by the tools that decode their records in
+  pieces: a piece is read whole before its first record is looked at. In 340 such files the exit code
+  is GATK's in all and the defect named in 247. `VariantFiltration` on a record with an undeclared
+  `FILTER`, followed by a line that does not parse, names the `FILTER` in GATK and the line in the
+  port. `FilterMutectCalls` on a VCF without
+  `TLOD` and with a malformed line is a `NullPointerException` in GATK, which comes to the first record
+  before it reads the bad line, and the malformed line in the port. `SelectVariants -L … -sn a` on a
+  record whose `END` no longer fits, followed by one with a genotype `0/7`, names the genotype in GATK
+  and the `END` in the port.
+- `CombineGVCFs` and `VariantEval` name, after "Exception thrown at", another record of the group.
+
+**Bytes beside a VCF.** `--create-output-variant-md5` with a `.vcf.gz` output gives the digest of the
+compressed bytes, which are another library's than Java's: the digest is right for its file and is not
+GATK's. The entries of `CollectF1R2Counts`' tar come in another order.
+
+**After a walk that fails, the port leaves no output.** GATK opens its output before the first record
+and closes it whatever happens. What it leaves is a finished file, with its index, its `.md5` and the
+last block of a `.vcf.gz`, that holds only the records its tool was given before the failure, in place
+of the file that had the name. Nothing in it says that it is short. How short depends on how many
+records each layer reads ahead. Of a VCF of 412 records whose 300th does not parse:
+
+| Tool | Records GATK leaves | With `-L` |
+|---|---|---|
+| VariantFiltration, GenotypeGVCFs | 298 | 297 |
+| VariantAnnotator, LeftAlignAndTrimVariants, CalculateGenotypePosteriors, ReblockGVCF, UpdateVCFSequenceDictionary | 298 | not measured |
+| SelectVariants | 297 | 296 |
+| RemoveNearbyIndels | 297 | not measured |
+| CombineGVCFs | 296 | 295 |
+| VariantsToTable, rows | 298 | 297 |
+
+They are 299 where the tool or its writer refuses the record itself. The port puts an output in place
+once the run is over: the exit code is the same, there is no new file, none of it goes to
+`/dev/stdout`, and a file that had the name stays as it was. That is on purpose: the partial file
+looks complete, is not, and costs the user the one they had. In 164 failed runs measured on both sides
+the port left a file in one, which is GATK's: `VariantFiltration` of a record with a `FILTER` the
+header does not declare. `FilterVariantTranches` leaves GATK's too when its resources overlap nothing.
 
 ## 2. The reference's own tests
 
@@ -265,6 +316,24 @@ piled up in the middle of a contig:
 - the same with `--disable-tool-default-read-filters true`, a read that starts with a deletion: 1 record
   (`chr1:1-4500`) and 0.
 - without `-ERC GVCF`, the same two reads: the same records, 5 and 0.
+
+**A VCF edited after it was indexed is refused where GATK answers with part of it.** Its lines are out
+of order, or not where the index has them, and GATK's queries then miss some records in silence. Where
+the port does not ask such a file in GATK's order it ends 3, "cannot be read as its index says", and the
+message says to sort and index the file again. Benjamin decided on 2026-12-24 to keep the refusal: a
+result that is short without a word is not one to copy.
+
+| the file is read by | GATK 4.7.0.0, on small edited files and their `.vcf.gz` |
+|---|---|
+| `HaplotypeCaller --alleles` | 0; 208 calls for the sound file's 209 on two of them |
+| `Mutect2 --alleles` | 0; 208 calls for 209 on one |
+| `Mutect2 --germline-resource`, `--panel-of-normals` | 0; with a panel, 61 calls for 79 on one |
+| `FastaAlternateReferenceMaker -V`, `--snp-mask` | 0; 22 bases otherwise on one |
+| `GenomicsDBImport -V` | 0 with part of the file, or 2, "Error initializing GenomicsDBImporter" |
+| `GroundTruthScorer --features-file` | 3 in other words, on the two files tried |
+
+The other inputs of features (`--known-sites`, `--mask`, `--dbsnp`, `--resource`, `-V` with `-L`) are read
+through the index and answer as GATK does, the missed records included.
 
 ## 6. Covering arrays that compare refusals only
 

@@ -231,20 +231,8 @@ pub fn left_align_and_trim_reporting(
             Alignment::Complete
         };
 
-        // `make()` validates the stop: a record that carries an `END` cannot end elsewhere.
         let stop = variant.stop - right;
-        let end = variant.attributes.iter().find(|(key, _)| key == "END");
-        if let Some((_, end)) = end.filter(|(_, end)| end.parse() != Ok(stop)) {
-            return Err(AlignmentError::Java(
-                "htsjdk.tribble.TribbleException",
-                format!(
-                    "Badly formed variant context at location {}:{}; getEnd() was {stop} but this \
-                     VariantContext contains an END key with value {end}",
-                    variant.contig,
-                    variant.start - left
-                ),
-            ));
-        }
+        validate_stop(variant, variant.start - left, stop)?;
 
         // `alleles(alleleMap.values())`: a `HashMap` keyed by the record's own alleles, so the
         // order is the map's over their `hashCode`, with `makeAlleles` moving the reference first.
@@ -353,6 +341,23 @@ pub fn never_trimmed(alleles: &[Allele]) -> bool {
             .any(|allele| allele.len() == 1 && !allele.is_span_del())
 }
 
+/// What `make()` asks of `variant` moved to `start` and `stop`: a record that carries an `END`
+/// cannot end elsewhere.
+fn validate_stop(variant: &Variant, start: i32, stop: i32) -> Result<(), AlignmentError> {
+    let end = variant.attributes.iter().find(|(key, _)| key == "END");
+    let Some((_, end)) = end.filter(|(_, end)| end.parse() != Ok(stop)) else {
+        return Ok(());
+    };
+    Err(AlignmentError::Java(
+        "htsjdk.tribble.TribbleException",
+        format!(
+            "Badly formed variant context at location {}:{start}; getEnd() was {stop} but this \
+             VariantContext contains an END key with value {end}",
+            variant.contig
+        ),
+    ))
+}
+
 /// `trimAlleles(inputVC, trimForward, trimReverse)`: cut the bases every allele shares.
 ///
 /// ```java
@@ -449,12 +454,14 @@ pub fn trim_alleles_at(
     // any allele the map does not hold as it is. Genotypes are allele INDICES here and the list
     // keeps its order and length, so the remapping is the identity and the indices stand.
     let start = variant.start + (forward_trim_end + 1);
+    // The end is recomputed from the reference allele's new length, not by subtracting the
+    // reverse trim, which is the same number by a different route.
+    let stop = start + alleles[0].len() as i32 - 1;
+    validate_stop(variant, start, stop)?;
     Ok(Variant {
         contig: variant.contig.clone(),
         start,
-        // The end is recomputed from the reference allele's new length, not by subtracting the
-        // reverse trim, which is the same number by a different route.
-        stop: start + alleles[0].len() as i32 - 1,
+        stop,
         alleles,
         genotypes: variant.genotypes.clone(),
         attributes: variant.attributes.clone(),

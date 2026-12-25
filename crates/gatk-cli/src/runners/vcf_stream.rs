@@ -19,7 +19,7 @@ use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::{variant_format, Scratch, VariantFormat};
 
-use super::spark_runners::evidence_task_failure as task_failure;
+use super::spark_runners::job_aborted;
 
 /// The file's bytes as they reach it, counted and, when asked, digested.
 struct Counted {
@@ -235,12 +235,13 @@ impl VcfStream {
             return;
         };
         let line = &*self.lists.line(line);
+        let bytes = gatk_engine::vcf_text::written(line);
         let written = match body {
             Body::Plain(counted) => {
                 if let Index::Tribble(index) = &mut self.index {
                     index.add_line(line);
                 }
-                counted.write_all(line.as_bytes())
+                counted.write_all(&bytes)
             }
             Body::Block(writer) => {
                 if !matches!(self.index, Index::None) {
@@ -251,7 +252,7 @@ impl VcfStream {
                     }
                     self.index.add(writer.placed());
                 }
-                writer.write_all(line.as_bytes())
+                writer.write_all(&bytes)
             }
             Body::Bcf { text, .. } => {
                 text.push_str(line);
@@ -267,9 +268,7 @@ impl VcfStream {
     /// refusals of [`super::write_variant_file`].
     pub(crate) fn finish(mut self) -> Result<(), Thrown> {
         let output = self.output;
-        let could_not = |error: std::io::Error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        };
+        let could_not = |error| unwritten(&output, error);
         if let Some(error) = self.failed {
             return Err(could_not(error));
         }
@@ -302,7 +301,7 @@ impl VcfStream {
         if let Index::Disq(index, _) = &self.index {
             // Disq's tasks make the index as they write the records, before any file has its name.
             if let Some(cause) = index.refusal() {
-                return Err(task_failure(cause));
+                return Err(job_aborted(cause));
             }
         }
         let place = if self.spark {
@@ -341,17 +340,40 @@ impl VcfStream {
                 // Without a record they start where they end.
                 let first = first.unwrap_or(end as u64);
                 let index = (index.finish(first, end - first as i64, self.level))
-                    .map_err(|cause| task_failure(&cause))?;
+                    .map_err(|cause| job_aborted(&cause))?;
                 (index, format!("{output}.tbi"))
             }
         };
-        std::fs::write(&companion, index).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {companion}: {error}"),
-            )
-        })
+        std::fs::write(&companion, index).map_err(|_| unclosed_index(&output))
     }
+}
+
+/// Why the VCF at `output` is not written: `VariantContextWriterBuilder.build`'s refusal where it
+/// cannot be opened, whatever keeps it from that. A Picard tool names a relative path as given.
+pub(crate) fn unwritten(output: &str, error: std::io::Error) -> Thrown {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::StorageFull
+        | ErrorKind::QuotaExceeded
+        | ErrorKind::FileTooLarge
+        | ErrorKind::WriteZero
+        | ErrorKind::BrokenPipe => {
+            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+        }
+        _ => Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!("File not found: {output}"),
+        ),
+    }
+}
+
+/// `IndexingVariantContextWriter.close`, whatever keeps the index from being written.
+pub(crate) fn unclosed_index(output: &str) -> Thrown {
+    let output = super::java_absolute_path(output);
+    Thrown::non_user(
+        "htsjdk.samtools.util.RuntimeIOException",
+        format!("Unable to close index for file://{output}"),
+    )
 }
 
 /// htsjdk writes the records to a pipe and then refuses the index it was asked for.

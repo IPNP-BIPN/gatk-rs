@@ -162,7 +162,9 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     let output = scalar(parser, "matrix-file-csv").unwrap_or_default();
     write_file(&output, b"")?;
     let alleles_path = scalar(parser, "alleles-file-vcf").unwrap_or_default();
-    let (variants, _) = feature_variants(&alleles_path)?;
+    let mut variants = SideVariants::open(parser, "HaplotypeBasedVariantRecaller", &alleles_path)?;
+    let mut variants = variants.lookup(Calls::Skipped);
+    variants.look_ahead(0);
     let haplotypes_path = scalar(parser, "haplotypes-file-bam").unwrap_or_default();
     let haplotypes_are_text = reads_input::is_sam_text(std::path::Path::new(&haplotypes_path));
     let haplotype_source = {
@@ -218,7 +220,6 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     )?;
     let max_mnp_distance = number_or(parser, "max-mnp-distance", 0);
     let emit_spanning_dels = !flag(parser, "disable-spanning-event-genotyping");
-    let alleles_indexed = has_feature_index(&alleles_path);
     let sample_of = |read: &BamRecord, header: &SamHeader| -> String {
         gatk_engine::read_group::resolve(read, header)
             .and_then(|group| group.attributes.get("SM").map(str::to_string))
@@ -239,17 +240,8 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
 
     let mut text = String::new();
     for region in &intervals {
-        if !alleles_indexed {
-            return Err(Thrown::user(format!(
-                "Input {alleles_path} must support random access to enable queries by interval. If \
-                 it's a file, please index it using the bundled tool IndexFeatureFile"
-            )));
-        }
-        for vc in variants.iter().filter(|vc| {
-            vc.contig == region.contig
-                && vc.start as i32 <= region.end
-                && vc.stop as i32 >= region.start
-        }) {
+        variants.query(&region.contig, region.start, region.end)?;
+        for vc in variants.over(&region.contig, region.start.into(), region.end.into()) {
             let vc_loc = hbvr::Span::new(&vc.contig, vc.start as i32, vc.stop as i32);
             // forBest: the haplotype records over the variant, grouped by span. The walker's own
             // `SamReader.query` is what refuses SAM text, at the first variant.

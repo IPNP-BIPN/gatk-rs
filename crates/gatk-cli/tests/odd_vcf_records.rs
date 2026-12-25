@@ -96,6 +96,18 @@ fn a_contig_the_reference_or_the_truth_lacks_is_refused() {
         assert_eq!(status, expected, "{stderr}");
         assert!(stderr.contains(what), "{stderr}");
     }
+    // Reads that know one contig, asked at a site of another.
+    let reads = format!("{input}.sam");
+    std::fs::write(
+        &reads,
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000\n@RG\tID:r\tSM:A\n",
+    )
+    .expect("reads");
+    let mixing = ["-I", &reads, "-O", &output];
+    let (status, stderr) = run(&line("CalculateMixingFractions", "-V", &input, &mixing));
+    assert_eq!(status, 2, "{stderr}");
+    let unknown = "Contig chr2 not present in reads sequence dictionary";
+    assert!(stderr.contains(unknown), "{stderr}");
     let summary = ["--evaluation", &input, "--summary", &output];
     let longer = vcf("known-contig-longer", &[GOOD, LATER]);
     let (status, stderr) = run(&line("Concordance", "--truth", &longer, &summary));
@@ -104,6 +116,28 @@ fn a_contig_the_reference_or_the_truth_lacks_is_refused() {
         stderr.contains("java.lang.NullPointerException"),
         "{stderr}"
     );
+}
+
+/// Sorted samples' genotypes are parsed when a tool looks at them, and the codec is by then at the
+/// record after: the refusal gives its line, and quotes its columns.
+#[test]
+fn a_late_refusal_is_where_the_reader_is() {
+    let bad = "chr1\t20\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3:4\n";
+    let refusal = |line: usize, values: &str| {
+        format!(
+            "htsjdk.tribble.TribbleException: The provided VCF file is malformed at approximately \
+             line number {line}: There are too many keys for the sample A, keys = GT:DP\t{values}"
+        )
+    };
+    let last = refusal(9, "0/1:3:4, values = 20");
+    let before = refusal(10, "0/1:3, values = 900");
+    for (case, after, expected) in [("late-last", "", last), ("late", LATER, before)] {
+        let input = vcf(case, &[GOOD, bad, after]);
+        let output = format!("{input}.out.vcf");
+        let (status, stderr) = run(&line("FixVcfHeader", "-I", &input, &["-O", &output]));
+        assert_eq!(status, 3, "{stderr}");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
 }
 
 /// The command line `tool` `flag` `input` `more`.
@@ -118,6 +152,7 @@ fn every_tool_words_a_refused_record_as_its_reader_does() {
     let good = "chr1\t10\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t0/1:3\t0/1:3\n";
     let malformed = "htsjdk.tribble.TribbleException: The provided VCF file is malformed at \
                      approximately line number 9: ";
+    let few = "htsjdk.tribble.TribbleException: Line 8: there aren't enough columns for line ";
     let refused = [
         (
             "chr1\t20\t.\tA\tC\t50\t.\tDP=5\tGT:DP\t7/1:3\t0/1:3\n",
@@ -146,11 +181,18 @@ fn every_tool_words_a_refused_record_as_its_reader_does() {
             "chr1\t20\t.\tA\tC\t50\t.\tEND=3000000000\tGT:DP\t0/1:3\t0/1:3\n",
             format!("{malformed}the END value in the INFO field is not valid"),
         ),
+        ("\n", format!("{few} (we expected 9 tokens, and saw 1 )")),
+        // Its last column is not to be taken for the start of the next line.
+        (
+            "chr1\t20\t.\tA\tC\t50\n",
+            format!("{few}chr1\t20\t.\tA\tC\t50 (we expected 9 tokens, and saw 6 )"),
+        ),
     ];
     let whole = vcf("whole", &[GOOD]);
     for (at, (record, what)) in refused.iter().enumerate() {
         let input = vcf(&format!("refused{at}"), &[]);
-        let text = HEADER.replace("\tA\n", "\tb\ta\n") + good + record;
+        let later = good.replace("\t10\t", "\t900\t");
+        let text = HEADER.replace("\tA\n", "\tb\ta\n") + good + record + &later;
         std::fs::write(&input, text).expect("the input");
         let output = format!("{input}.out.vcf");
         let list = format!("{input}.interval_list");
@@ -231,6 +273,11 @@ fn a_walker_refuses_a_record_that_is_no_interval() {
     ] {
         let input = vcf(case, &[record, LATER]);
         let output = format!("{input}.out.vcf");
+        let fasta = format!("{input}.fasta");
+        std::fs::write(&fasta, format!(">chr1\n{}\n", "A".repeat(1000))).expect("a reference");
+        std::fs::write(format!("{fasta}.fai"), "chr1\t1000\t6\t1000\t1001\n").expect("its index");
+        let dictionary = fasta.replace(".fasta", ".dict");
+        std::fs::write(dictionary, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n").expect("a dictionary");
         for args in [
             &["CountVariants", "-V", &input][..],
             &["VariantsToTable", "-V", &input, "-F", "POS", "-O", &output],
@@ -244,7 +291,23 @@ fn a_walker_refuses_a_record_that_is_no_interval() {
                 "-O",
                 &output,
             ],
+            &[
+                "CountFalsePositives",
+                "--disable-sequence-dictionary-validation",
+                "-V",
+                &input,
+                "-R",
+                &fasta,
+                "-L",
+                "chr1",
+                "-O",
+                &output,
+            ],
         ] {
+            // A query passes over a record that ends before the contig begins.
+            if case == "zero" && args[0] == "CountFalsePositives" {
+                continue;
+            }
             let (status, stderr) = run(args);
             let expected =
                 format!("java.lang.IllegalArgumentException: Invalid interval. Contig:chr1 {span}");
@@ -254,6 +317,28 @@ fn a_walker_refuses_a_record_that_is_no_interval() {
             );
         }
     }
+}
+
+/// `trimAlleles` cuts the REF of a symbolic deletion down to its first base, and the record keeps
+/// an `END` that is no longer its own.
+#[test]
+fn a_subset_whose_end_no_longer_fits_is_refused() {
+    let input = vcf("trimmed-end", &[]);
+    let record = "chr1\t100\t.\tACG\t<DEL>\t50\t.\tEND=200\tGT\t0/1\t0/0\n";
+    let text = HEADER.replace("\tA\n", "\tA\tB\n") + record;
+    std::fs::write(&input, text).expect("the input");
+    let output = format!("{input}.out.vcf");
+    let (status, stderr) = run(&line(
+        "SelectVariants",
+        "-V",
+        &input,
+        &["-sn", "A", "-O", &output],
+    ));
+    assert_eq!(status, 3, "{stderr}");
+    let expected = "htsjdk.tribble.TribbleException: Badly formed variant context at location \
+                    chr1:100; getEnd() was 100 but this VariantContext contains an END key with \
+                    value 200";
+    assert!(stderr.contains(expected), "{stderr}");
 }
 
 /// Genotypes are read where a tool asks for them, and `split` drops the empty names at the end.
@@ -790,6 +875,26 @@ fn a_file_uri_is_the_path_it_names() {
     let typed = format!("--output {}", uri(&output));
     assert!(written.contains(&typed), "{written}");
     assert!(std::path::Path::new(&format!("{output}.idx")).exists());
+
+    // `-L` and `PrintVariantsSpark`'s input are Strings, of which GATK makes such a path.
+    let bed = format!("{input}.bed");
+    std::fs::write(&bed, "chr1\t5\t15\n").expect("the intervals");
+    let index = run(&["IndexFeatureFile", "-I", &input]);
+    assert_eq!(index.0, 0, "{}", index.1);
+    let sites = format!("{input}.sites.vcf");
+    let made = run(&["MakeSitesOnlyVcf", "-I", &input, "-O", &sites]);
+    assert_eq!(made.0, 0, "{}", made.1);
+    let (bed, input, sites) = (uri(&bed), uri(&input), uri(&sites));
+    for (args, records) in [
+        (&["SelectVariants", "-V", &input, "-L", &bed][..], 1),
+        (&["PrintVariantsSpark", "-V", &sites], 2),
+    ] {
+        let (status, stderr) = run(&[args, &["-O", &output]].concat());
+        assert_eq!(status, 0, "{stderr}");
+        let written = std::fs::read_to_string(&output).expect("the output");
+        let written = written.lines().filter(|line| !line.starts_with('#'));
+        assert_eq!(written.count(), records, "{}", args[0]);
+    }
 }
 
 /// A record that is skipped keeps its genotypes unread, whatever they hold.
@@ -861,4 +966,123 @@ fn a_file_of_no_intervals_is_refused_in_gatks_words() {
         assert_eq!(status, 2, "{stderr}");
         assert!(stderr.contains(&expected), "{stderr}");
     }
+}
+
+/// `--fully-decode` writes each value again as the header declares it, and refuses one that is not
+/// so; `--lenient` leaves the count of the values out of it. A plain run copies them.
+#[test]
+fn a_fully_decoded_record_is_written_as_it_is_declared() {
+    let info = "##INFO=<ID=QD,Number=1,Type=Float,Description=\"x\">\n\
+                ##FORMAT=<ID=XF,Number=1,Type=Float,Description=\"x\">\n##contig";
+    let record = "chr1\t10\t.\tA\tC\t50\t.\tINFO\tGT:XF\t0/1:5f\n";
+    let input = vcf("fully-decoded", &[GOOD]);
+    let output = format!("{input}.out.vcf");
+    let (plain, lenient) = (
+        &["--fully-decode"][..],
+        &["--fully-decode", "--lenient"][..],
+    );
+    let invalid = "htsjdk.tribble.TribbleException$InvalidHeader: Your input file has a malformed \
+                   header: Discordant field size detected for field DP at chr1:10.  Field had 2 \
+                   values but the header says this should have 1 values";
+    for (value, more, expected) in [
+        ("QD=5d;DP=+5", &[][..], Ok("DP=+5;QD=5d\tGT:XF\t0/1:5f")),
+        ("QD=5d;DP=+5", plain, Ok("DP=5;QD=5.00\tGT:XF\t0/1:5.00")),
+        ("QD=1e3", plain, Ok("QD=1000.00\tGT:XF\t0/1:5.00")),
+        ("DP=1,2", plain, Err(invalid)),
+        ("DP=1,2", lenient, Ok("DP=1,2\tGT:XF\t0/1:5.00")),
+        ("DP=0x5", lenient, Err("DP")),
+    ] {
+        let text = HEADER.replacen("##contig", info, 1) + &record.replace("INFO", value);
+        std::fs::write(&input, text).expect("the input");
+        let run = run(&[&["SelectVariants", "-V", &input, "-O", &output], more].concat());
+        assert_eq!(
+            run.0,
+            if expected.is_ok() { 0 } else { 3 },
+            "{value}: {}",
+            run.1
+        );
+        match expected {
+            Ok(fields) => {
+                let written = std::fs::read_to_string(&output).expect("the output");
+                assert!(written.ends_with(&format!("\t{fields}\n")), "{written}");
+            }
+            Err(message) => assert!(run.1.contains(message), "{}", run.1),
+        }
+    }
+}
+
+/// Of two faults the walk names the one it meets first: what the tool refuses of a record, unless
+/// the reader has met a line that does not parse by then, one record ahead, or two under `-L`.
+#[test]
+fn the_first_of_two_faults_is_the_one_refused() {
+    let output = std::env::temp_dir().join("gatk-cli-odd-vcf-two-faults.table");
+    let output = output.to_string_lossy();
+    let missing = (2, "Missing field DP in vc");
+    let unread = (3, "unparsable vcf record with allele X");
+    for (between, whole, queried) in [
+        (2, missing, missing),
+        (1, missing, unread),
+        (0, unread, unread),
+    ] {
+        let mut records = vec![GOOD.replace("DP=5", "AC=1")];
+        records.extend((0..between).map(|at| GOOD.replace("\t10\t", &format!("\t{}\t", 20 + at))));
+        let sound = [records.concat(), LATER.to_string()].concat();
+        // The index is that of the file whose lines all parse.
+        let input = vcf(&format!("two-faults-{between}"), &[&sound]);
+        let text = format!("{HEADER}{}", sound.replace("\t900\t.\tA", "\t900\t.\tX"));
+        std::fs::write(&input, text).expect("the input");
+        for (more, (status, message)) in [(&[][..], whole), (&["-L", "chr1"], queried)] {
+            let table = ["VariantsToTable", "-V", &input, "-F", "DP", "-O", &output];
+            let (ended, stderr) = run(&[&table[..], &["--error-if-missing-data"], more].concat());
+            assert_eq!(ended, status, "{between} {more:?}: {stderr}");
+            assert!(stderr.contains(message), "{between} {more:?}: {stderr}");
+        }
+    }
+}
+
+/// A filter's name is the user's, and the first record it is put on refuses one VCF cannot hold.
+#[test]
+fn a_filter_name_no_record_takes_is_refused() {
+    let input = vcf("filter-name", &[GOOD]);
+    let output = format!("{input}.out.vcf");
+    let run = |name, expression| {
+        let line = ["VariantFiltration", "-V", &input, "-O", &output];
+        let filter = ["--filter-name", name, "--filter-expression", expression];
+        run(&[&line[..], &filter].concat())
+    };
+    for name in ["low q", "a;b", ""] {
+        let (status, told) = run(name, "DP > 1");
+        let expected = format!(
+            "java.lang.IllegalStateException: Filter '{name}' contains an illegal character. It \
+             must conform to the regex ;'^[!-:<-~]+$"
+        );
+        assert!(status == 3 && told.contains(&expected), "{status} {told}");
+        assert_eq!(run(name, "DP > 9").0, 0, "put on no record");
+    }
+}
+
+/// Without a reference the contigs written are the best dictionary's, not lines without a length.
+#[test]
+fn an_annotated_file_has_the_lengths_of_the_dictionary_given() {
+    let input = vcf("no-length", &[GOOD]);
+    let text = std::fs::read_to_string(&input).expect("the input");
+    let start = text.find("##contig=<ID=chr1").expect("a contig");
+    let end = start + text[start..].find('\n').expect("its end");
+    let line = &text[start..end];
+    let bare = text.replacen(line, "##contig=<ID=chr1>", 1);
+    std::fs::write(&input, bare).expect("the input");
+    let (dictionary, output) = (format!("{input}.dict"), format!("{input}.out.vcf"));
+    std::fs::write(&dictionary, "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:7777\n").expect("the dictionary");
+    let named = ["--sequence-dictionary", &dictionary];
+    let run = run(&[
+        &["VariantAnnotator", "-V", &input, "-O", &output][..],
+        &named,
+    ]
+    .concat());
+    assert_eq!(run.0, 0, "{}", run.1);
+    let written = std::fs::read_to_string(&output).expect("the output");
+    assert!(
+        written.contains("##contig=<ID=chr1,length=7777>\n"),
+        "{written}"
+    );
 }

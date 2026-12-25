@@ -55,12 +55,13 @@
 //! nothing is lost, and it is also why a line-by-line comparison of input and output shows a
 //! difference that is not a rewriting.
 
-use gatk_engine::genotype_index::GenotypeIndexError;
 use gatk_engine::java_hash::compare_strings;
 use gatk_engine::java_regex::{self, PatternSyntaxError};
 use gatk_engine::jexl::{create_expression, Expression, JexlError};
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
-use gatk_engine::variant_context_utils::{never_trimmed, trim_alleles, Allele, Variant};
+use gatk_engine::variant_context_utils::{
+    never_trimmed, trim_alleles, Allele, SplitError, Variant,
+};
 
 use crate::jexl_match::{self, Names, Refusal};
 
@@ -351,7 +352,7 @@ pub fn subset_record(
     record: &Record,
     selection: &SampleSelection,
     arguments: &SubsetArguments,
-) -> Result<Record, GenotypeIndexError> {
+) -> Result<Record, SplitError> {
     into_subset(record.clone(), selection, arguments)
 }
 
@@ -360,7 +361,7 @@ pub fn into_subset(
     record: Record,
     selection: &SampleSelection,
     arguments: &SubsetArguments,
-) -> Result<Record, GenotypeIndexError> {
+) -> Result<Record, SplitError> {
     fn keep<T>(columns: &mut Vec<T>, kept: &[bool]) {
         let mut kept = kept.iter();
         columns.retain(|_| kept.next() == Some(&true));
@@ -446,7 +447,8 @@ pub fn into_subset(
             allele_count,
             &kept_alleles,
             AssignmentMethod::DoNotAssignGenotypes,
-        )?;
+        )
+        .map_err(SplitError::GenotypeIndex)?;
         variant.alleles = kept_alleles
             .iter()
             .map(|index| variant.alleles[*index].clone())
@@ -475,9 +477,7 @@ pub fn into_subset(
     }
 
     if !arguments.preserve_alleles && !never_trimmed(&variant.alleles) {
-        // The trimmer refuses nothing this path can produce: the alleles come from the record's
-        // own list, and a subset of them is still a set of plain alleles.
-        variant = trim_alleles(&variant, true, true).expect("a subset of the record's own alleles");
+        variant = trim_alleles(&variant, true, true).map_err(SplitError::Alignment)?;
     }
     Ok(Record { variant, samples })
 }

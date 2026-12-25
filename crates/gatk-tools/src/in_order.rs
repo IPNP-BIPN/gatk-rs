@@ -20,6 +20,13 @@ pub fn threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()))
 }
 
+/// The threads but this one, for a tool that runs on one: until they are dropped, the long
+/// computations it meets are spread over them.
+#[must_use]
+pub fn idle_threads() -> Vec<gatk_engine::idle::Idle> {
+    (1..threads()).map(|_| Default::default()).collect()
+}
+
 /// `work`, with what it hands out taken by `take` in order, on a thread of its own when there is
 /// more than one.
 pub fn write_behind<T: Send, O>(

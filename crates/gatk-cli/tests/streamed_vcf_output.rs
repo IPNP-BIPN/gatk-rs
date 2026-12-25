@@ -188,8 +188,11 @@ fn a_bad_genotype_is_refused_where_the_samples_are_unsorted() {
     let (input, bad, out) = (path("in.vcf"), path("bad.vcf"), path("out.vcf"));
     for position in [15, 20] {
         for (samples, status) in [("b\ta", 3), ("a\tb", 0)] {
-            std::fs::write(&bad, genotyped(samples, position, "0/7")).expect("an input");
+            std::fs::write(&bad, genotyped(samples, position, "0/1")).expect("an input");
             assert_eq!(run(&["IndexFeatureFile", "-I", &bad]).0, 0);
+            std::fs::write(&bad, genotyped(samples, position, "0/7")).expect("an input");
+            let (indexed, stderr) = run(&["IndexFeatureFile", "-I", &bad, "-O", &path("x.idx")]);
+            assert_eq!(indexed, if status == 3 { 2 } else { 0 }, "{stderr}");
             for (args, source) in [
                 (&["MakeSitesOnlyVcf", "-I", &bad][..], "file://"),
                 (&["SelectVariants", "-V", &input, "--concordance", &bad], ""),
@@ -258,6 +261,16 @@ fn features(format: &str) -> String {
         "gff3" => ("##gff-version 3.1.25\n", |at| {
             format!("chr1\tx\tgene\t{at}\t{}\t.\t+\t.\tID=g{at}\n", at + 1)
         }),
+        "pileup" => ("", |at| format!("chr1\t{at}\tA\t1\t.\tI\n")),
+        "counts.tsv" => (
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000000\n@RG\tID:GATKCopyNumber\tSM:a\n\
+             CONTIG\tSTART\tEND\tCOUNT\n",
+            |at| format!("chr1\t{at}\t{}\t3\n", at + 1),
+        ),
+        "rd.txt" => ("#Chr\tStart\tEnd\ta\n", |at| {
+            format!("chr1\t{}\t{}\t3\n", at - 1, at + 1)
+        }),
+        "baf.txt" => ("", |at| format!("chr1\t{}\t0.5\ta\n", at - 1)),
         _ => unreachable!("{format}"),
     };
     head.to_string() + &[20, 500_000, 900_000].map(line).concat()
@@ -313,7 +326,17 @@ fn masked(path: &impl Fn(&str) -> String, mask: &str) -> (i32, String, Vec<Strin
 fn a_mask_is_read_in_every_format() {
     let path = scratch("mask-formats");
     let write = |name: &str, bytes: &[u8]| std::fs::write(path(name), bytes).expect("a mask");
-    for format in ["vcf", "bed", "interval_list", "table", "gff3"] {
+    for format in [
+        "vcf",
+        "bed",
+        "interval_list",
+        "table",
+        "gff3",
+        "pileup",
+        "counts.tsv",
+        "rd.txt",
+        "baf.txt",
+    ] {
         let (name, text) = (format!("mask.{format}"), features(format));
         write(&name, text.as_bytes());
         index(&path(&name), &text);
@@ -335,6 +358,10 @@ fn a_mask_is_read_in_every_format() {
         "mask.interval_list",
         "mask.table",
         "mask.gff3",
+        "mask.pileup",
+        "mask.counts.tsv",
+        "mask.rd.txt",
+        "mask.baf.txt",
         "upper.BED",
         "mask.vcf.gz",
         "mask.bed.gz",
@@ -672,4 +699,54 @@ fn the_name_of_an_output_says_its_format() {
     assert_eq!(status, 0, "{stderr}");
     let gathered = std::fs::read(&second).expect("the output");
     assert!(gathered.starts_with(b"BCF"), "a block copy");
+}
+
+/// `VariantContextWriterBuilder.build` says one thing of a VCF it cannot open and the index's writer
+/// one of an index it cannot close; the table's and the FASTA's writers make a user error of theirs.
+#[test]
+fn an_output_that_cannot_be_opened_is_refused_in_gatks_words() {
+    let path = scratch("no-output");
+    let input = path("in.vcf");
+    let missing = path("missing/o.vcf");
+    let closed = path("closed.vcf");
+    std::fs::create_dir(format!("{closed}.idx")).expect("a directory");
+    let class = "htsjdk.samtools.util.RuntimeIOException: ";
+    for tool in [
+        &["SelectVariants", "-V"][..],
+        &["VariantFiltration", "-V"],
+        &["SortVcf", "-I"],
+    ] {
+        for (output, refusal) in [
+            (&missing, format!("{class}File not found: {missing}\n")),
+            (
+                &closed,
+                format!("{class}Unable to close index for file://{closed}\n"),
+            ),
+        ] {
+            let (status, stderr) = run(&[tool, &[&input, "-O", output]].concat());
+            assert_eq!(status, 3, "{tool:?}: {stderr}");
+            assert!(stderr.contains(&refusal), "{tool:?}: {stderr}");
+        }
+    }
+    let compressed = path("closed.vcf.gz");
+    std::fs::create_dir(format!("{compressed}.tbi")).expect("a directory");
+    let (status, stderr) = run(&["SelectVariants", "-V", &input, "-O", &compressed]);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = format!("{class}Unable to close index for file://{compressed}\n");
+    assert!(stderr.contains(&refusal), "{stderr}");
+    let table = path("table.tsv");
+    std::os::unix::fs::symlink(path("missing/t.tsv"), &table).expect("a link");
+    let (status, stderr) = run(&["VariantsToTable", "-V", &input, "-F", "POS", "-O", &table]);
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stderr.contains(&table), "{stderr}");
+
+    let reference = path("r.fasta");
+    std::fs::write(&reference, format!(">chr1\n{}\n", "A".repeat(1000))).expect("a reference");
+    std::fs::write(path("r.fasta.fai"), "chr1\t1000\t6\t1000\t1001\n").expect("its index");
+    std::fs::write(path("r.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n").expect("its dictionary");
+    let copy = path("missing/o.fasta");
+    let (status, stderr) = run(&["FastaReferenceMaker", "-R", &reference, "-O", &copy]);
+    assert_eq!(status, 2, "{stderr}");
+    let refusal = format!("Couldn't create {copy}, encountered exception: {copy}\n");
+    assert!(stderr.contains(&refusal), "{stderr}");
 }

@@ -13,7 +13,7 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::variant_filtration::{
-    filter_records, rendered_filters, rendered_genotype_filter, Arguments, Mask, MatchExp,
+    filter_records, rendered_filters, rendered_genotype_filter, Arguments, MatchExp,
 };
 use htsjdk_vcf::variant::VariantContext;
 
@@ -202,16 +202,21 @@ fn every_filter_column_is_the_reference_s() {
     for run in &all {
         let (arguments, site, genotype, label) = setup(run);
         let records = input(&text, label);
-        let mask: Mask = if run.starts_with("mask") {
-            input(&text, "mask")
-                .iter()
-                .map(|one| (one.contig.clone(), one.start as i32, one.stop as i32))
-                .collect()
-        } else {
-            Mask::default()
+        let mask = match run.starts_with("mask") {
+            true => input(&text, "mask"),
+            false => Vec::new(),
+        };
+        let extension = i64::from(arguments.mask_extension);
+        let masked = |record: &VariantContext| {
+            mask.iter().any(|one| {
+                one.contig == record.contig
+                    && one.start <= record.stop + extension
+                    && record.start - extension <= one.stop
+            })
         };
 
-        let ours = filter_records(&records, &site, &genotype, &mask, &arguments).expect("answers");
+        let ours =
+            filter_records(&records, &site, &genotype, &masked, &arguments).expect("answers");
         let expected = written(&text, run);
         assert_eq!(ours.len(), expected.len(), "count/{run}");
         for (index, filtered) in ours.iter().enumerate() {
@@ -231,8 +236,7 @@ fn the_ft_column_is_per_record() {
     let text = golden();
     let (arguments, site, genotype, label) = setup("genotype-filter");
     let records = input(&text, label);
-    let ours =
-        filter_records(&records, &site, &genotype, &Mask::default(), &arguments).expect("answers");
+    let ours = filter_records(&records, &site, &genotype, &|_| false, &arguments).expect("answers");
     let expected = written(&text, "genotype-filter");
 
     for (index, filtered) in ours.iter().enumerate() {
@@ -272,7 +276,7 @@ fn an_empty_set_is_pass_or_a_dot() {
             &input(&text, label),
             &site,
             &genotype,
-            &Mask::default(),
+            &|_| false,
             &arguments,
         )
         .expect("answers");

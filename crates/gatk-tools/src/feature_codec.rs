@@ -138,7 +138,7 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
     // The first eight columns are all either codec reads, so the rest are never split.
     let mut columns: [&str; 8] = [""; 8];
     let mut count = 0;
-    for column in trimmed.split('\t').take(8) {
+    for column in gatk_engine::vcf_text::columns(trimmed).take(8) {
         columns[count] = column;
         count += 1;
     }
@@ -170,9 +170,7 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
 }
 
 fn end_attribute(info: &str) -> Option<i32> {
-    info.split(';')
-        .find_map(|field| field.strip_prefix("END="))
-        .and_then(|value| value.parse().ok())
+    gatk_engine::vcf_text::end_value(info).and_then(|value| value.parse().ok())
 }
 
 /// `VCFHeader.checkForDeprecatedGenotypeLikelihoodsKey`: a header that declares `GL` and no `PL`

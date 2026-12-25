@@ -50,6 +50,16 @@ fn the_reference_refuses_these_inputs() {
     let folder = dir.display().to_string();
     let workspace = format!("gendb://{}", at("none"));
     let not_there = at("not/there");
+    let sites = at("sites.vcf");
+    let header = "##fileformat=VCFv4.2\n##INFO=<ID=AF,Number=A,Type=Float,Description=\"f\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    std::fs::write(
+        &sites,
+        format!("{header}chr1\t10\t.\tC\tT\t50\t.\tAF=0.1\n"),
+    )
+    .unwrap();
+    let index = ["IndexFeatureFile", "-I", &sites].map(str::to_string);
+    assert_eq!(gatk_cli::run(&index).status, 0);
     let empty = at("empty.vcf");
     std::fs::write(&empty, "").unwrap();
 
@@ -113,11 +123,8 @@ fn the_reference_refuses_these_inputs() {
             "Given reference file does not have data at the requested contig(chr2)!".to_string(),
         ),
         (
-            vec!["VariantEval", "-R", &other, "--eval", &on_chr9, "-O", &not_there],
-            format!(
-                "Could not create file at path:{not_there} due to {not_there} (No such file or \
-                 directory)"
-            ),
+            vec!["GetPileupSummaries", "-I", &bam, "-V", &sites, "-L", &sites, "-O", &not_there],
+            format!("Couldn't write file {not_there} because exception {not_there}"),
         ),
         // `MetricsUtils.saveMetrics`, which AlleleFrequencyQC writes its answer with too.
         (
@@ -140,6 +147,23 @@ fn the_reference_refuses_these_inputs() {
         let tool = arguments[0];
         assert_eq!(refusal(&arguments), (2, message), "{tool}");
     }
+    // `IOUtil.assertFileIsWritable`, before the first record: not a user error.
+    let evaluated = [
+        "VariantEval",
+        "-R",
+        &other,
+        "--eval",
+        &on_chr9,
+        "-O",
+        &not_there,
+    ];
+    let run = gatk_cli::run(&evaluated.map(str::to_string));
+    let expected = format!(
+        "htsjdk.samtools.SAMException: Cannot write file: {not_there}. Neither file nor parent \
+         directory exist."
+    );
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert!(run.stderr.contains(&expected), "{}", run.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -10,8 +10,10 @@
 //!  * **the sites are actually read**: no sites at all gives another table;
 //!  * **a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it, and so is a
 //!    file with no index by `BaseRecalibratorSpark`, whose task it stops;
-//!  * **and a line the codec refuses ends the run where a query reads it, and nowhere else**, as in
-//!    the other tools that ask a track by query (Pileup, VariantEval).
+//!  * **a line the codec refuses ends the run where a query reads it, and nowhere else**, as in
+//!    the other tools that ask a track by query (Pileup, VariantEval);
+//!  * **and of a file edited after it was indexed, a run has what the index finds**, in the tools
+//!    that read a track or their own variants a long stretch at a time too.
 
 use gatk_tools::main_entry::{self, Failure};
 
@@ -332,4 +334,190 @@ fn a_malformed_line_is_refused_where_a_query_reads_it() {
     let sound = recalibrate(&dir, "sound", &path("sound.vcf"));
     assert_eq!(sound.0, 0, "{}", sound.1);
     assert_eq!(recalibrate(&dir, "spoilt", &path("spoilt.vcf")), sound);
+}
+
+/// Two lines have changed places since the file was indexed. A query of GATK's goes through the
+/// block its index names up to the first line past the query, so it misses what comes behind the
+/// line that starts too far ahead: the counts and positions are GATK 4.7.0.0's on these files.
+#[test]
+fn a_file_edited_after_it_was_indexed_gives_what_its_index_finds() {
+    let dir = scratch("gatk-cli-edited-after-indexing");
+    let bases = bases();
+    write_reference(&dir, &bases);
+    write_bam(&dir, &bases);
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let vcf = sites_vcf(true);
+    let bed: String = (vcf.lines().filter(|line| !line.starts_with('#')))
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let contig = fields.next().expect("a contig");
+            let end: i32 = fields
+                .next()
+                .expect("a position")
+                .parse()
+                .expect("a number");
+            format!("{contig}\t{}\t{end}\n", end - 1)
+        })
+        .collect();
+    let edited = |text: &str| {
+        let mut lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let place = |lines: &[&str], position: &str| {
+            let on = |line: &&str| line.starts_with(&format!("chr1\t{position}\t"));
+            lines.iter().position(on).expect("a line")
+        };
+        let (from, to) = match text.starts_with('#') {
+            true => (place(&lines, "1001"), place(&lines, "2401")),
+            false => (place(&lines, "1000"), place(&lines, "2400")),
+        };
+        assert_eq!(lines[from].len(), lines[to].len());
+        lines.swap(from, to);
+        lines.concat()
+    };
+    for (name, text) in [("sites.bed", &bed), ("sites.vcf", &vcf)] {
+        for name in [name.to_string(), format!("{name}.gz")] {
+            let write = |text: &str| {
+                let bytes = match name.ends_with(".gz") {
+                    true => bgzip(text),
+                    false => text.as_bytes().to_vec(),
+                };
+                std::fs::write(path(&name), bytes).expect("the sites");
+            };
+            write(text);
+            let index = ["IndexFeatureFile", "-I", &path(&name)].map(str::to_string);
+            assert_eq!(gatk_cli::run(&index).status, 0, "{name}");
+            write(&edited(text));
+        }
+    }
+    // A line that is long and out of order: the reads it is behind a later site for miss it.
+    std::fs::write(path("long.bed"), &bed).expect("the sites");
+    let index = ["IndexFeatureFile", "-I", &path("long.bed")].map(str::to_string);
+    assert_eq!(gatk_cli::run(&index).status, 0);
+    let long = bed.replace("chr1\t1000\t1001\n", "chr1\t-099\t1201\n");
+    std::fs::write(path("long.bed"), long).expect("the sites");
+    std::fs::write(path("calls.vcf"), &vcf).expect("the calls");
+    std::fs::write(path("sound.vcf"), &vcf).expect("the sites");
+    let index = ["IndexFeatureFile", "-I", &path("sound.vcf")].map(str::to_string);
+    assert_eq!(gatk_cli::run(&index).status, 0);
+
+    // What the known sites leave to count: `RecalTable0`'s observations.
+    let observations = |table: &str| -> u32 {
+        let table = table
+            .split("#:GATKTable:RecalTable0")
+            .nth(1)
+            .expect("the table");
+        (table.lines().skip(2).take_while(|line| !line.is_empty()))
+            .map(|line| {
+                let count = line.split_whitespace().nth_back(1).expect("a count");
+                count.parse::<u32>().expect("a number")
+            })
+            .sum()
+    };
+    // The positions of a file's first column of numbers, of those on chr1.
+    let positions = |text: &str, contains: &str| -> Vec<u32> {
+        (text.lines())
+            .filter(|line| line.starts_with("chr1\t") && line.contains(contains))
+            .map(|line| line.split('\t').nth(1).expect("a position"))
+            .map(|position| position.parse().expect("a number"))
+            .collect()
+    };
+    let run = |command: &str, track: &str| -> String {
+        let argv: Vec<String> = (command.split_whitespace())
+            .map(|word| match word {
+                "{T}" => path(track),
+                "{O}" => path("out.vcf"),
+                word if word.contains('.') => path(word),
+                word => word.to_string(),
+            })
+            .collect();
+        let run = gatk_cli::run(&argv);
+        assert_eq!(run.status, 0, "{command} {track}: {}", run.stderr);
+        std::fs::read_to_string(path("out.vcf")).expect("the output")
+    };
+    let (status, table) = recalibrate(&dir, "sound", &path("sound.vcf"));
+    assert_eq!((status, observations(&table)), (0, 3505), "{table}");
+    let steps = |from: u32, to: u32| (from..=to).step_by(40);
+    for (name, counted, first) in [
+        ("sites.bed", 3574, 961),
+        ("sites.bed.gz", 3574, 961),
+        ("sites.vcf", 3574, 961),
+        ("sites.vcf.gz", 3574, 961),
+        ("long.bed", 3176, 2361),
+    ] {
+        let (status, table) = recalibrate(&dir, name, &path(name));
+        assert_eq!((status, observations(&table)), (0, counted), "{name}");
+        let mask = "VariantFiltration -V calls.vcf -O {O} --mask-name M --mask {T}";
+        let expected: Vec<u32> = steps(41, first).chain(steps(2401, 2921)).collect();
+        assert_eq!(positions(&run(mask, name), "\tM\t"), expected, "{name}");
+        if name.contains("vcf") {
+            let intervals = "-L chr1:900-1100 -L chr1:2300-2500";
+            let select = format!("SelectVariants -V {{T}} -O {{O}} {intervals}");
+            let selected = positions(&run(&select, name), "");
+            assert_eq!(selected, [921, 961, 2321, 2361, 2401, 2441, 2481], "{name}");
+            let count = format!("CountVariants -V {{T}} -O {{O}} {intervals}");
+            assert_eq!(run(&count, name), "7", "{name}");
+            // Read a long way at once and not query by query: refused, not answered otherwise.
+            let argv = [
+                "FastaAlternateReferenceMaker",
+                "-R",
+                &path("reference.fasta"),
+                "-V",
+                &path("sound.vcf"),
+                "--snp-mask",
+                &path(name),
+                "-O",
+                &path("out.fasta"),
+            ];
+            let run = gatk_cli::run(&argv.map(str::to_string));
+            assert_eq!(run.status, 3, "{name}: {}", run.stderr);
+            let words = "cannot be read as its index says";
+            assert!(run.stderr.contains(words), "{name}: {}", run.stderr);
+        }
+    }
+}
+
+/// The line of c1:430000 says 600000 since the file was indexed: past the last interval, and in the
+/// block of the first. The queries of the later intervals start behind it, and GATK 4.7.0.0 counts
+/// 22 records. A walk that stops at that line counts 21.
+#[test]
+fn a_line_moved_past_the_last_interval_does_not_end_the_walk() {
+    let dir = scratch("gatk-cli-moved-past-the-end");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let positions = (300_000..=440_000).step_by(500).chain([440_100, 479_800]);
+    let positions = positions.chain((480_000..650_000).step_by(500));
+    let sound = positions.fold(
+        "##fileformat=VCFv4.2\n##contig=<ID=c1,length=1000000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+            .to_string(),
+        |text, at| text + &format!("c1\t{at}\trs{at}\tA\tC\t50\tPASS\tAF=0.1;AC=1;AN=10\n"),
+    );
+    let edited = sound.replace("c1\t430000\t", "c1\t600000\t");
+    assert_eq!(sound.len(), edited.len());
+    let run = |args: &[&str]| {
+        let run = gatk_cli::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(run.status, 0, "{args:?}: {}", run.stderr);
+    };
+    for name in ["moved.vcf", "moved.vcf.gz"] {
+        let input = path(name);
+        let write = |text: &str| {
+            let bytes = match name.ends_with(".gz") {
+                true => bgzip(text),
+                false => text.as_bytes().to_vec(),
+            };
+            std::fs::write(&input, bytes).expect("the variants");
+        };
+        write(&sound);
+        run(&["IndexFeatureFile", "-I", &input]);
+        write(&edited);
+        let count = path("count.txt");
+        let mut args = vec!["CountVariants", "-V", &input, "-O", &count];
+        for interval in ["c1:400000-410000", "c1:440050-440300", "c1:479600-479900"] {
+            args.extend(["-L", interval]);
+        }
+        run(&args);
+        assert_eq!(
+            std::fs::read_to_string(&count).expect("a count"),
+            "22",
+            "{name}"
+        );
+    }
 }

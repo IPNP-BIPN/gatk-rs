@@ -34,27 +34,27 @@ pub fn header_end(text: &str) -> Option<usize> {
 
 /// A file's lines as `str::lines` splits them, read as they are needed.
 ///
-/// A block compressed file is UTF-8 or refused, as `decompress_all` and `String::from_utf8` are
-/// over the whole of it; a plain one is read lossily, line by line, which is the same text because
-/// a newline is never part of a multi-byte sequence.
+/// They are UTF-8, a byte that is not standing as `\u{fffd}`, but for those `TabixReader` hands over
+/// for a query: it makes a character of each byte.
 pub struct LineReader {
     reader: Box<dyn std::io::BufRead + Send>,
-    strict: bool,
+    /// The file is block compressed, so that its queries are `TabixReader`'s.
+    block_compressed: bool,
+    /// Each byte is a character.
+    latin1: bool,
     /// The lines are a VCF 3.3's, handed over as a VCF 4's.
     vcf3: bool,
     bytes: Vec<u8>,
-    /// Where the next line starts, from where the reading did.
-    offset: u64,
 }
 
 impl LineReader {
-    pub fn new(reader: Box<dyn std::io::BufRead + Send>, strict: bool) -> Self {
+    pub fn new(reader: Box<dyn std::io::BufRead + Send>, block_compressed: bool) -> Self {
         LineReader {
             reader,
-            strict,
+            block_compressed,
+            latin1: false,
             vcf3: false,
             bytes: Vec::new(),
-            offset: 0,
         }
     }
 
@@ -64,14 +64,26 @@ impl LineReader {
         self
     }
 
+    /// The lines from here on are what a query of the file reads.
+    fn query(&mut self) {
+        self.latin1 = self.block_compressed;
+    }
+
+    fn text<'b>(&self, bytes: &'b [u8]) -> std::borrow::Cow<'b, str> {
+        if self.latin1 {
+            gatk_engine::vcf_text::latin1(bytes)
+        } else {
+            String::from_utf8_lossy(bytes)
+        }
+    }
+
     /// The next line into `line`, without its `\n` or `\r\n`; `false` at the end.
     pub fn next_line(&mut self, line: &mut String) -> std::io::Result<bool> {
         self.bytes.clear();
-        let read = self.reader.read_until(b'\n', &mut self.bytes)?;
+        let read = gatk_engine::vcf_text::read_line(&mut self.reader, &mut self.bytes)?;
         if read == 0 {
             return Ok(false);
         }
-        self.offset += read as u64;
         if self.bytes.last() == Some(&b'\n') {
             self.bytes.pop();
             if self.bytes.last() == Some(&b'\r') {
@@ -79,13 +91,7 @@ impl LineReader {
             }
         }
         line.clear();
-        if self.strict {
-            let text = std::str::from_utf8(&self.bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-            line.push_str(text);
-        } else {
-            line.push_str(&String::from_utf8_lossy(&self.bytes));
-        }
+        line.push_str(&self.text(&self.bytes));
         if self.vcf3 {
             *line = gatk_engine::vcf3::line(line).into_owned();
         }
@@ -105,13 +111,7 @@ impl LineReader {
             }
         }
         self.reader.read_until(b'\n', &mut bytes)?;
-        self.offset += bytes.len() as u64;
-        let text = if self.strict {
-            String::from_utf8(bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
+        let text = self.text(&bytes).into_owned();
         Ok(match self.vcf3 {
             true => gatk_engine::vcf3::lines(&text),
             false => text,
@@ -177,10 +177,7 @@ impl<'a> LineDecoder<'a> {
             info_types: InfoTypes::new(header),
             version: file.codec_version,
             samples: Arc::from(header.samples.clone()),
-            samples_were_already_sorted: header.samples.windows(2).all(|pair| {
-                htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
-                    != std::cmp::Ordering::Greater
-            }),
+            samples_were_already_sorted: gatk_engine::feature_reader::samples_are_sorted(header),
         }
     }
 
@@ -247,16 +244,10 @@ impl<'a> LineDecoder<'a> {
     }
 }
 
-/// Whether a query of a [`Traversal`]'s intervals, from one of them on, reads a line that does not
-/// say where it is and comes after the start of a record of a contig.
-type Unplaced = Arc<dyn Fn(usize, &str, i64) -> bool + Send + Sync>;
-
 /// The records after a header `read_vcf` established from `header_lines` lines of text.
 pub struct Records<'a> {
     body: Body<'a>,
     line: String,
-    /// Where the line starts in the file, for a [`Body::Stream`].
-    offset: u64,
     decoder: LineDecoder<'a>,
     line_number: usize,
     /// A record line this answers `true` for is counted and passed over without being decoded.
@@ -266,9 +257,6 @@ pub struct Records<'a> {
     sites: bool,
     deferred: Option<Deferred>,
     traversal: Option<Traversal>,
-    /// A line outside the traversal's intervals is refused when it does not decode, whatever its
-    /// place in the file.
-    queried: bool,
     walked: bool,
 }
 
@@ -278,14 +266,12 @@ impl<'a> Records<'a> {
         Records {
             body,
             line: String::new(),
-            offset: 0,
             decoder: LineDecoder::new(file),
             line_number: header_lines,
             skip: None,
             sites: false,
             deferred: None,
             traversal: None,
-            queried: false,
             walked: false,
         }
     }
@@ -294,13 +280,16 @@ impl<'a> Records<'a> {
     /// is sorted without overlaps are those overlapping one, once each and in the file's order.
     /// `None` for another list; a file that goes back is [`Failure::Read`] where it does. The lines
     /// after the last interval are not read.
-    pub fn within(mut self, intervals: Option<&[SimpleInterval]>) -> Option<Self> {
-        self.traversal = Traversal::of(intervals)?;
-        Some(self)
+    pub fn within(self, intervals: Option<&[SimpleInterval]>) -> Option<Self> {
+        let traversal = Traversal::of(intervals)?;
+        Some(self.through(traversal))
     }
 
     /// The records within the intervals of a [`Traversal`] no line has been through yet.
     pub fn through(mut self, traversal: Option<Traversal>) -> Self {
+        if let (Some(_), Body::Stream(lines)) = (&traversal, &mut self.body) {
+            lines.query();
+        }
         self.traversal = traversal;
         self
     }
@@ -370,22 +359,15 @@ impl Records<'_> {
             let mut unsure = false;
             if let Some(traversal) = &mut self.traversal {
                 // `TabixReader`'s query passes over an empty line as over a `#` one.
-                let tabix = matches!(&self.body, Body::Stream(lines) if lines.strict);
+                let tabix = matches!(&self.body, Body::Stream(lines) if lines.block_compressed);
                 if self.line.starts_with('#') || (tabix && self.line.is_empty()) {
                     continue;
                 }
-                let span = line_span(&self.line);
-                if let (None, Some(unplaced)) = (&span, &traversal.unplaced) {
-                    if !unplaced(traversal.at, &traversal.contig, traversal.start) {
-                        self.line_number += 1;
-                        continue;
-                    }
-                }
-                match span.and_then(|span| traversal.place(span)) {
+                match line_span(&self.line).and_then(|span| traversal.place(span)) {
                     Some(Place::Inside) => {}
                     Some(Place::Unsure) => unsure = true,
                     Some(place @ (Place::Outside | Place::Past)) => {
-                        if self.queried || traversal.decoded(self.offset) {
+                        if traversal.decoding {
                             if let Err(error) = self.meet() {
                                 return Some(Err(error));
                             }
@@ -454,10 +436,7 @@ impl Records<'_> {
                 self.line.push_str(next);
                 Ok(true)
             }
-            Body::Stream(reader) => {
-                self.offset = reader.offset;
-                reader.next_line(&mut self.line).map_err(Failure::Read)
-            }
+            Body::Stream(reader) => reader.next_line(&mut self.line).map_err(Failure::Read),
         }
     }
 
@@ -521,12 +500,13 @@ pub struct Pieces {
 pub struct Piece {
     pub text: String,
     traversal: Option<Traversal>,
-    /// Whether an interval's block holds some of them.
-    queried: bool,
 }
 
 impl Pieces {
-    pub fn new(reader: LineReader, traversal: Option<Traversal>, size: usize) -> Self {
+    pub fn new(mut reader: LineReader, traversal: Option<Traversal>, size: usize) -> Self {
+        if traversal.is_some() {
+            reader.query();
+        }
         Pieces {
             reader,
             traversal,
@@ -537,13 +517,9 @@ impl Pieces {
 }
 
 impl Piece {
-    /// The records of the lines, `file` holding the file's header. Of a piece that an interval's
-    /// block reaches into, a malformed line is refused even where htsjdk does not decode it.
+    /// The records of the lines, `file` holding the file's header.
     pub fn records<'a>(&'a self, file: &'a VcfFile) -> Records<'a> {
-        let mut records =
-            Records::new(Body::Text(self.text.lines()), file, 0).through(self.traversal.clone());
-        records.queried = self.queried;
-        records
+        Records::new(Body::Text(self.text.lines()), file, 0).through(self.traversal.clone())
     }
 }
 
@@ -583,34 +559,28 @@ impl Iterator for Pieces {
         if self.over {
             return None;
         }
-        let from = self.reader.offset;
         let text = match self.reader.next_lines(self.size) {
             Ok(text) if text.is_empty() => return None,
             Ok(text) => text,
             Err(error) => return Some(Err(Failure::Read(error))),
         };
-        let (before, mut queried) = (self.traversal.clone(), false);
+        let before = self.traversal.clone();
         if let Some(traversal) = &mut self.traversal {
             // Each piece's records check the order inside it, and see to a line that does not say
             // where it is.
             let mut spans = (text.lines())
                 .filter(|line| !line.starts_with('#'))
                 .filter_map(line_span);
-            let mut first = None;
             for span in [spans.next(), spans.next_back()].into_iter().flatten() {
                 match traversal.place(span) {
                     Some(Place::Past) => self.over = true,
                     Some(_) => {}
                     None => return Some(Err(out_of_order())),
                 }
-                first.get_or_insert(traversal.passed);
             }
-            let read = traversal.read_from(first.unwrap_or(0));
-            queried = (read.iter()).any(|&(start, end)| start < self.reader.offset && from < end);
         }
         Some(Ok(Piece {
             text,
-            queried,
             traversal: before,
         }))
     }
@@ -636,11 +606,7 @@ pub struct Traversal {
     /// The first interval that ends at or after the last line's start, and the end of its contig's.
     at: usize,
     end: usize,
-    /// The first of the intervals that ended between the last line and the one before it.
-    passed: usize,
-    /// [`Self::queried`]'s blocks, one per interval.
-    queried: Arc<[(u64, u64)]>,
-    unplaced: Option<Unplaced>,
+    decoding: bool,
 }
 
 enum Place {
@@ -688,23 +654,14 @@ impl Traversal {
             start: 0,
             at: 0,
             end: 0,
-            passed: 0,
-            queried: Arc::default(),
-            unplaced: None,
+            decoding: false,
         })
     }
 
-    /// The traversal of a file with a Tribble index, which reads `blocks`, from a first byte to a
-    /// last, for the intervals: htsjdk decodes all a block holds, up to one record past the interval,
-    /// so it refuses a malformed line there that no interval has. `unplaced` tells a line without a
-    /// POS that a query reads from one that none does.
-    pub fn queried(
-        mut self,
-        blocks: Vec<(u64, u64)>,
-        unplaced: impl Fn(usize, &str, i64) -> bool + Send + Sync + 'static,
-    ) -> Self {
-        self.queried = blocks.into();
-        self.unplaced = Some(Arc::new(unplaced));
+    /// The traversal of lines that htsjdk may decode wherever they are, as it does all those of a
+    /// block it reads for an interval up to one past it: a malformed one ends the records.
+    pub fn decoding(mut self) -> Self {
+        self.decoding = true;
         self
     }
 
@@ -730,7 +687,6 @@ impl Traversal {
             return None;
         }
         self.start = start;
-        self.passed = self.at;
         while self.at < self.end && self.spans[self.at].1 < start {
             self.at += 1;
         }
@@ -747,18 +703,6 @@ impl Traversal {
                 Some(_) => Place::Outside,
             }
         })
-    }
-
-    /// Whether the last line, outside the intervals and `offset` bytes into the file, is in a block
-    /// read for the next interval, or for one it is the first line past.
-    fn decoded(&self, offset: u64) -> bool {
-        (self.read_from(self.passed).iter()).any(|&(from, to)| (from..to).contains(&offset))
-    }
-
-    /// The blocks of the intervals from the one at `first` to the last line's next one.
-    fn read_from(&self, first: usize) -> &[(u64, u64)] {
-        let asked = first..self.end.min(self.at + 1);
-        self.queried.get(asked).unwrap_or(&[])
     }
 
     /// Whether the last line's record, which stops at `stop`, overlaps an interval.
@@ -969,10 +913,10 @@ mod tests {
             .is_none());
     }
 
-    /// What an interval's block holds is refused up to the first line past the interval, and no
-    /// other line outside is.
+    /// Of lines that htsjdk may decode wherever they are, a malformed one is refused up to the first
+    /// past the intervals; of others, one that is in an interval.
     #[test]
-    fn a_malformed_line_in_an_intervals_block_is_refused() {
+    fn a_malformed_line_outside_the_intervals_is_refused_where_it_may_be_decoded() {
         let header = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
         let file = gatk_engine::feature_reader::read_vcf(header).unwrap();
         let intervals = [(140, 150), (180, 180)].map(|(start, end)| SimpleInterval {
@@ -984,26 +928,20 @@ mod tests {
             let reference = if index == bad { "!" } else { "A" };
             format!("1\t{}\t.\t{reference}\tC\t.\t.\t.\n", 110 + 10 * index)
         };
-        let length = line(0, 0).len() as u64;
-        // Which of ten lines, malformed, is refused; the blocks count in lines.
-        let refused = |blocks: &[(u64, u64)]| -> Vec<usize> {
-            let blocks: Vec<_> = (blocks.iter())
-                .map(|(from, to)| (from * length, to * length))
-                .collect();
+        // Which of ten lines, malformed, is refused.
+        let refused = |traversal: &Traversal| -> Vec<usize> {
             let refuses = |bad: &usize| {
                 let body: String = (0..10).map(|index| line(index, *bad)).collect();
                 let reader = std::io::Cursor::new(body.into_bytes());
                 let lines = LineReader::new(Box::new(reader), false);
-                let traversal = Traversal::of(Some(&intervals)).unwrap();
-                let traversal =
-                    traversal.map(|traversal| traversal.queried(blocks.clone(), |_, _, _| true));
-                let mut records = Records::new(Body::Stream(lines), &file, 2).through(traversal);
+                let mut records =
+                    Records::new(Body::Stream(lines), &file, 2).through(Some(traversal.clone()));
                 records.any(|record| record.is_err())
             };
             (0..10).filter(refuses).collect()
         };
-        assert_eq!(refused(&[]), [3, 4, 7]);
-        assert_eq!(refused(&[(2, 7), (7, 10)]), [2, 3, 4, 5, 7, 8]);
-        assert_eq!(refused(&[(3, 5), (6, 8)]), [3, 4, 6, 7]);
+        let traversal = Traversal::of(Some(&intervals)).unwrap().unwrap();
+        assert_eq!(refused(&traversal), [3, 4, 7]);
+        assert_eq!(refused(&traversal.decoding()), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

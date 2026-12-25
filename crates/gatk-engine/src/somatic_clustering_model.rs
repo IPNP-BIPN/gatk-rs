@@ -44,6 +44,7 @@ use crate::allele_fraction_cluster::{
     double_stream_sum, learn_beta_binomial, learn_binomial, log_odds_correction,
     AlleleFractionCluster, BetaDistributionShape, Datum, ShapeError,
 };
+use crate::idle::spread;
 use crate::java_format::format_decimals;
 use crate::java_hash::hash_map_order;
 use crate::math_utils::normalize_sum_to_one;
@@ -771,21 +772,21 @@ impl SomaticClusteringModel {
             }
         }
 
-        for index in 0..self.clusters.len() {
+        let learnt = spread(self.clusters.iter().enumerate(), |(index, cluster)| {
             let for_this_cluster: Vec<f64> = responsibilities
                 .iter()
                 .map(|values| values[index])
                 .collect();
-            let shape = self.clusters[index].shape();
-            self.clusters[index] = match self.clusters[index] {
+            Ok(match cluster {
                 AlleleFractionCluster::Binomial(_) => {
                     AlleleFractionCluster::Binomial(learn_binomial(&data, &for_this_cluster)?)
                 }
-                AlleleFractionCluster::BetaBinomial(_) => AlleleFractionCluster::BetaBinomial(
-                    learn_beta_binomial(shape, &data, &for_this_cluster)?,
+                AlleleFractionCluster::BetaBinomial(shape) => AlleleFractionCluster::BetaBinomial(
+                    learn_beta_binomial(*shape, &data, &for_this_cluster)?,
                 ),
-            };
-        }
+            })
+        });
+        self.clusters = learnt.into_iter().collect::<Result<_, ShapeError>>()?;
         Ok(())
     }
 
