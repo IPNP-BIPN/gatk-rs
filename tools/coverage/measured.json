@@ -2581,11 +2581,12 @@
   },
   "t3": {
     "ApplyBQSR": {
-      "rows": 45,
-      "accepted": 17,
-      "rejected": 28,
-      "distinct_outputs": 17,
-      "matched": 45,
+      "rows": 90,
+      "array": "98f9af1d4988a520",
+      "accepted": 33,
+      "rejected": 57,
+      "distinct_outputs": 33,
+      "matched": 90,
       "t": 3,
       "share": 1.0,
       "normalised": [
@@ -2593,65 +2594,78 @@
       ]
     },
     "ApplyVQSR": {
-      "rows": 65,
-      "accepted": 15,
-      "rejected": 50,
-      "distinct_outputs": 15,
-      "matched": 65,
+      "rows": 58,
+      "array": "65167666a670117a",
+      "accepted": 16,
+      "rejected": 42,
+      "distinct_outputs": 16,
+      "matched": 58,
       "t": 3,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "BaseRecalibrator": {
-      "rows": 41,
-      "accepted": 13,
-      "rejected": 28,
-      "distinct_outputs": 7,
-      "matched": 41,
+      "rows": 59,
+      "array": "cd2350a001836278",
+      "accepted": 17,
+      "rejected": 42,
+      "distinct_outputs": 16,
+      "matched": 59,
       "t": 3,
       "share": 1.0,
       "normalised": []
     },
     "FilterMutectCalls": {
       "rows": 67,
-      "accepted": 40,
-      "rejected": 27,
-      "distinct_outputs": 39,
+      "array": "9b7b96bc798ce6ac",
+      "accepted": 41,
+      "rejected": 26,
+      "distinct_outputs": 41,
       "matched": 67,
       "t": 3,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "md5-of-dated",
+        "start-time"
       ]
     },
     "GenotypeGVCFs": {
-      "rows": 284,
-      "accepted": 144,
-      "rejected": 140,
-      "distinct_outputs": 107,
-      "matched": 284,
+      "rows": 279,
+      "array": "f41bc66ccda15581",
+      "accepted": 147,
+      "rejected": 132,
+      "distinct_outputs": 147,
+      "matched": 279,
       "t": 3,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "md5-of-dated",
+        "start-time"
+      ]
     },
     "HaplotypeCaller": {
-      "rows": 315,
-      "accepted": 140,
+      "rows": 318,
+      "array": "3bc3df2f6b67926c",
+      "accepted": 143,
       "rejected": 175,
-      "distinct_outputs": 101,
-      "matched": 315,
+      "distinct_outputs": 143,
+      "matched": 318,
       "t": 3,
       "share": 1.0,
       "normalised": [
         "identity-hashes",
         "md5-of-compressed",
+        "start-time",
         "tribble-mtime"
       ]
     },
     "MarkDuplicatesSpark": {
       "rows": 126,
+      "array": "b5da1cda560a9dae",
       "accepted": 97,
       "rejected": 29,
       "distinct_outputs": 96,
@@ -2665,11 +2679,12 @@
       ]
     },
     "Mutect2": {
-      "rows": 170,
-      "accepted": 75,
-      "rejected": 95,
-      "distinct_outputs": 70,
-      "matched": 170,
+      "rows": 164,
+      "array": "6e7b70d42973061c",
+      "accepted": 67,
+      "rejected": 97,
+      "distinct_outputs": 67,
+      "matched": 164,
       "t": 3,
       "share": 1.0,
       "normalised": [
@@ -2677,42 +2692,50 @@
         "histogram-columns",
         "identity-hashes",
         "md5-of-compressed",
+        "start-time",
         "tar-members",
         "tribble-mtime"
       ]
     },
     "SelectVariants": {
-      "rows": 248,
-      "accepted": 86,
-      "rejected": 162,
-      "distinct_outputs": 18,
-      "matched": 248,
+      "rows": 271,
+      "array": "9d11413dc43d91b6",
+      "accepted": 103,
+      "rejected": 168,
+      "distinct_outputs": 103,
+      "matched": 271,
       "t": 3,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "VariantFiltration": {
       "rows": 71,
-      "accepted": 46,
-      "rejected": 25,
-      "distinct_outputs": 40,
+      "array": "19decd0a31181ae2",
+      "accepted": 42,
+      "rejected": 29,
+      "distinct_outputs": 42,
       "matched": 71,
       "t": 3,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "VariantRecalibrator": {
-      "rows": 84,
-      "accepted": 56,
-      "rejected": 28,
-      "distinct_outputs": 56,
-      "matched": 84,
+      "rows": 90,
+      "array": "28b9bc2cc05c264a",
+      "accepted": 61,
+      "rejected": 29,
+      "distinct_outputs": 61,
+      "matched": 90,
       "t": 3,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     }
   }
