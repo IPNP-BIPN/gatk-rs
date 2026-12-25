@@ -45,6 +45,13 @@
  *     set\t<label>=<base64 of the file written>
  *     refused\t<label>=<exception class>:<message>
  *
+ * Then one block of BGZF, of each kind of deflate block, with one bit of its data turned or its data
+ * cut short, read under an index (igzip) and without one (the JDK's zlib). `n` is the bit, or the
+ * bytes left; the digest is SHA-256's first eight bytes, of the set written:
+ *
+ *     block\t<name>=<base64 of the file>
+ *     bit|cut\t<name>\t<indexed|alone>\t<n>=<digest, or exception class:message>
+ *
  * Usage: PathSeqBuildKmersDump
  */
 
@@ -95,6 +102,7 @@ public class PathSeqBuildKmersDump {
         // A k longer than either contig, which produces nothing at all.
         run(dir, "k-longer-than-reference", fasta, 31, "", 1, 0);
         files(dir);
+        damagedBlocks(dir);
     }
 
     // ------------------------------------------------ what stands beside the FASTA, and in it
@@ -321,6 +329,94 @@ public class PathSeqBuildKmersDump {
                         gzi(offsets.length / 2, offsets));
             }
         }
+    }
+
+    static void damagedBlocks(final Path dir) throws Exception {
+        final java.util.Random random = new java.util.Random(20261225L);
+        final StringBuilder repeats = new StringBuilder();
+        while (repeats.length() < 3000) {
+            final int from = repeats.length() < 40 ? 0 : random.nextInt(repeats.length() - 30);
+            if (repeats.length() < 40 || random.nextInt(3) == 0) {
+                for (int i = 0; i < 12; i++) {
+                    repeats.append("ACGTacgtNRYK".charAt(random.nextInt(12)));
+                }
+            } else {
+                repeats.append(repeats.substring(from, Math.min(repeats.length(), from + 3 + random.nextInt(140))));
+            }
+        }
+        final String mixed = repeats.toString();
+        final int fast = java.util.zip.Deflater.DEFAULT_STRATEGY, codes = java.util.zip.Deflater.HUFFMAN_ONLY;
+        damagedBlock(dir, "stored", mixed.substring(0, 60), 0, fast, 1);
+        damagedBlock(dir, "fixed", mixed.substring(0, 20) + mixed.substring(0, 20), 9, fast, 1);
+        damagedBlock(dir, "dynamic", mixed, 9, fast, 1);
+        damagedBlock(dir, "codes-only", mixed.substring(0, 400), 9, codes, 1);
+        damagedBlock(dir, "one-base", "A".repeat(1500), 9, fast, 1);
+        damagedBlock(dir, "three-blocks", mixed.substring(0, 900), 9, fast, 3);
+    }
+
+    /** `bases`, on one line, as the only block of a BGZF file, its deflate blocks `parts` and an empty one. */
+    static void damagedBlock(final Path dir, final String name, final String bases, final int level,
+                             final int strategy, final int parts) throws Exception {
+        final byte[] text = ascii(">c\n" + bases + "\n");
+        final java.util.zip.Deflater deflater = new java.util.zip.Deflater(level, true);
+        deflater.setStrategy(strategy);
+        final byte[] room = new byte[65536];
+        int size = 0;
+        for (int part = 0; part < parts; part++) {
+            final int from = text.length * part / parts;
+            deflater.setInput(text, from, text.length * (part + 1) / parts - from);
+            if (part + 1 < parts) {
+                size += deflater.deflate(room, size, room.length - size, java.util.zip.Deflater.SYNC_FLUSH);
+            }
+        }
+        deflater.finish();
+        size += deflater.deflate(room, size, room.length - size);
+        final byte[] data = Arrays.copyOf(room, size);
+        System.out.printf("block\t%s=%s%n", name, java.util.Base64.getEncoder().encodeToString(block(data, text)));
+        final Path here = dir.resolve("blocks").resolve(name);
+        for (final String how : new String[] {"indexed", "alone"}) {
+            Files.createDirectories(here.resolve(how));
+            for (int bit = 0; bit < 8 * size; bit += bit < 600 ? 1 : 1 + size / 40) {
+                final byte[] damaged = data.clone();
+                damaged[bit / 8] ^= 1 << bit % 8;
+                damaged(here.resolve(how), "bit\t" + name + "\t" + how + "\t" + bit, block(damaged, text), bases.length());
+            }
+            for (int left = 0; left < size; left += 1 + size / 40) {
+                damaged(here.resolve(how), "cut\t" + name + "\t" + how + "\t" + left,
+                        block(Arrays.copyOf(data, left), text), bases.length());
+            }
+        }
+    }
+
+    /** The block these data make, with the checks of `text`, and the empty block that ends a file. */
+    static byte[] block(final byte[] data, final byte[] text) throws Exception {
+        final java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(text);
+        return joined(java.nio.ByteBuffer.allocate(data.length + 26).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .put(new byte[] {31, (byte) 139, 8, 4, 0, 0, 0, 0, 0, (byte) 255, 6, 0, 66, 67, 2, 0})
+                .putShort((short) (data.length + 25)).put(data).putInt((int) crc.getValue()).putInt(text.length)
+                .array(), bgzf("", 1));
+    }
+
+    static void damaged(final Path here, final String label, final byte[] file, final int bases) throws Exception {
+        final Path fasta = here.resolve("host.fasta.gz");
+        Files.write(fasta, file);
+        if (here.endsWith("indexed")) {
+            Files.writeString(here.resolve("host.fasta.gz.fai"), "c\t" + bases + "\t3\t" + bases + "\t" + (bases + 1) + "\n");
+            Files.write(here.resolve("host.fasta.gz.gzi"), gzi(0));
+        }
+        final Path out = here.resolve("out.hss");
+        Files.deleteIfExists(out);
+        String said;
+        try {
+            new PathSeqBuildKmers().instanceMain(new String[] {
+                    "--reference", fasta.toString(), "--output", out.toString(), "--kmer-size", "5"});
+            said = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(Files.readAllBytes(out)), 0, 8);
+        } catch (final Exception | Error e) {
+            said = e.getClass().getName() + ":" + ReferenceQueryDump.escape(masked(String.valueOf(e.getMessage()), here));
+        }
+        System.out.println(label + "=" + said);
     }
 
     static long[] joinedLongs(final long[] first, final long[] second) {

@@ -91,3 +91,91 @@ fn every_reference_is_read_or_refused_as_the_reference_does() {
     );
     assert!(written > 20, "the golden's runs over files of their own");
 }
+
+/// The block of `file` without its last eight bytes and header, damaged as `kind` says, and closed
+/// again: only the size in its header follows.
+fn damaged(file: &[u8], kind: &str, n: usize) -> Vec<u8> {
+    let size = usize::from(u16::from_le_bytes([file[16], file[17]])) + 1;
+    let mut data = file[18..size - 8].to_vec();
+    match kind {
+        "bit" => data[n / 8] ^= 1 << (n % 8),
+        _ => data.truncate(n),
+    }
+    let length = u16::try_from(data.len() + 25).expect("a block's size");
+    [&file[..16], &length.to_le_bytes(), &data, &file[size - 8..]].concat()
+}
+
+#[test]
+fn a_damaged_block_is_read_or_refused_as_the_reference_does() {
+    use rayon::prelude::*;
+    use sha2::{Digest, Sha256};
+    let golden = corpus::read_golden(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gatk-tools/tests/data/pathseq_kmers.txt.gz"),
+    );
+    let root = tempfile::tempdir().expect("a folder");
+    let blocks: std::collections::HashMap<&str, Vec<u8>> = (golden.lines())
+        .filter_map(|line| line.strip_prefix("block\t")?.split_once('='))
+        .map(|(name, bytes)| (name, corpus::decode_base64(bytes)))
+        .collect();
+    let rows: Vec<&str> = (golden.lines())
+        .filter(|line| line.starts_with("bit\t") || line.starts_with("cut\t"))
+        .collect();
+    let wrong: Vec<String> = (rows.par_iter())
+        .filter_map(|row| {
+            let (label, expected) = row.split_once('=')?;
+            let fields: Vec<&str> = label.split('\t').collect();
+            let [kind, name, how, n] = fields[..] else {
+                panic!("{label}")
+            };
+            let block = &blocks[name];
+            let directory = root.path().join(label.replace('\t', "-"));
+            std::fs::create_dir_all(&directory).unwrap();
+            let fasta = directory.join("host.fasta.gz");
+            std::fs::write(&fasta, damaged(block, kind, n.parse().unwrap())).unwrap();
+            if how == "indexed" {
+                let size = usize::from(u16::from_le_bytes([block[16], block[17]])) + 1;
+                let text = u32::from_le_bytes(block[size - 4..size].try_into().unwrap());
+                let fai = format!("c\t{0}\t3\t{0}\t{1}\n", text - 4, text - 3);
+                std::fs::write(directory.join("host.fasta.gz.fai"), fai).unwrap();
+                std::fs::write(directory.join("host.fasta.gz.gzi"), [0; 8]).unwrap();
+            }
+            let output = directory.join("out.hss");
+            let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+                .args(["PathSeqBuildKmers", "--kmer-size", "5", "--reference"])
+                .arg(&fasta)
+                .arg("--output")
+                .arg(&output)
+                .output()
+                .expect("the port runs");
+            let said =
+                String::from_utf8_lossy(&run.stderr).replace(directory.to_str().unwrap(), "<dir>");
+            let port = match std::fs::read(&output) {
+                Ok(set) if run.status.success() => (Sha256::digest(set)[..8].iter())
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                _ => said.lines().last().unwrap_or_default().to_string(),
+            };
+            let same = match expected.split_once(':') {
+                None => port == expected,
+                Some((class, message)) => {
+                    let line = match message {
+                        "null" => class.to_string(),
+                        message => format!("{class}: {}", message.replace("\\t", "\t")),
+                    };
+                    run.status.code() == Some(3) && said.contains(&line) && !output.exists()
+                }
+            };
+            let _ = std::fs::remove_dir_all(&directory);
+            (!same).then(|| format!("{label}\n  GATK {expected}\n  port {port}"))
+        })
+        .collect();
+    assert!(rows.len() > 5000, "{} rows", rows.len());
+    let first = wrong[..wrong.len().min(400)].join("\n");
+    assert!(
+        wrong.is_empty(),
+        "{} of {}:\n{first}",
+        wrong.len(),
+        rows.len()
+    );
+}

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use htsjdk_bgzf::{BgzfError, BgzfReader};
 
+use crate::igzip_refusal::walk;
 use crate::main_entry::{Failure, Thrown, PORT_LIMITATION};
 use crate::sv_bci::{refused, BciError};
 
@@ -176,31 +177,40 @@ impl ReferenceSequences {
                 };
                 let pointer = virtual_offset(blocks, position)?;
                 into.fill(0);
-                let n = stream
-                    .seek_virtual(pointer)
-                    .map_err(std::io::Error::from)
-                    .and_then(|()| stream.read(into))
-                    .map_err(|error| {
-                        let block = error.get_ref().and_then(|inner| inner.downcast_ref());
-                        if let Some(BgzfError::PrematureEnd) = block {
-                            return Thrown::non_user(
-                                "htsjdk.samtools.FileTruncatedException",
-                                format!("Premature end of file: {}", self.source),
-                            );
-                        }
-                        if let Some(BgzfError::Inflate(_)) = block {
-                            let words = open().and_then(|file| damage(file, pointer >> 16));
-                            return words.map_or_else(
-                                |refusal| refusal,
-                                |words| Thrown::non_user("java.lang.RuntimeException", words),
-                            );
-                        }
-                        let io = BciError::Java(SAM_EXCEPTION, unloaded());
-                        match refused(error, io) {
-                            BciError::Java(class, message) => Thrown::non_user(class, message),
-                            BciError::User(message) => Thrown::non_user(SAM_EXCEPTION, message),
-                        }
-                    })?;
+                let into_len = into.len();
+                let mut fill = |check: bool| {
+                    stream.set_check_crcs(check);
+                    stream.seek_virtual(pointer).map_err(std::io::Error::from)?;
+                    stream.read(into)
+                };
+                // GATK checks no checksum: a wrong one only tells which blocks to look at again.
+                let filled = match fill(true) {
+                    Err(error) if is_damage(&error) => {
+                        damage(open()?, pointer, into_len)?;
+                        fill(false)
+                    }
+                    filled => filled,
+                };
+                let n = filled.map_err(|error| {
+                    let block = error.get_ref().and_then(|inner| inner.downcast_ref());
+                    if let Some(BgzfError::PrematureEnd) = block {
+                        return Thrown::non_user(
+                            "htsjdk.samtools.FileTruncatedException",
+                            format!("Premature end of file: {}", self.source),
+                        );
+                    }
+                    if let Some(BgzfError::Inflate(_)) = block {
+                        return limitation(format!(
+                            "{} has a damaged block that igzip reads and zlib refuses",
+                            self.source
+                        ));
+                    }
+                    let io = BciError::Java(SAM_EXCEPTION, unloaded());
+                    match refused(error, io) {
+                        BciError::Java(class, message) => Thrown::non_user(class, message),
+                        BciError::User(message) => Thrown::non_user(SAM_EXCEPTION, message),
+                    }
+                })?;
                 Ok(if n == 0 { -1 } else { n as i64 })
             };
             whole_sequence(entry, &mut read, &mut |bases| each(at, bases))?;
@@ -227,11 +237,18 @@ impl ReferenceSequences {
         // The length the dictionary gives the sequence, and whether it has been reached.
         let (mut known, mut full) = (None, true);
         let mut line = Vec::new();
+        let unread = |_| Thrown::non_user(SAM_EXCEPTION, "Exception reading InputStream");
         loop {
             line.clear();
-            let n = lines
-                .read_until(b'\n', &mut line)
-                .map_err(|_| Thrown::non_user(SAM_EXCEPTION, "Exception reading InputStream"))?;
+            // What starts a sequence is looked at before the rest of its line is read.
+            let first = lines.fill_buf().map_err(unread)?.first().copied();
+            let n = match first {
+                Some(first) if full && !matches!(first, b'>' | b'\n' | b'\r') => {
+                    line.push(first);
+                    1
+                }
+                _ => lines.read_until(b'\n', &mut line).map_err(unread)?,
+            };
             for run in line.split(|byte| matches!(byte, b'\n' | b'\r')) {
                 let Some(&first) = run.first() else { continue };
                 if first == b'>' {
@@ -336,32 +353,56 @@ fn check_interval(name: &str, length: i64) -> Result<(), Thrown> {
     Ok(())
 }
 
-/// igzip's words for the first damaged block of `file` from `address` on.
-fn damage(mut file: File, address: u64) -> Result<&'static str, Thrown> {
+/// Whether what a block holds is not what its end says.
+fn is_damage(error: &std::io::Error) -> bool {
+    let block = error.get_ref().and_then(|inner| inner.downcast_ref());
+    matches!(
+        block,
+        Some(
+            BgzfError::Inflate(_)
+                | BgzfError::BlockSizeDisagreement { .. }
+                | BgzfError::CrcMismatch { .. }
+        )
+    )
+}
+
+/// How `BlockGunzipper` refuses the first block it does not take, of those that hold the `wanted`
+/// bytes from `pointer` on.
+fn damage(mut file: File, pointer: u64, wanted: usize) -> Result<(), Thrown> {
     let unread = |error| limitation(format!("could not read a damaged block again: {error}"));
     let mut rest = Vec::new();
-    file.seek(SeekFrom::Start(address))
+    file.seek(SeekFrom::Start(pointer >> 16))
         .and_then(|_| file.read_to_end(&mut rest))
         .map_err(unread)?;
-    let mut at = 0;
-    loop {
-        // The size of the block, less one, is the last field of the header; a CRC and a length follow
-        // the data.
+    let (mut at, mut wanted) = (0, wanted + (pointer & 0xffff) as usize);
+    while wanted > 0 {
+        // The size of the block, less one, is the last field of the header; a checksum and the length
+        // of what it holds follow the data.
         let size = rest.get(at + 16..at + 18).map_or(0, |size| {
             usize::from(u16::from_le_bytes([size[0], size[1]])) + 1
         });
-        let Some(data) = rest.get(at + 18..(at + size).saturating_sub(8)) else {
-            return Ok(crate::igzip_refusal::words(&[]));
+        let Some((data, end)) = (rest.get(at + 18..at + size)).and_then(|it| it.split_last_chunk())
+        else {
+            return Ok(());
         };
-        let mut out = Vec::new();
-        if flate2::read::DeflateDecoder::new(data)
-            .read_to_end(&mut out)
-            .is_err()
-        {
-            return Ok(crate::igzip_refusal::words(data));
+        let [.., a, b, c, d]: [u8; 8] = *end;
+        let declared = u32::from_le_bytes([a, b, c, d]) as usize;
+        let refused = |class, message| Err(Thrown::non_user(class, message));
+        match walk(data) {
+            _ if data.is_empty() => {
+                return refused("java.lang.NullPointerException", "Input buffer is null");
+            }
+            Err(words) => return refused("java.lang.RuntimeException", words),
+            Ok(written) if written < declared => {
+                let format = "htsjdk.samtools.SAMFormatException";
+                return refused(format, "Did not inflate expected amount");
+            }
+            _ => {}
         }
         at += size;
+        wanted = wanted.saturating_sub(declared);
     }
+    Ok(())
 }
 
 /// As much of `into` as the file still has.
