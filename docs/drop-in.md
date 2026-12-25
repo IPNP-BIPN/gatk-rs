@@ -129,8 +129,8 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - `--pair-hmm-implementation FASTEST_AVAILABLE`, the default, gives the calls of the Java
   `LOGLESS_CACHING` kernel (docs/fgkl-and-lorikeet.md); GATK takes GKL's when the CPU has AVX and the
   library loads. Named outright, all of them are carried.
-- `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
-  `FlowBased` are refused.
+- `--dragen-pd-pair-hmm-implementation` is the same for `--use-pdhmm`: `FASTEST_AVAILABLE` gives the
+  Java kernel's calls, and `AVX_LOGLESS_CACHING` GKL's bits at every `--native-dragen-pd-pair-avx-level`.
 - More than one `-I` is refused where the files have no common order (see the read walkers below).
 - Mutect2: `--genotype-germline-sites-fraction` below 1 with a normal sample, which draws from an unseeded generator.
 

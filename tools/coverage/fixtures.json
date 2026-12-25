@@ -9601,7 +9601,7 @@
         "CPU has AVX, which a GitHub runner has and the emulated container this array is built in does not,",
         "and that kernel computes in single precision first, so its answer is the machine's.",
         "--dragen-pd-pair-hmm-implementation",
-        "is held at LOGLESS_CACHING, the one PDHMM kernel ported. --read-index is each BAM's own index or",
+        "is held at LOGLESS_CACHING: GKL's need a library the image lacks (suite `gkl-pdhmm`). --read-index is each BAM's own index or",
         "unset; a row pairing a BAM with another's index is forbidden, since it would measure htsjdk reading",
         "a foreign index rather than the tool. --sequence-dictionary is unset or the reference's own .dict; a",
         "dictionary beside another reference is forbidden, the dictionary check's refusal being measured",
@@ -10217,7 +10217,7 @@
         "command line): AssemblyComplexity and AllelePseudoDepth named, the StandardAnnotation group, and",
         "QualByDepth excluded. An annotation's own argument is refused when given without its annotation",
         "enabled, so its values other than <unset> are forbidden beside an <unset> --annotation.",
-        "--dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel ported."
+        "--dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need a library the image lacks (suite `gkl-pdhmm`)."
       ],
       "--input": [
         "/work/fixtures/mutect_t.bam",
@@ -11464,7 +11464,7 @@
         "RMSMappingQuality, the StandardAnnotation group, and QualByDepth excluded. An annotation's own",
         "argument is refused when given without its annotation enabled, so its values other than <unset> are",
         "forbidden beside an <unset> --annotation. --dragen-pd-pair-hmm-implementation is held at",
-        "LOGLESS_CACHING, the one PDHMM kernel ported."
+        "LOGLESS_CACHING: GKL's need a library the image lacks (suite `gkl-pdhmm`)."
       ],
       "$lists": [
         "--gvcf-lod-band",
@@ -12658,7 +12658,7 @@
         "command line): AssemblyComplexity and AllelePseudoDepth named, the StandardAnnotation group, and",
         "QualByDepth excluded. An annotation's own argument is refused when given without its annotation",
         "enabled, so its values other than <unset> are forbidden beside an <unset> --annotation.",
-        "--dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel ported."
+        "--dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need a library the image lacks (suite `gkl-pdhmm`)."
       ],
       "--input": [
         "/work/fixtures/mutect_t.bam",
@@ -15724,8 +15724,8 @@
         "--debug-genotyper-output, --debug-assembly-variants-out, --haplotype-debug-histogram-output,",
         "--pair-hmm-results-file, --pdhmm-results-file, --alm-path) are held out: under Spark nothing closes",
         "them, so they hold what their buffers flushed, and the port refuses them rather than write them",
-        "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel",
-        "ported. --read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
+        "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need",
+        "a library the image lacks (suite `gkl-pdhmm`). --read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
         "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
         "--dragen-378-concordance-mode and --dragen-mode are mutually exclusive, so both take <unset> and the",
         "given pairs are forbidden.",
@@ -16938,8 +16938,8 @@
         "--haplotype-debug-histogram-output, --pair-hmm-results-file, --pdhmm-results-file, --alm-path,",
         "--debug-assembly-region-state, --debug-genotyper-output) are held out: under Spark nothing closes",
         "them, so they hold what their buffers flushed, and the port refuses them rather than write them",
-        "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel",
-        "ported. --dragen-378-concordance-mode is true or unset beside a --dragen-mode that may be unset, and",
+        "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need",
+        "a library the image lacks (suite `gkl-pdhmm`). --dragen-378-concordance-mode is true or unset beside a --dragen-mode that may be unset, and",
         "--output-shard-tmp-dir is given only where --sharded-output is not, both pairs being Barclay",
         "mutexes; --read-index is each BAM's own index or unset.",
         "Returned to the array (#1454 criteria, 2026-12-16): --align is unset or true, over mutect_pl.bam against mutect_ref.fasta, whose image mutect_ref.fasta.img the corpus now holds; --bwa-mem-index-image is unset (that default image) or mutect_ref_named.img, a copy under another name; --single-end-alignment is unset or true. Paired alignment of a coordinate-sorted file is BwaSparkEngine's \"Input must be queryname sorted\" refusal, so (--align true, --single-end-alignment unset) is forbidden and paired alignment stays with the suite; (true, true) aligns single-ended. --binary-tag-name is unset or XX, a tag no read carries. The engine's eight debug files stay out until the port writes what the reference leaves on disk, as for HaplotypeCallerSpark."

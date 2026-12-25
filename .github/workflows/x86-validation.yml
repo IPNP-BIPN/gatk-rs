@@ -172,6 +172,24 @@ jobs:
           done
           exit $status
 
+      # The same for GKL's partially determined PairHMM: the `gkl-pdhmm` suite's dump at the AVX-512
+      # level, which the suite itself cannot ask of a runner that may not have it.
+      - name: GKL PDPairHMM's AVX-512 kernel against the port
+        if: ${{ !cancelled() && runner.arch == 'X64' && hashFiles('tools/readfilter-conformance/GklPdhmmDump.java') != '' }}
+        shell: bash
+        run: |
+          flags=$(grep -m1 '^flags' /proc/cpuinfo)
+          for flag in avx512f avx512dq avx512bw avx512vl; do
+            grep -qw $flag <<< "$flags" || { echo "no $flag on this host: nothing measured"; exit 0; }
+          done
+          G=$OUT/gkl; mkdir -p "$G"
+          docker run --rm --entrypoint sh -e ORACLE_CP=/gatk/gatk-package-4.7.0.0-local.jar -w /work \
+            -v "$PWD/tools/readfilter-conformance:/harness:ro" "$BROAD_IMAGE" -c \
+            'cp /harness/*.java . && javac -cp "$ORACLE_CP" -sourcepath . -d . GklPdhmmDump.java && java -Dpdhmm.levels=AVX512 -cp ".:$ORACLE_CP" GklPdhmmDump' \
+            > "$G/pdhmm-avx512.txt"
+          GKL_PDHMM_DUMP=$G/pdhmm-avx512.txt cargo test --release -p gatk-engine -p gatk-cli --test gkl_pdhmm -- --nocapture \
+            2>&1 | tee "$G/pdhmm-avx512.port.txt"
+
       # glibc's log10f and log10, hashed over every positive normal float and 2^26 sampled doubles,
       # against the libm the port's GKL emulation uses. Recorded, not gated: glibc 2.41 and later
       # ship a correctly rounded log10f, which can move GKL's final log10 between runner images.

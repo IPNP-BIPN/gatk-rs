@@ -1642,7 +1642,7 @@ jobs:
         timeout-minutes: 30
         run: |
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
-          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots"
+          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots gkl-pdhmm"
 
       - name: The port against what the reference just did
         # No PNG byte is compared: see tools/conformance/manifest.json. The dump is read directly,

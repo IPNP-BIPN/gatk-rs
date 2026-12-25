@@ -27,7 +27,8 @@ const HONOURED: &[&str] = &[
     // that reads --reference-model-deletion-quality.
     "native-pair-hmm-threads",
     "reference-model-deletion-quality",
-    // The native PDHMM's own settings (4.7.0.0), read by no Java kernel.
+    // Mutect2 builds no partially determined haplotype and no PDHMM (4.7.0.0).
+    "dragen-pd-pair-hmm-implementation",
     "native-dragen-pd-pair-hmm-threads",
     "native-dragen-pd-pair-avx-level",
     "native-dragen-pd-pair-memory-limit",
@@ -236,7 +237,6 @@ const HONOURED: &[&str] = &[
     "dont-use-dragstr-pair-hmm-scores",
     // The implementations, refused below when they name a kernel this port does not carry.
     "pair-hmm-implementation",
-    "dragen-pd-pair-hmm-implementation",
     "smith-waterman",
     "likelihood-calculation-engine",
 ];
@@ -362,15 +362,6 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         Some(other) => {
             return Err(limitation(&format!(
                 "the {other} likelihood engine is not ported for Mutect2."
-            )))
-        }
-    }
-    // FASTEST_AVAILABLE falls back to the Java kernel where GKL's native PDHMM does not load.
-    match scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
             )))
         }
     }

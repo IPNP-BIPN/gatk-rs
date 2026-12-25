@@ -244,12 +244,14 @@ pub struct PdhmmArguments {
     pub overlap_optimization: bool,
     /// `--pdhmm-results-file`.
     pub results_file: Option<std::path::PathBuf>,
+    /// `--dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING`: GKL's kernel.
+    pub native: Option<gatk_engine::pd_pair_hmm::GklPdPairHmm>,
 }
 
 /// The fully qualified class a `class: message` names, `java.lang.`, GATK's or htsjdk's.
 fn thrown_class(message: &str) -> Option<&str> {
     let (class, _) = message.split_once(": ")?;
-    let packages = ["java.lang.", "org.broadinstitute.", "htsjdk."];
+    let packages = ["java.lang.", "org.broadinstitute.", "htsjdk.", "gatk_rs::"];
     let qualified = packages.iter().any(|package| class.starts_with(package));
     (qualified && !class.contains(' ')).then_some(class)
 }
@@ -753,6 +755,7 @@ fn call_variants_into<T: Send>(
                         } else {
                             -1
                         },
+                        native: pdhmm.native,
                         engine,
                         results: pd_results,
                     })

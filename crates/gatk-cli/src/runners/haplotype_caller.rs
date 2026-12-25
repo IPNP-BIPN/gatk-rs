@@ -38,8 +38,8 @@ const HONOURED: &[&str] = &[
     "recover-dangling-heads",
     "use-new-qual-calculator",
     "native-pair-hmm-threads",
-    // The native PDHMM's own settings (4.7.0.0), read by no Java kernel; and the ALT weighting of
-    // the active-region likelihoods.
+    // The native PDHMM's own settings (4.7.0.0), of which its threads and its OpenMP change no
+    // answer; and the ALT weighting of the active-region likelihoods.
     "native-dragen-pd-pair-hmm-threads",
     "native-dragen-pd-pair-avx-level",
     "native-dragen-pd-pair-memory-limit",
@@ -871,15 +871,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )))
         }
     }
-    // FASTEST_AVAILABLE falls back to the Java kernel where GKL's native PDHMM does not load.
-    match scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
-            )))
-        }
-    }
     let output_mode =
         scalar(parser, "output-mode").unwrap_or_else(|| "EMIT_VARIANTS_ONLY".to_string());
     let assignment_method = SubsetMethod::from_name(
@@ -1271,13 +1262,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     tmp_dir: super::tmp_dir(parser),
                 }
             }),
-        pdhmm: flag(parser, "use-pdhmm").then(|| gatk_tools::haplotype_caller::PdhmmArguments {
-            use_determined_haplotypes: flag(parser, "make-determined-haps-from-pd-code"),
-            gga_fallback: scalar(parser, "fallback-gga-if-pdhmm-fails")
-                .is_none_or(|text| text.eq_ignore_ascii_case("true")),
-            overlap_optimization: flag(parser, "use-pdhmm-overlap-optimization"),
-            results_file: argument(parser, "pdhmm-results-file").map(std::path::PathBuf::from),
-        }),
+        pdhmm: pdhmm_arguments(parser)?,
         ploidy_regions: ploidy_regions(parser, &header)?,
         is_active: IsActiveArguments {
             sample_ploidy: ploidy,
@@ -2338,6 +2323,44 @@ pub(crate) fn dragstr_params(
         gatk_engine::dragstr::parse(&text, &path)
             .map_err(|error| Thrown::user(format!("{error:?}")))?,
     ))
+}
+
+/// `--use-pdhmm`'s arguments. The engine that reads the native kernel's is built for nothing else.
+fn pdhmm_arguments(
+    parser: &Parser,
+) -> Result<Option<gatk_tools::haplotype_caller::PdhmmArguments>, Thrown> {
+    if !flag(parser, "use-pdhmm") {
+        return Ok(None);
+    }
+    // `PDHMMNativeArguments.setMaxMemoryInMB`, whatever the implementation.
+    let memory_limit_mb = number_or(parser, "native-dragen-pd-pair-memory-limit", 1024);
+    if memory_limit_mb <= 0 {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "maxMemoryInMB must be a positive integer.",
+        ));
+    }
+    // FASTEST_AVAILABLE gives the calls of the Java kernel, as in the reference container, where
+    // GKL's does not load.
+    let native = scalar(parser, "dragen-pd-pair-hmm-implementation")
+        .is_some_and(|name| name == "AVX_LOGLESS_CACHING")
+        .then(|| gatk_engine::pd_pair_hmm::GklPdPairHmm {
+            vector: match scalar(parser, "native-dragen-pd-pair-avx-level").as_deref() {
+                Some("SCALAR") => None,
+                Some("AVX2") => Some(gatk_engine::pairhmm_gkl::Variant::Avx2),
+                Some("AVX512") => Some(gatk_engine::pairhmm_gkl::Variant::Avx512),
+                _ => Some(gatk_engine::pairhmm_gkl::variant()),
+            },
+            memory_limit_mb: memory_limit_mb as usize,
+        });
+    Ok(Some(gatk_tools::haplotype_caller::PdhmmArguments {
+        use_determined_haplotypes: flag(parser, "make-determined-haps-from-pd-code"),
+        gga_fallback: scalar(parser, "fallback-gga-if-pdhmm-fails")
+            .is_none_or(|text| text.eq_ignore_ascii_case("true")),
+        overlap_optimization: flag(parser, "use-pdhmm-overlap-optimization"),
+        results_file: argument(parser, "pdhmm-results-file").map(std::path::PathBuf::from),
+        native,
+    }))
 }
 
 /// `--pair-hmm-implementation`'s kernel. `FASTEST_AVAILABLE` gives the calls of the Java one, as in

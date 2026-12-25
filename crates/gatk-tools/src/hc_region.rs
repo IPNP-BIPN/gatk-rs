@@ -152,6 +152,8 @@ pub struct PdContext<'a> {
     pub gga_fallback: bool,
     /// `informativeReadOverlapMargin` with `--use-pdhmm-overlap-optimization`, else -1.
     pub overlap_range: i32,
+    /// GKL's kernel in place of the Java one.
+    pub native: Option<gatk_engine::pd_pair_hmm::GklPdPairHmm>,
     /// `PDPairHMMLikelihoodCalculationEngine`, built from the likelihood arguments.
     pub engine: &'a gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine,
     /// `--pdhmm-results-file`'s text.
@@ -848,6 +850,7 @@ pub fn prepare_region(
                     context.samples,
                     &reads,
                     pd.overlap_range,
+                    pd.native,
                     results.as_deref_mut(),
                 )
                 .map_err(|e| match e {

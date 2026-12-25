@@ -7988,6 +7988,34 @@
       ]
     },
     {
+      "id": "gkl-pdhmm",
+      "status": "golden-pending",
+      "title": "GKL's native partially determined PairHMM, pair by pair and through the callers",
+      "harness": "tools/readfilter-conformance",
+      "oracle": "oracle_with_r",
+      "tools": [
+        "HaplotypeCaller",
+        "Mutect2"
+      ],
+      "why": "--dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING (4.7.0.0), Intel GKL 0.9.1's gkl_pdhmm. The library needs libgomp.so.1, which the pinned image lacks, so the suite runs in the Broad's. It is three computations, not one: SCALAR is the Java recurrence over GKL's own tables and glibc's log10; AVX2 and AVX512 add a cell's three terms in another order and start each row outside a deletion, where Java keeps the state the row before ended in; and AVX512 fuses its multiply-adds. What a reader would not guess: the pairs that do not fill a vector at the end of a batch go to the scalar code, so --native-dragen-pd-pair-memory-limit, which sizes the batches, moves bits; the scalar code refuses a base it does not know under a possible SNP, or an answer above zero, only at the SCALAR level, and the vector levels take that base for an A; a memory limit of zero stops any run with --use-pdhmm, whatever the implementation; and nothing reads any of it without --use-pdhmm, or in Mutect2, which builds no such engine. Raw bits over reads of one to 250 bases, every 7-bit quality, deletions that end a haplotype, one batch and two, lower-case and unknown bases, likelihoods of zero, over one, infinite and NaN; then HaplotypeCaller's calls, results file and genotyper trace at each level, one thread and eight. AVX512 needs a CPU that has it, so x86-validation.yml runs the same dump there with -Dpdhmm.levels.",
+      "compare": {
+        "mode": "lines"
+      },
+      "expect_rows": 181,
+      "expect_contains": [
+        "lkerror\todd-bases\tSCALAR",
+        "error\tmemory-zero\tjava.lang.IllegalArgumentException:maxMemoryInMB must be a positive integer.",
+        "file\thc-avx2-overlap="
+      ],
+      "cases": [
+        {
+          "dump": "GklPdhmmDump",
+          "golden": null,
+          "why": "From the Broad's image of the release on a real x86-64 runner."
+        }
+      ]
+    },
+    {
       "id": "hc-alleles",
       "status": "oracle-backed",
       "title": "The callers force-calling, --alleles, end to end",

@@ -602,12 +602,14 @@ impl PairHmmLikelihoodEngine {
     /// zero or above, a read whose unclipped span is not within that range plus one of a
     /// haplotype's determined extent is not scored against it and gets negative infinity. Each
     /// pair scored is appended to `results`, the `--pdhmm-results-file` text, when there is one.
+    /// `native` is GKL's kernel in place of the Java one: it scores every pair, near or not.
     pub fn compute_read_likelihoods_partially_determined(
         &self,
         haplotypes: &[Haplotype],
         samples: &[String],
         reads: &[Vec<BamRecord>],
         overlap_range: i32,
+        native: Option<crate::pd_pair_hmm::GklPdPairHmm>,
         mut results: Option<&mut String>,
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
         let mut pd = Vec::with_capacity(haplotypes.len());
@@ -669,16 +671,14 @@ impl PairHmmLikelihoodEngine {
                 })
                 .collect();
             let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
-            let answer = |(haplotype, pd): (&Vec<u8>, &&PartiallyDetermined)| {
-                let extent = &pd.determined_extent;
+            let near = |pd: &PartiallyDetermined, r: usize| {
+                let (extent, span) = (&pd.determined_extent, spans[r]);
                 let margin = overlap_range + 1;
-                let near: Vec<usize> = (0..hmm_reads.len())
-                    .filter(|&r| {
-                        let span = spans[r];
-                        overlap_range < 0
-                            || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
-                    })
-                    .collect();
+                overlap_range < 0
+                    || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
+            };
+            let answer = |(haplotype, pd): (&Vec<u8>, &&PartiallyDetermined)| {
+                let near: Vec<usize> = (0..hmm_reads.len()).filter(|&r| near(pd, r)).collect();
                 let scored = crate::pd_pair_hmm::pd_reads_likelihoods_given_haplotype_log10(
                     haplotype,
                     &pd.alternate_bases,
@@ -692,11 +692,55 @@ impl PairHmmLikelihoodEngine {
             };
             let together = part(views.len(), cells(&hmm_reads, &views), JAVA_ORDER_PART);
             let parts = haplotype_bases.chunks(together).zip(pd.chunks(together));
-            let answered = spread(parts, |(haplotypes, pd)| {
-                haplotypes.iter().zip(pd).map(answer).collect::<Vec<_>>()
-            });
-            let mut answers: Vec<_> = answered.into_iter().flatten().collect();
-            for (r, read) in hmm_reads.iter().enumerate() {
+            let mut answers: Vec<Vec<Result<f64, String>>> = match native {
+                None => spread(parts, |(haplotypes, pd)| {
+                    haplotypes.iter().zip(pd).map(answer).collect::<Vec<_>>()
+                })
+                .into_iter()
+                .flatten()
+                .collect(),
+                // The penalties of every read come first, and no read is no call.
+                Some(_) if refused.is_some() || hmm_reads.is_empty() => {
+                    vec![Vec::new(); haplotypes.len()]
+                }
+                Some(kernel) => {
+                    let flags = pd.iter().map(|pd| pd.alternate_bases.as_slice());
+                    let pairs: Vec<_> = views.iter().copied().zip(flags).collect();
+                    let mut scored =
+                        crate::pd_pair_hmm::gkl_likelihoods(kernel, &pairs, &hmm_reads)
+                            .map_err(LikelihoodEngineError::Thrown)?;
+                    // GKL's PairHMM leaves the thread flushing subnormals to zero, which its
+                    // PDPairHMM then does too; no answer over 2^-1920 can hold one.
+                    let native =
+                        matches!(self.arguments.pair_hmm, PairHmmImplementation::Native(_));
+                    if native && scored.iter().flatten().any(|&answer| answer < -578.0) {
+                        return Err(LikelihoodEngineError::Thrown(
+                            "gatk_rs::PortLimitation: a read is so unlikely that the native \
+                             PDPairHMM reaches subnormal numbers, which --pair-hmm-implementation \
+                             AVX_LOGLESS_CACHING flushes to zero; run it with LOGLESS_CACHING. \
+                             This message is the port's own and not GATK's."
+                                .to_string(),
+                        ));
+                    }
+                    for (row, pd) in scored.iter_mut().zip(&pd) {
+                        for (r, answer) in row.iter_mut().enumerate() {
+                            if !near(pd, r) {
+                                *answer = f64::NEG_INFINITY;
+                            }
+                        }
+                    }
+                    scored
+                        .into_iter()
+                        .map(|row| row.into_iter().map(Ok).collect())
+                        .collect()
+                }
+            };
+            let answered = if native.is_some() && refused.is_some() {
+                0
+            } else {
+                hmm_reads.len()
+            };
+            for (r, read) in hmm_reads.iter().enumerate().take(answered) {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     let likelihood = std::mem::replace(&mut answers[a][r], Ok(0.0))
                         .map_err(LikelihoodEngineError::Thrown)?;

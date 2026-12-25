@@ -317,6 +317,20 @@ piled up in the middle of a contig:
   (`chr1:1-4500`) and 0.
 - without `-ERC GVCF`, the same two reads: the same records, 5 and 0.
 
+**The partially determined PairHMM, `--use-pdhmm`, by default.** `--dragen-pd-pair-hmm-implementation
+FASTEST_AVAILABLE` runs the Java kernel in the port. GATK takes GKL's where the CPU has AVX2 or AVX-512
+and `libgomp.so.1` is there, as in the Broad's image. Measured on 128,505 pairs, 95 to 99.9 % of GKL's
+answers have the Java kernel's bits and none is further than 5.7e-14; the 249 calls and the results file
+are the same bytes, and the trace of `--debug-genotyper-output` differs in its last digits. Named
+outright, `AVX_LOGLESS_CACHING` gives GKL's own bits (suite `gkl-pdhmm`), on any machine:
+
+- without `libgomp` or AVX2, or at a `--native-dragen-pd-pair-avx-level` the CPU lacks, GATK stops and
+  the port computes that level in software;
+- GKL also lowers `--native-dragen-pd-pair-memory-limit` to the memory that is free, which moves the last
+  digits of a few answers from one run to the next. The port keeps to the limit given;
+- beside `--pair-hmm-implementation AVX_LOGLESS_CACHING`, GKL's PairHMM leaves the CPU rounding the
+  smallest numbers to zero, and the port refuses (`PortLimitation`) a read unlikely enough to meet one.
+
 **A VCF edited after it was indexed is refused where GATK answers with part of it.** Its lines are out
 of order, or not where the index has them, and GATK's queries then miss some records in silence. Where
 the port does not ask such a file in GATK's order it ends 3, "cannot be read as its index says", and the
