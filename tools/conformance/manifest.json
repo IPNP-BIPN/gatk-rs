@@ -7989,7 +7989,7 @@
     },
     {
       "id": "gkl-pdhmm",
-      "status": "golden-pending",
+      "status": "oracle-backed",
       "title": "GKL's native partially determined PairHMM, pair by pair and through the callers",
       "harness": "tools/readfilter-conformance",
       "oracle": "oracle_with_r",
@@ -8001,16 +8001,10 @@
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 458,
-      "expect_contains": [
-        "lkerror\todd-bases\tSCALAR",
-        "error\tmemory-zero\tjava.lang.IllegalArgumentException:maxMemoryInMB must be a positive integer.",
-        "file\thc-avx2-overlap="
-      ],
       "cases": [
         {
           "dump": "GklPdhmmDump",
-          "golden": null,
+          "golden": "crates/gatk-tools/tests/data/gkl_pdhmm.txt.gz",
           "why": "From the Broad's image of the release on a real x86-64 runner."
         }
       ]
