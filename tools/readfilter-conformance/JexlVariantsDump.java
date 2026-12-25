@@ -457,7 +457,9 @@ public class JexlVariantsDump {
         System.out.println("# JexlVariantsDump: expressions over records, from the reference");
         System.out.println("input\t" + ReferenceQueryDump.escape(RECORDS));
         final Path bcf = input.resolveSibling("in.bcf");
-        new SelectVariants().instanceMain(new String[] {"-V", input.toString(), "-O", bcf.toString()});
+        // Without its command line, which names the temporary folder of the run.
+        new SelectVariants().instanceMain(new String[] {
+                "-V", input.toString(), "-O", bcf.toString(), "--add-output-vcf-command-line", "false"});
         System.out.println("bcf\t" + java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(bcf)));
         evals(input);
         for (final String expression : OF_A_BCF) {
