@@ -196,7 +196,9 @@ fn runs(text: &str) -> Vec<String> {
 #[test]
 fn every_filter_column_is_the_reference_s() {
     let text = golden();
-    let all = runs(&text);
+    // The masks of each format are files: `gatk-cli`'s `variant_filtration_masks` runs those.
+    let mut all = runs(&text);
+    all.retain(|run| !run.starts_with("kind-"));
     assert!(all.len() >= 13, "every run is in the golden: {}", all.len());
 
     for run in &all {
