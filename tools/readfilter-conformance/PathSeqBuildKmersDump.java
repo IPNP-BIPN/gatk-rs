@@ -236,12 +236,21 @@ public class PathSeqBuildKmersDump {
             {"compressed-past-end", gzi(1, 100000, at[1])},
             {"compressed-huge", gzi(1, 1L << 50, at[1])},
             {"other-file", gzi(2, 70, 40, 140, 80)},
+            // Each offset just inside and just outside what is taken.
+            {"compressed-same", gzi(2, at[0], at[1], at[0], at[3])},
+            {"uncompressed-same", gzi(2, at[0], at[1], at[2], at[1])},
+            {"compressed-zero", gzi(1, 0, at[1])}, {"uncompressed-zero", gzi(1, at[0], 0)},
+            {"compressed-widest", gzi(1, (1L << 48) - 1, at[1])}, {"compressed-too-wide", gzi(1, 1L << 48, at[1])},
         };
         for (final Object[] index2 : indexes) {
             file(dir, "gzi-" + index2[0], gz, packed, gz + ".fai", fai, gz + ".gzi", index2[1]);
         }
         file(dir, "gzi-wide-block", gz, bgzf(TEXT, 13), gz + ".fai", "one\t44\t70005\t10\t11\n", gz + ".gzi",
                 gzi(0));
+        for (final long place : new long[] {65535, 65536, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L}) {
+            file(dir, "gzi-place-" + place, gz, packed, gz + ".fai", "one\t44\t" + place + "\t10\t11\n",
+                    gz + ".gzi", gzi(0));
+        }
         // A BGZF file that is damaged under a sound index.
         file(dir, "bgzf-cut", gz, Arrays.copyOf(packed, (int) at[4] + 9), gz + ".fai", fai, gz + ".gzi", index);
         file(dir, "bgzf-cut-at-block", gz, Arrays.copyOf(packed, (int) at[4]), gz + ".fai", fai, gz + ".gzi", index);
@@ -266,6 +275,11 @@ public class PathSeqBuildKmersDump {
             {"starts-past-end", "one\t44\t5000\t10\t11\n"}, {"shorter", "one\t20\t5\t10\t11\n"},
             {"other-width", "one\t44\t5\t12\t13\n"}, {"no-terminator", "one\t44\t5\t10\t10\n"},
             {"wide-terminator", "one\t44\t5\t8\t11\n"},
+            {"no-bytes", "one\t44\t5\t10\t0\n"}, {"no-bytes-no-size", "one\t0\t5\t10\t0\n"},
+            {"no-bases", "one\t44\t5\t0\t11\n"}, {"one-base", "one\t1\t5\t10\t11\n"},
+            // Lines of more bases than bytes, which move the reader's buffer back: to its start, and before it.
+            {"back-to-start", "one\t14\t5\t10\t3\n"}, {"back-past-start", "one\t7\t5\t10\t3\n"},
+            {"back-limit", "one\t5\t5\t10\t3\n"},
         };
         for (final String[] other : fais) {
             file(dir, "fai-" + other[0], "host.fasta", TEXT, "host.fasta.fai", other[1]);
@@ -309,6 +323,23 @@ public class PathSeqBuildKmersDump {
         for (final String name : new String[] {"host.fa", "host.txt", "host.fna", "host.fas", "host.fasta.bgz",
                 "host.FASTA", "host.fast", "host"}) {
             file(dir, "name-" + name, name, TEXT);
+        }
+
+        // Where the reader's buffer of 131072 bytes ends: in a line, at its end, in its terminator, or a few
+        // bases before the sequence's. Only the bases around that place are not A, so every k-mer counts.
+        final Object[][] edges = {
+            {"in-line", 60, "\n", 200}, {"last-bases", 60, "\n", 5}, {"at-terminator", 2, "\n", 200},
+            {"in-terminator", 1, "\r\n", 200}, {"after-line", 62, "\r\n", 200},
+        };
+        for (final Object[] edge : edges) {
+            final int width = (int) edge[1];
+            final int bytes = width + ((String) edge[2]).length();
+            final int before = 131072 / bytes * width + Math.min(131072 % bytes, width);
+            final String bases = "A".repeat(before - 22) + ONE + "A".repeat(200);
+            final String text = record("w", bases.substring(0, before + (int) edge[3]), width, (String) edge[2]);
+            final String line = "w\t" + (before + (int) edge[3]) + "\t" + (2 + ((String) edge[2]).length()) + "\t"
+                    + width + "\t" + bytes + "\n";
+            file(dir, "edge-" + edge[0], "host.fasta", text, "host.fasta.fai", line);
         }
 
         // Longer than the reader's buffer of 131072 bytes, a k-mer in five thousand.
