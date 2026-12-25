@@ -2496,7 +2496,7 @@
    "repository": "broadinstitute/picard",
    "tag": "3.5.0",
    "sha": "a53d7ebd975606b79ca0eaddb7bf93f555ec4db4",
-   "classes": 216
+   "classes": 237
   },
   "tools": {
    "AddCommentsToBam": {
@@ -2507,7 +2507,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    },
    "BuildBamIndex": {
     "extracted": 3,
@@ -2517,7 +2518,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    },
    "CheckTerminatorBlock": {},
    "FilterVcf": {
@@ -2528,7 +2530,11 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {
+     "start-time": 12,
+     "tribble-mtime": 4
+    }
    },
    "FixVcfHeader": {
     "extracted": 8,
@@ -2538,7 +2544,10 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {
+     "tribble-mtime": 3
+    }
    },
    "GatherBamFiles": {
     "extracted": 5,
@@ -2548,7 +2557,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    },
    "GatherVcfs": {
     "extracted": 10,
@@ -2558,7 +2568,11 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {
+     "error-log-time": 6,
+     "tribble-mtime": 2
+    }
    },
    "MakeSitesOnlyVcf": {},
    "MergeVcfs": {
@@ -2569,7 +2583,10 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {
+     "tribble-mtime": 1
+    }
    },
    "RenameSampleInVcf": {},
    "SetNmAndUqTags": {},
@@ -2581,7 +2598,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    },
    "SortVcf": {
     "extracted": 11,
@@ -2591,7 +2609,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    },
    "SplitVcfs": {
     "extracted": 1,
@@ -2601,7 +2620,10 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {
+     "tribble-mtime": 1
+    }
    },
    "UpdateVcfSequenceDictionary": {
     "extracted": 3,
@@ -2611,7 +2633,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    },
    "VcfFormatConverter": {
     "extracted": 8,
@@ -2621,7 +2644,10 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {
+     "tribble-mtime": 6
+    }
    },
    "VcfToIntervalList": {
     "extracted": 2,
@@ -2631,7 +2657,8 @@
     "unextracted": 0,
     "inapplicable": 0,
     "diverged": [],
-    "unreproduced": []
+    "unreproduced": [],
+    "normalised": {}
    }
   },
   "unattributed": [
