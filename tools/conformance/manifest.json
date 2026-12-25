@@ -8861,7 +8861,7 @@
       "tools": [
         "NVScoreVariants"
       ],
-      "why": "The pinned oracle has no Python, so this runs in the image GATK publishes. WHAT IS COMPARED IS THE PRINTED SCORE AND NOT ITS BITS: the reference's own bits past dense_2 change with its thread count and its batch size while its %.3f does not, as docs/nvscorevariants.md measures. The cases include each way create_output_vcf.py ends a run early, because Tool returned 1 with a truncated VCF is the reference's answer on a symbolic allele. The port needs the two weights files, whose hashes it pins, from tools/nvscorevariants/extract_weights.py; without them it stops where interpreter-tools says it does.",
+      "why": "The pinned oracle has no Python, so this runs in the image GATK publishes. WHAT IS COMPARED IS THE PRINTED SCORE AND NOT ITS BITS: the reference's own bits past dense_2 change with its thread count and its batch size while its %.3f does not, as docs/nvscorevariants.md measures. The cases include each way create_output_vcf.py ends a run early, because Tool returned 1 with a truncated VCF is the reference's answer on a symbolic allele. The port needs the two weights files, whose hashes it pins, from tools/nvscorevariants/extract_weights.py; without them it stops where interpreter-tools says it does. The inputs are also read as .vcf.gz and .bcf, and the outputs written as such: a BCF is compared as its header and each record in hexadecimal.",
       "compare": {
         "mode": "lines"
       },

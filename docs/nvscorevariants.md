@@ -145,8 +145,12 @@ every run measured: Rosetta at AVX2 and a real AVX-512 host, both models, 32 cas
 The weights are 8 MB and not committed. `tools/nvscorevariants/extract_weights.py` takes them from the
 jar once, and `weights.rs` pins each by SHA-256 and refuses any other. Point `GATK_RS_NVSCORE_WEIGHTS`
 at the directory, or put them beside the executable. Without them the tool stops where
-`interpreter-tools` says it does. `.vcf.gz` and `.bcf` output, BCF input and GPU accelerators are
-refused or fail in the port's own words.
+`interpreter-tools` says it does. The input may be a VCF, block-compressed or not, or a BCF, and the
+output is a `.vcf`, `.vcf.gz` or `.bcf` by its name, as pysam writes them. Three inputs end GATK's
+own run, and the port's with it: a BCF that is not compressed (a segmentation fault, `Tool returned:
+139`), any file under plain gzip, and a record without a FORMAT column under a header that has
+samples. The port refuses in its own words a GPU accelerator, and a BCF to BCF copy of a record whose
+bytes are not those htslib gives its values.
 
 For #1021 and #250: no `tch` or runtime is needed, so that evaluation can stop at this result. The cost
 is speed. At first every term of the sums went through a scalar software FMA. The sums now leave out

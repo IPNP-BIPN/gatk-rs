@@ -8,6 +8,7 @@
 //! are what the conformance suite compares. The reference's own intermediate bits move with its
 //! thread count and batch size, so they are a target only at one thread and one batch size.
 
+pub mod bcf;
 pub mod encode;
 pub mod kernels;
 pub mod model;
@@ -22,7 +23,7 @@ use crate::output_file::Scratch;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::reads::ReadsDataSource;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// The arguments the Java half hands to the script.
@@ -44,6 +45,8 @@ pub struct Arguments {
 pub enum Stop {
     /// An exception or `sys.exit` in the reference: the Java half reports `Tool returned: 1`.
     Python(String),
+    /// The reference's Python dies of a segmentation fault: `Tool returned: 139`.
+    Crash(String),
     /// Something this port does not do, in its own words.
     Limitation(String),
 }
@@ -81,79 +84,135 @@ fn parse_score(text: &str) -> f32 {
     }
 }
 
-/// `VariantFile(path)`: a VCF's header, then its records as they are asked for.
+/// `VariantFile(path)`: the header of a VCF or a BCF, then its records as they are asked for.
 struct Variants {
-    header: Header,
-    lines: Lines,
-}
-
-/// The lines of a file, plain or block compressed.
-struct Lines {
     path: String,
+    header: Header,
+    binary: bool,
+    compressed: bool,
     reader: Box<dyn BufRead>,
 }
 
-impl Lines {
-    fn failed(path: &str, error: std::io::Error) -> Stop {
-        Stop::Python(format!("OSError: {path}: {error}"))
-    }
-
-    fn open(path: &str) -> Result<Lines, Stop> {
-        let failed = |error| Lines::failed(path, error);
-        let mut file = BufReader::new(File::open(path).map_err(failed)?);
-        let magic = file.fill_buf().map_err(failed)?;
-        if magic.starts_with(b"BCF") {
-            return Err(Stop::Limitation(format!(
-                "{path} is BCF, and this port reads VCF"
-            )));
-        }
-        let reader: Box<dyn BufRead> = if magic.starts_with(&[0x1f, 0x8b]) {
-            Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
-        } else {
-            Box::new(file)
-        };
-        Ok(Lines {
-            path: path.to_string(),
-            reader,
-        })
-    }
+fn failed(path: &str, error: std::io::Error) -> Stop {
+    Stop::Python(format!("OSError: {path}: {error}"))
 }
 
-impl Iterator for Lines {
-    type Item = Result<String, Stop>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut line = Vec::new();
-        match self.reader.read_until(b'\n', &mut line) {
-            Err(error) => return Some(Err(Lines::failed(&self.path, error))),
-            Ok(0) => return None,
-            Ok(_) => {}
-        }
-        if line.pop_if(|byte| *byte == b'\n').is_some() {
-            line.pop_if(|byte| *byte == b'\r');
-        }
-        Some(Ok(String::from_utf8_lossy(&line).into_owned()))
+/// One line with no newline, or `None` at the end.
+fn read_line(path: &str, reader: &mut dyn BufRead) -> Result<Option<String>, Stop> {
+    let mut line = Vec::new();
+    if (reader.read_until(b'\n', &mut line)).map_err(|error| failed(path, error))? == 0 {
+        return Ok(None);
     }
+    if line.pop_if(|byte| *byte == b'\n').is_some() {
+        line.pop_if(|byte| *byte == b'\r');
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+/// `count` bytes, or fewer at the end of the file.
+fn read_bytes(reader: &mut dyn BufRead, count: u32) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(count.into()).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 impl Variants {
     fn open(path: &str) -> Result<Variants, Stop> {
-        let mut lines = Lines::open(path)?;
+        let failed = |error| failed(path, error);
+        let mut reader: Box<dyn BufRead> =
+            Box::new(BufReader::new(File::open(path).map_err(failed)?));
+        let start = reader.fill_buf().map_err(failed)?;
+        let compressed = start.starts_with(&[0x1f, 0x8b]);
+        if compressed {
+            if start.get(12..14) != Some(b"BC") {
+                return Err(Stop::Python(format!(
+                    "NotImplementedError: seek not implemented in files compressed by method 1: {path}"
+                )));
+            }
+            reader = Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(reader)));
+        }
+        let invalid = || {
+            Stop::Python(format!(
+                "ValueError: file `{path}` does not have valid header (mode=`r`) - is it VCF/BCF format?"
+            ))
+        };
+        let binary = reader.fill_buf().map_err(failed)?.starts_with(b"BCF");
+        let mut text = Vec::new();
+        if binary {
+            // htslib reads the one version, and GATK's own BCF is 2.1.
+            let start = read_bytes(&mut reader, 9).map_err(failed)?;
+            let length = start
+                .strip_prefix(bcf::MAGIC)
+                .and_then(|length| length.try_into().ok());
+            let length = u32::from_le_bytes(length.ok_or_else(invalid)?);
+            text = read_bytes(&mut reader, length).map_err(failed)?;
+            if text.len() != length as usize {
+                return Err(invalid());
+            }
+            let end = text.iter().position(|byte| *byte == 0);
+            text.truncate(end.unwrap_or(text.len()));
+        }
+        let mut lines: Box<dyn BufRead> = if binary {
+            Box::new(&text[..])
+        } else {
+            Box::new(&mut reader)
+        };
         let mut meta = Vec::new();
-        for line in lines.by_ref() {
-            let line = line?;
+        let header = loop {
+            let line = read_line(path, &mut lines)?.ok_or_else(invalid)?;
             if line.starts_with("#CHROM") {
                 let meta: Vec<&str> = meta.iter().map(String::as_str).collect();
-                let header = Header::parse(&meta, &line);
-                return Ok(Variants { header, lines });
+                break Header::parse(&meta, &line);
             }
             if line.starts_with("##") {
                 meta.push(line);
             }
+        };
+        drop(lines);
+        Ok(Variants {
+            path: path.to_string(),
+            compressed,
+            header,
+            binary,
+            reader,
+        })
+    }
+
+    /// `bcf_read`.
+    fn binary_record(&mut self) -> Result<Option<Record>, Stop> {
+        let at_fault = |error| failed(&self.path, error);
+        let lengths = read_bytes(&mut self.reader, 8).map_err(at_fault)?;
+        if lengths.is_empty() {
+            return Ok(None);
         }
-        Err(Stop::Python(format!(
-            "ValueError: file `{path}` does not have valid header (mode=`r`) - is it VCF/BCF format?"
-        )))
+        if !self.compressed {
+            return Err(Stop::Crash(format!(
+                "GATK's Python ends in a segmentation fault on {}, a BCF that is not compressed",
+                self.path
+            )));
+        }
+        let truncated = || Stop::Python("OSError: truncated file".to_string());
+        let word = |at: usize| {
+            lengths
+                .get(at..at + 4)?
+                .try_into()
+                .ok()
+                .map(u32::from_le_bytes)
+        };
+        let (shared, each) = word(0).zip(word(4)).ok_or_else(truncated)?;
+        let mut part = |length: u32| {
+            let bytes = read_bytes(&mut self.reader, length).map_err(at_fault)?;
+            let whole = bytes.len() == length as usize;
+            whole.then_some(bytes).ok_or_else(truncated)
+        };
+        let (shared, each) = (part(shared)?, part(each)?);
+        let record = bcf::parse(&self.header, &shared, &each).ok_or_else(|| {
+            Stop::Python(format!(
+                "OSError: unable to parse next record of {}",
+                self.path
+            ))
+        })?;
+        Ok(Some(record))
     }
 
     /// What `DataLoader` puts in one batch: no record at the end of the file.
@@ -166,9 +225,16 @@ impl Iterator for Variants {
     type Item = Result<Record, Stop>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let kept = |line: &Result<String, Stop>| !matches!(line, Ok(line) if line.is_empty());
-        let line = self.lines.find(kept)?;
-        Some(line.and_then(|line| Record::parse(&self.header, &line).map_err(Stop::Python)))
+        if self.binary {
+            return self.binary_record().transpose();
+        }
+        loop {
+            match read_line(&self.path, &mut self.reader).transpose()? {
+                Ok(line) if line.is_empty() => {}
+                Ok(line) => return Some(Record::parse(&self.header, &line).map_err(Stop::Python)),
+                Err(stop) => return Some(Err(stop)),
+            }
+        }
     }
 }
 
@@ -310,19 +376,8 @@ fn encode_batch(
 
 /// `main` of `nvscorevariants.py`.
 pub fn run(arguments: &Arguments) -> Result<(), Stop> {
-    let output = arguments.output.as_str();
-    if output.ends_with(".gz") || output.ends_with(".bcf") {
-        return Err(Stop::Limitation(format!(
-            "{output}: this port writes the plain VCF the reference writes for other names, and has \
-             not measured these"
-        )));
-    }
-
-    // `TensorReader.from_files`, in its order. It goes over all of the variants once, so that a
-    // record it cannot read stops it here.
-    for record in Variants::open(&arguments.variant)? {
-        record?;
-    }
+    // `TensorReader.from_files`, in its order.
+    let variants = Variants::open(&arguments.variant)?;
     let mut reference = Fasta::open(&arguments.reference)?;
     let mut encoder = if arguments.read_tensor {
         let input = arguments.input.clone().unwrap_or_default();
@@ -354,6 +409,10 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
     };
     let weights = Weights::load(&arguments.weights_directory, pinned).map_err(Stop::Limitation)?;
 
+    // `LightningWrapper` opens it. Whatever becomes of this file, the run goes on.
+    let tmp_file = arguments.tmp_file.as_ref();
+    let mut tmp_file = tmp_file.and_then(|path| File::create(path).map(BufWriter::new).ok());
+
     // `pl.Trainer(accelerator=...)`. The GPU backends are not ported, and on the machines this is
     // measured on they are not there for the reference either.
     if !matches!(arguments.accelerator.as_str(), "auto" | "cpu") {
@@ -361,6 +420,11 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
             "MisconfigurationException: accelerator {} is not available",
             arguments.accelerator
         )));
+    }
+    // `ReferenceDataset` goes over all of the variants once, so that a record it cannot read stops
+    // it here.
+    for record in variants {
+        record?;
     }
     // `DataLoader(batch_size=...)`.
     if arguments.batch_size <= 0 {
@@ -372,9 +436,6 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
 
     let threads = crate::in_order::threads();
     let mut variants = Variants::open(&arguments.variant)?;
-    // Whatever becomes of this file, the run goes on.
-    let tmp_file = arguments.tmp_file.as_ref();
-    let mut tmp_file = tmp_file.and_then(|path| File::create(path).map(BufWriter::new).ok());
     let mut printed = Vec::new();
     loop {
         let records = variants.batch(arguments.batch_size)?;
@@ -414,14 +475,30 @@ fn create_output_vcf(arguments: &Arguments, printed: &[f32]) -> Result<(), Stop>
     };
     let variants = Variants::open(&arguments.variant)?;
     let mut header = variants.header.clone();
-    header.add_info(label, SCORE_DESCRIPTION);
+    if !header.add_info(label, SCORE_DESCRIPTION) {
+        return Err(Stop::Python(format!(
+            "ValueError: Header already exists for id={label}"
+        )));
+    }
 
+    // pysam's mode "w" goes by the name.
     let output = Path::new(&arguments.output);
-    let failed = |error| Lines::failed(&arguments.output, error);
+    let binary = arguments.output.ends_with(".bcf");
+    let failed = |error| failed(&arguments.output, error);
     let (scratch, file) = Scratch::create(output).map_err(failed)?;
-    let mut file = BufWriter::new(file);
-    file.write_all(header.format_text().as_bytes())
-        .map_err(failed)?;
+    let mut plain = None;
+    let mut blocks = None;
+    let file: &mut dyn Write = if binary || arguments.output.ends_with(".gz") {
+        blocks.insert(htsjdk_bgzf::BgzfWriter::new(file))
+    } else {
+        plain.insert(BufWriter::new(file))
+    };
+    let start = if binary {
+        bcf::header(&header)
+    } else {
+        header.format_text().into_bytes()
+    };
+    file.write_all(&start).map_err(failed)?;
     let mut stop = None;
     if printed.is_empty() {
         // `next(scoredVariants)` on nothing, and the header is all that was written.
@@ -438,8 +515,20 @@ fn create_output_vcf(arguments: &Arguments, printed: &[f32]) -> Result<(), Stop>
             break;
         }
         record.set_float(label, *score);
-        match record.format_line(&header) {
-            Ok(line) => file.write_all(line.as_bytes()).map_err(failed)?,
+        if binary && record.rewritten {
+            return Err(Stop::Limitation(format!(
+                "{}:{} of {} is not encoded as htslib encodes it, and this port writes a BCF of its \
+                 own encoding",
+                record.contig, record.pos, arguments.variant
+            )));
+        }
+        let written = if binary {
+            (record.ready(&header, true)).and_then(|()| bcf::record(&header, &record))
+        } else {
+            record.format_line(&header).map(String::into_bytes)
+        };
+        match written {
+            Ok(bytes) => file.write_all(&bytes).map_err(failed)?,
             Err(why) => {
                 stop = Some(format!("OSError: {why}"));
                 break;
@@ -447,6 +536,9 @@ fn create_output_vcf(arguments: &Arguments, printed: &[f32]) -> Result<(), Stop>
         }
     }
     file.flush().map_err(failed)?;
+    if let Some(mut blocks) = blocks {
+        blocks.finish().map_err(failed)?;
+    }
     scratch.put_in_place(output).map_err(failed)?;
     match stop {
         Some(why) => Err(Stop::Python(why)),

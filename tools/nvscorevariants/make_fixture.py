@@ -15,6 +15,7 @@ missing, and every variant type `determine_polymorphic_type` can answer.
     make_fixture.py <output directory>
 """
 
+import gzip
 import os
 import sys
 
@@ -392,8 +393,132 @@ def write_edges(out, contigs):
         ['##INFO=<ID=SOR2,Number=A,Type=Float,Description="x">'],
     )
     write("multiple_values", [site(300, base(300), alt(300), "MQ=1,2")])
+    write_types(write, site, base, alt)
     # Not a single line of any of them is one of the 71, which stay where they are.
     assert body
+
+
+def write_types(write, site, base, alt):
+    """The VCFs whose values reach each width and shape of BCF, and a file of each kind it has."""
+    extra = [
+        '##FILTER=<ID=IL,Description="An ID of three kinds of line">',
+        '##INFO=<ID=IL,Number=.,Type=Integer,Description="Integers">',
+        '##INFO=<ID=FL,Number=.,Type=Float,Description="Floats">',
+        '##INFO=<ID=ST,Number=.,Type=String,Description="Text">',
+        '##INFO=<ID=CH,Number=1,Type=Character,Description="A character">',
+        '##INFO=<ID=END,Number=1,Type=Integer,Description="End">',
+        '##FORMAT=<ID=IL,Number=.,Type=Integer,Description="Integers">',
+        '##FORMAT=<ID=FL,Number=.,Type=Float,Description="Floats">',
+        '##FORMAT=<ID=ST,Number=.,Type=String,Description="Text">',
+        '##FORMAT=<ID=CH,Number=1,Type=Character,Description="A character">',
+        '##ALT=<ID=DEL,Description="Deletion">',
+    ]
+    lists = [
+        "127", "-120", "128", "-121", "32767", "-32760", "32768", "-32761", "2147483647",
+        "-2147483392", "-2147483393", "-2147483640", "-2147483641", "-2147483648", "2147483648",
+        "3000000000", "1,.,3", ".", ".,.", "1,300,.", "70000,.,-1", "007,+7", "12abc", "",
+        ",".join(str(n) for n in range(14)), ",".join(str(n) for n in range(15)),
+        ",".join(str(n) for n in range(130)),
+    ]
+    texts = ["x", "a,b", ".", "", "a,.,b", "y" * 14, "y" * 15, "y" * 127, "y" * 128, "é"]
+    floats = ["1", "0.1,.,1e-30", "nan", "inf,-inf", ".", "3.4028236e38", "1e40", "x", "-0"]
+    # What a sample column may not hold, each in a file of its own below.
+    refused = ["12abc", "x"]
+    column = lambda values: "." if values in refused else values
+    records = []
+    pos = 200
+    for values in lists:
+        records.append(site(pos, base(pos), alt(pos), f"IL={values}", layout="GT:IL", one=f"0/1:{column(values)}", two="0/1:5"))
+        pos += 1
+    for values in texts:
+        records.append(site(pos, base(pos), alt(pos), f"ST={values};DB", layout="GT:ST:CH", one=f"0/1:{values}:c", two="0/1:zz:."))
+        pos += 1
+    for values in floats:
+        records.append(site(pos, base(pos), alt(pos), f"FL={values}", layout="GT:FL", one=f"0/1:{column(values)}", two="0/1:1,2,3"))
+        pos += 1
+    for one, two in [
+        ("0", "0/1"), ("1|0", "./."), (".", "0/1/1"), ("0|1/1", ".|."), ("0/62", "1/1"),
+        ("0/63", "1/1"), ("0/64", "1/1"), ("01/1", "0/1"),
+    ]:
+        records.append(site(pos, base(pos), alt(pos), one=one, two=two))
+        pos += 1
+    records += [
+        site(300, base(300), alt(300), "DB=1;CH=q;IL=1;IL=2", status="IL;LowQual"),
+        site(301, base(301), alt(301), "DP=3", layout="DP:GT", one="5", two="6:0/1"),
+        site(302, base(302), alt(302), "DP=3", layout="GT:DP:IL:FL:ST", one="0/1", two="0/1:7"),
+        site(303, base(303), alt(303), "END=320"),
+        site(304, base(304), alt(304), "DP=3", layout="DP:GT", one="5", two="6:0/64"),
+        site(400, base(400), "<DEL>", "END=900;DP=3"),
+        site(401, base(401), f"{alt(401)},<DEL>,*", "END=402;DP=3"),
+        site(500, base(500), alt(500), layout=".", one=".", two="."),
+        site(501, base(501), alt(501), "CNN_1D=3;DP=4"),
+    ]
+    write("types", records, extra)
+    write("gt_letters", [site(300, base(300), alt(300), one="a/b")])
+    write("gt_half", [site(300, base(300), alt(300), one="0/")])
+    write("gt_empty", [site(300, base(300), alt(300), layout="GT:DP", one=":3", two="0/1:4")])
+    write("gt_dropped", [site(300, base(300), alt(300), layout="DP:GT", one="3", two="4")])
+    one_line = site(300, base(300), alt(300), "DP=3")
+    write("int_letters", [site(300, base(300), alt(300), layout="GT:IL", one="0/1:12abc")], extra)
+    write("float_letters", [site(300, base(300), alt(300), layout="GT:FL", one="0/1:1,x")], extra)
+    write("gt_tail", [site(300, base(300), alt(300), one="0/1x")])
+    write("gt_large", [site(300, base(300), alt(300), one="0/1073741823")])
+    write("no_format", [one_line.rsplit("\t", 3)[0]])
+    write("format_alone", [one_line.rsplit("\t", 2)[0]])
+    write("dot_format_short", [site(300, base(300), alt(300), layout=".", one=".").rsplit("\t", 1)[0]])
+    write("empty_sample", [site(300, base(300), alt(300), two="")])
+    write("too_few_samples", [one_line.rsplit("\t", 1)[0]])
+    write("too_many_samples", [one_line + "\t0/0"])
+    for kind, number in [("Integer", "1"), ("String", "1"), ("Float", ".")]:
+        scored = f'##INFO=<ID=CNN_1D,Number={number},Type={kind},Description="Its own">'
+        write(f"scored_{kind.lower()}", [one_line, site(400, base(400), alt(400), "CNN_1D=7")], [scored])
+
+
+#: The VCFs that also come block compressed and as BCF, which one with an undefined tag cannot.
+BINARY = [
+    "variants", "symbolic", "empty", "gatk_header", "breakend", "end_tag", "not_a_number",
+    "short_samples", "multiple_values", "types", "gt_dropped", "scored_integer", "scored_string", "scored_float",
+]
+
+
+def write_binary(out):
+    """Each of BINARY as pysam writes it in the other two forms, then the kinds of BCF there are."""
+    for name in BINARY:
+        for mode, ending in [("wz", "vcf.gz"), ("wb", "bcf")]:
+            path = f"{out}/{name}.{ending}"
+            try:
+                with pysam.VariantFile(f"{out}/{name}.vcf") as vcf:
+                    with pysam.VariantFile(path, mode, header=vcf.header) as copy:
+                        for record in vcf:
+                            copy.write(record)
+            except OSError:
+                # Not one that it can write.
+                os.remove(path)
+    plain = gzip.decompress(open(f"{out}/end_tag.bcf", "rb").read())
+    kinds = {
+        "plain": plain,
+        "older": b"BCF\2\1" + plain[5:],
+        "cut": plain[:-7],
+        "cut_length": plain + b"\1\0\0",
+        "no_header": plain[:40],
+        "plain_empty": gzip.decompress(open(f"{out}/empty.bcf", "rb").read()),
+        "gzipped": gzip.compress(plain),
+    }
+    for name, data in kinds.items():
+        with open(f"{out}/{name}.bcf", "wb") as bcf:
+            bcf.write(data)
+    with open(f"{out}/end_tag.vcf", "rb") as vcf, open(f"{out}/gzipped.vcf.gz", "wb") as copy:
+        copy.write(gzip.compress(vcf.read()))
+    # One record, of no sample or of a contig that the header lacks.
+    one = bytearray(gzip.decompress(open(f"{out}/gt_dropped.bcf", "rb").read()))
+    at = 9 + int.from_bytes(one[5:9], "little")
+    shared = int.from_bytes(one[at : at + 4], "little")
+    bare = one[: at + 8 + shared]
+    bare[at + 4 : at + 8] = bare[at + 28 : at + 32] = bytes(4)
+    one[at + 8] = 9
+    for name, data in [("no_samples", bare), ("bad_contig", one)]:
+        with pysam.BGZFile(f"{out}/{name}.bcf", "wb") as bcf:
+            bcf.write(bytes(data))
 
 
 def main():
@@ -410,6 +535,7 @@ def main():
     write_vcf(f"{out}/variants.vcf", contigs, rand)
     write_symbolic(f"{out}/symbolic.vcf", f"{out}/variants.vcf")
     write_edges(out, contigs)
+    write_binary(out)
 
 
 if __name__ == "__main__":

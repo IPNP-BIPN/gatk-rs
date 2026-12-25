@@ -147,6 +147,10 @@ pub struct Header {
     pub filters: Vec<String>,
     /// The `##contig` IDs. A record on any other contig cannot be written.
     pub contigs: Vec<String>,
+    /// Each contig's place in BCF's dictionary of them (`IDX`).
+    pub contig_ids: Vec<i32>,
+    /// The place of each FILTER, INFO and FORMAT ID in BCF's one dictionary of the three.
+    pub ids: HashMap<String, i32>,
 }
 
 /// The value of `key` in a structured line `##X=<A=1,B="two, three",...>`, with its quotes taken
@@ -237,6 +241,19 @@ impl Header {
         header
     }
 
+    /// The ID at a place of BCF's dictionary.
+    pub fn name(&self, id: i32) -> Option<String> {
+        let found = self.ids.iter().find(|(_, place)| **place == id);
+        found.map(|(name, _)| name.clone())
+    }
+
+    /// `bcf_hdr_register_hrec`: `id` gets `place`, or the next one, unless it has one.
+    fn register(&mut self, id: &str, place: Option<i32>) {
+        let next = self.ids.values().max().map_or(0, |last| last + 1);
+        let place = place.unwrap_or(next);
+        self.ids.entry(id.to_string()).or_insert(place);
+    }
+
     /// `bcf_hdr_add_hrec`, which ignores what it already has.
     ///
     /// **What**: append one `##key=value` line, and record what it defines.
@@ -250,6 +267,14 @@ impl Header {
         // `line[2..equals]`: the text between the leading `##` and the first `=`.
         let key = line[2..equals].to_string();
         let structured = line[equals + 1..].starts_with('<');
+        // Where a BCF's header says the ID is in its dictionary, which a VCF's does not print.
+        let place = line
+            .rfind(",IDX=")
+            .filter(|_| structured && line.ends_with('>'));
+        let (line, place) = match place.map(|at| (at, line[at + 5..line.len() - 1].parse().ok())) {
+            Some((at, Some(place))) => (&*format!("{}>", &line[..at]), Some(place)),
+            _ => (line, None),
+        };
         // A `match` arm with `if` (a guard) only matches when the condition also holds.
         let identity = match key.as_str() {
             "FILTER" | "INFO" | "FORMAT" | "contig" if structured => {
@@ -262,8 +287,15 @@ impl Header {
             return;
         }
         match key.as_str() {
-            "FILTER" if structured => self.filters.push(identity.clone()),
-            "contig" if structured => self.contigs.push(identity.clone()),
+            "FILTER" if structured => {
+                self.filters.push(identity.clone());
+                self.register(&identity, place);
+            }
+            "contig" if structured => {
+                self.contigs.push(identity.clone());
+                let next = self.contig_ids.iter().max().map_or(0, |last| last + 1);
+                self.contig_ids.push(place.unwrap_or(next));
+            }
             "INFO" | "FORMAT" if structured => {
                 let kind = match structured_field(line, "Type") {
                     Some("Integer") => Kind::Integer,
@@ -280,6 +312,7 @@ impl Header {
                     Some(text) => text.parse().map_or(Number::Variable, Number::Fixed),
                 };
                 let definition = Definition { kind, number };
+                self.register(&identity, place);
                 if key == "INFO" {
                     self.info.insert(identity.clone(), definition);
                 } else {
@@ -309,12 +342,12 @@ impl Header {
     /// added to the reader's header before `header.copy()` (line 20) makes the writer's, which is
     /// why the writer knows it.
     ///
-    /// When the input already defines the ID, its line and its `Type` stay as they were, and
-    /// [`Record::set_float`] still writes a Float.
-    pub fn add_info(&mut self, id: &str, description: &str) {
+    /// `false` when the input already defines the ID, which `header.info.add` refuses.
+    pub fn add_info(&mut self, id: &str, description: &str) -> bool {
         if self.info.contains_key(id) {
-            return;
+            return false;
         }
+        self.register(id, None);
         self.info.insert(
             id.to_string(),
             Definition {
@@ -325,6 +358,7 @@ impl Header {
         self.lines.push(format!(
             "##INFO=<ID={id},Number=1,Type=Float,Description=\"{description}\">"
         ));
+        true
     }
 
     /// `bcf_hdr_format`: the `##` lines, then a `#CHROM` line built from the sample names.
@@ -332,9 +366,34 @@ impl Header {
     /// The `#CHROM` line is not the input's. `FORMAT` is printed only when there are samples, so a
     /// sites-only input whose `#CHROM` line ends in `FORMAT` loses that column.
     pub fn format_text(&self) -> String {
+        self.format_text_with(false)
+    }
+
+    /// [`Header::format_text`], with each ID's `IDX` as a BCF has it.
+    pub fn format_text_with(&self, places: bool) -> String {
+        let place = |line: &str| -> Option<i32> {
+            let (key, rest) = line.strip_prefix("##")?.split_once('=')?;
+            let id = rest
+                .starts_with('<')
+                .then(|| structured_field(line, "ID"))??;
+            match key {
+                "FILTER" | "INFO" | "FORMAT" => self.ids.get(id).copied(),
+                "contig" => {
+                    let at = self.contigs.iter().position(|name| name == id)?;
+                    Some(self.contig_ids[at])
+                }
+                _ => None,
+            }
+        };
         let mut text = String::new();
         for line in &self.lines {
-            text.push_str(line);
+            match place(line).filter(|_| places) {
+                Some(place) => {
+                    text.push_str(line.strip_suffix('>').unwrap_or(line));
+                    text.push_str(&format!(",IDX={place}>"));
+                }
+                None => text.push_str(line),
+            }
             text.push('\n');
         }
         text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");
@@ -677,7 +736,7 @@ pub fn kputd(value: f64) -> String {
 /// write as a sealed interface with four records. `None` in a list is a `.` in the text.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InfoValue {
-    /// A key with no value, which is how a Flag looks, and a text value that is empty.
+    /// A key with no value, which is how a Flag looks.
     Nothing,
     /// A String, Character or Flag value, or the value of a key the header does not define: kept
     /// as the text it was.
@@ -686,6 +745,8 @@ pub enum InfoValue {
     Integers(Vec<Option<i32>>),
     /// A Float list. BCF holds 32-bit floats, hence `f32`: Java's `float`, not `double`.
     Floats(Vec<Option<f32>>),
+    /// A sample's GT: for each allele its index and one, doubled, plus one after a `|`.
+    Genotype(Vec<i32>),
 }
 
 /// One INFO entry, and whether the header defines it.
@@ -701,8 +762,7 @@ pub struct InfoEntry {
 
 /// `bcf1_t` after `vcf_parse`: pysam's `VariantRecord`.
 ///
-/// The fields are what [`Record::format_line`] prints back. FORMAT values are rendered once, at
-/// parse time (`render_sample`), and nothing in the tool reads them.
+/// The fields are what [`Record::format_line`] prints back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub contig: String,
@@ -719,30 +779,32 @@ pub struct Record {
     pub info: Vec<InfoEntry>,
     /// The FORMAT keys; empty for a sites-only file or a FORMAT of `.`.
     pub format: Vec<String>,
-    /// For each sample, its fields as rendered.
-    pub samples: Vec<Vec<String>>,
+    /// For each sample, its fields.
+    pub samples: Vec<Vec<InfoValue>>,
     /// `rlen`: the length of REF unless an INFO/END says otherwise.
     pub reference_length: i64,
     /// A contig, filter or FORMAT tag the header does not define.
     pub undefined: Option<String>,
+    /// It comes from a BCF whose bytes for it are not those htslib gives these values, so that a
+    /// BCF of it would have to copy them.
+    pub rewritten: bool,
 }
 
-/// The lowest integer an INFO or FORMAT Integer may hold here; anything below is read as `.`.
-/// It is the port's value: no htslib source of the reference's version is in this checkout to
-/// quote it from.
-const INT32_MISSING_BELOW: i64 = -2147483392;
+/// The lowest integer an INFO or FORMAT Integer may hold, above the eight that BCF reserves;
+/// anything below is read as `.`.
+const INT32_LOWEST: i64 = -2147483640;
 /// Java's `Integer.MAX_VALUE`.
 const INT32_MAX: i64 = 2147483647;
 
 /// The comma-separated values of an Integer field, as BCF would hold them.
 ///
 /// A value that is `.`, has no digits, overflows a `long`, or falls outside
-/// `INT32_MISSING_BELOW..=INT32_MAX` becomes `None`, so the output shows `.` where the input had
+/// `INT32_LOWEST..=INT32_MAX` becomes `None`, so the output shows `.` where the input had
 /// a number. Text after the digits is ignored: `12abc` is 12.
 fn parse_integers(text: &str) -> Vec<Option<i32>> {
     text.split(',')
         .map(|one| match hts_str2int(one) {
-            Some((value, false, _)) if (INT32_MISSING_BELOW..=INT32_MAX).contains(&value) => {
+            Some((value, false, _)) if (INT32_LOWEST..=INT32_MAX).contains(&value) => {
                 Some(value as i32)
             }
             _ => None,
@@ -846,7 +908,6 @@ impl Record {
             let definition = header.info.get(key);
             let value = match (text, definition.map(|d| d.kind)) {
                 (None, _) => InfoValue::Nothing,
-                (Some(""), None | Some(Kind::Flag | Kind::Text)) => InfoValue::Nothing,
                 (Some(text), None | Some(Kind::Flag | Kind::Text)) => {
                     InfoValue::Text(text.to_string())
                 }
@@ -873,8 +934,8 @@ impl Record {
             });
         }
         // FORMAT and the samples. The header's sample list decides how many sample columns
-        // there are: extra columns on the line are ignored, a missing one reads as `.`, and with
-        // no samples in the header the FORMAT column is ignored altogether.
+        // there are: extra columns on the line are ignored, a missing one is an error unless FORMAT
+        // is `.`, and with no samples in the header the FORMAT column is ignored altogether.
         let mut format = Vec::new();
         let mut samples = Vec::new();
         if let Ok(layout) = next("FORMAT") {
@@ -886,13 +947,33 @@ impl Record {
                     }
                 }
             }
-            for _ in 0..header.samples.len() {
-                let text = next("sample").unwrap_or(".");
-                samples.push(render_sample(header, &format, text));
+            let columns: Vec<&str> = fields.take(header.samples.len()).collect();
+            let wanted = header.samples.len();
+            if wanted > 0 && columns.is_empty() {
+                return Err(format!(
+                    "FORMAT column with no sample columns starting at {contig}:{pos}"
+                ));
             }
-        } else if !header.samples.is_empty() {
-            // No FORMAT column at all: each sample is empty, and prints as `.`.
-            samples = vec![Vec::new(); header.samples.len()];
+            for text in &columns {
+                let sample = parse_sample(header, &format, text);
+                samples.push(sample.map_err(|why| format!("{why} at {contig}:{pos}"))?);
+            }
+            if samples.len() < wanted && !format.is_empty() {
+                return Err(format!(
+                    "Number of columns at {contig}:{pos} does not match the number of samples ({} \
+                     vs {wanted})",
+                    samples.len()
+                ));
+            }
+            samples.resize(wanted, Vec::new());
+            // In no sample, it has no values at all.
+            if let Some(at) = format.iter().position(|key| key == "GT") {
+                let dropped = InfoValue::Genotype(vec![super::bcf::MISSING]);
+                if samples.iter().all(|sample| sample[at] == dropped) {
+                    let none = |sample: &mut Vec<_>| sample[at] = InfoValue::Genotype(Vec::new());
+                    samples.iter_mut().for_each(none);
+                }
+            }
         }
         Ok(Record {
             contig,
@@ -907,6 +988,7 @@ impl Record {
             samples,
             reference_length,
             undefined,
+            rewritten: false,
         })
     }
 
@@ -947,14 +1029,13 @@ impl Record {
         }
     }
 
-    /// `bcf_sync_end`, which `VariantFile.write` does first. `Err` is the tag its `END` would need,
+    /// `bcf_sync_end`, which `VariantFile.write` does first. Where the header has no `END`, one is
     /// added to the record's header and not to the writer's copy of it.
     ///
     /// **What it does to the bytes**: a record with no symbolic ALT and a span equal to its REF
     /// loses its `END`, even one that was correct, when the header defines `END`. Any other
-    /// record gets `END` set to [`Record::stop`], appended if it was not there, or the run ends
-    /// when the header does not define `END`.
-    fn sync_end(&mut self, header: &Header) -> Result<(), String> {
+    /// record gets `END` set to [`Record::stop`], appended if it was not there.
+    fn sync_end(&mut self, header: &Header) {
         let defined = header.info.contains_key("END");
         if !self.has_symbolic_allele()
             && (self.reference.is_empty() || self.reference_length == self.reference.len() as i64)
@@ -962,10 +1043,7 @@ impl Record {
             if defined {
                 self.info.retain(|entry| entry.key != "END");
             }
-            return Ok(());
-        }
-        if !defined {
-            return Err("END".to_string());
+            return;
         }
         // `as i32` from `i64` keeps the low 32 bits; a stop past `Integer.MAX_VALUE` would wrap.
         let end = InfoValue::Integers(vec![Some((self.stop()) as i32)]);
@@ -975,10 +1053,9 @@ impl Record {
             self.info.push(InfoEntry {
                 key: "END".to_string(),
                 value: end,
-                defined: true,
+                defined,
             });
         }
-        Ok(())
     }
 
     /// `VariantFile.write`: the line, or which tag ended the run. A tag the reader's header took in
@@ -1001,24 +1078,49 @@ impl Record {
     /// QUAL and every Float through [`kputd`]; a Flag, and a text key given an empty value
     /// (`X=`), as the bare key; the FORMAT column and the samples only when the header has
     /// samples, and `.` for each sample when there are no FORMAT keys.
-    pub fn format_line(&mut self, header: &Header) -> Result<String, String> {
-        // `&mut self`: this changes the record, because `bcf_sync_end` does. `map_err` rewrites
-        // the error into a message before `?` returns it.
-        self.sync_end(header).map_err(|tag| {
-            format!(
-                "Invalid BCF, the INFO tag {tag} is too large at {}:{}",
-                self.contig, self.pos
-            )
-        })?;
+    ///
+    /// `bcf_write` has no such check of the `END` that `bcf_sync_end` adds: its number is the one
+    /// the record's own header gave it, one past the last that the file's header has.
+    pub fn ready(&mut self, header: &Header, binary: bool) -> Result<(), String> {
+        // A line without a FORMAT column has no sample at all.
+        if self.samples.len() != header.samples.len() {
+            return Err(format!(
+                "ValueError: Invalid VariantRecord.  Number of samples does not match header ({} vs {})",
+                self.samples.len(),
+                header.samples.len()
+            ));
+        }
+        self.sync_end(header);
         if let Some(what) = &self.undefined {
             return Err(format!("Invalid BCF, {what} not present in the header"));
         }
-        if let Some(entry) = self.info.iter().find(|entry| !entry.defined) {
+        let undefined = |entry: &&InfoEntry| !entry.defined && !(binary && entry.key == "END");
+        if let Some(entry) = self.info.iter().find(undefined) {
             return Err(format!(
                 "Invalid BCF, the INFO tag {} is too large at {}:{}",
                 entry.key, self.contig, self.pos
             ));
         }
+        Ok(())
+    }
+
+    /// The missing value of the GT of a sample whose column ends before it, which `bcf_format_gt`
+    /// prints as an allele's number: the lowest integer of the width the others' codes take.
+    fn missing_genotype(&self) -> i32 {
+        let codes = self.samples.iter().flatten().flat_map(|value| match value {
+            InfoValue::Genotype(codes) => &codes[..],
+            _ => &[],
+        });
+        match super::bcf::width(&codes.copied().collect::<Vec<_>>()) {
+            super::bcf::INT8 => i8::MIN.into(),
+            super::bcf::INT16 => i16::MIN.into(),
+            _ => i32::MIN,
+        }
+    }
+
+    /// `vcf_format`, once `Record::ready`.
+    pub fn format_line(&mut self, header: &Header) -> Result<String, String> {
+        self.ready(header, false)?;
         let mut line = format!(
             "{}\t{}\t{}\t{}\t",
             self.contig, self.pos, self.id, self.reference
@@ -1048,20 +1150,10 @@ impl Record {
                     line.push(';');
                 }
                 line.push_str(&entry.key);
-                match &entry.value {
-                    InfoValue::Nothing => {}
-                    InfoValue::Text(text) => {
-                        line.push('=');
-                        line.push_str(text);
-                    }
-                    InfoValue::Integers(values) => {
-                        line.push('=');
-                        line.push_str(&render_integers(values));
-                    }
-                    InfoValue::Floats(values) => {
-                        line.push('=');
-                        line.push_str(&render_floats(values));
-                    }
+                let value = entry.value.render();
+                if entry.value != InfoValue::Nothing && !value.is_empty() {
+                    line.push('=');
+                    line.push_str(&value);
                 }
             }
         }
@@ -1074,9 +1166,18 @@ impl Record {
                 }
             } else {
                 line.push_str(&self.format.join(":"));
+                let missing = self.missing_genotype();
+                let field = |value: &InfoValue| match value {
+                    InfoValue::Genotype(codes) if *codes == [super::bcf::MISSING] => {
+                        ((missing >> 1) - 1).to_string()
+                    }
+                    InfoValue::Nothing => ".".to_string(),
+                    _ => value.render(),
+                };
                 for sample in &self.samples {
                     line.push('\t');
-                    line.push_str(&sample.join(":"));
+                    let fields: Vec<String> = sample.iter().map(field).collect();
+                    line.push_str(&fields.join(":"));
                 }
             }
         }
@@ -1085,31 +1186,129 @@ impl Record {
     }
 }
 
-/// `vcf_parse_format` and what `bcf_fmt_array` prints of it, for one sample.
-///
-/// One string per FORMAT key, in FORMAT's order: `GT` as written; an Integer or Float key parsed
-/// and printed back as in INFO (`render_integers`, `render_floats`); anything else as
-/// written. A key with no value left in the sample is `.`, and values past the last key are
-/// dropped. This runs at parse time and the strings are what [`Record::format_line`] joins.
-fn render_sample(header: &Header, format: &[String], text: &str) -> Vec<String> {
-    let mut values = text.split(':');
-    format
-        .iter()
-        .map(|key| {
-            // `return` inside a closure leaves the closure only: this key's string is `.`.
-            let Some(value) = values.next() else {
-                return ".".to_string();
-            };
-            // `_ if ...` matches anything when the guard holds, so `GT` is copied whatever the
-            // header says its `Type` is.
-            match header.format.get(key).map(|d| d.kind) {
-                _ if key == "GT" => value.to_string(),
-                Some(Kind::Integer) => render_integers(&parse_integers(value)),
-                Some(Kind::Float) => render_floats(&parse_floats(value)),
-                _ => value.to_string(),
+impl InfoValue {
+    /// A GT that its FORMAT names and no sample has.
+    pub fn is_no_genotype(&self) -> bool {
+        matches!(self, InfoValue::Genotype(codes) if codes.is_empty())
+    }
+
+    /// `bcf_fmt_array`, or `bcf_format_gt`.
+    fn render(&self) -> String {
+        match self {
+            InfoValue::Nothing => String::new(),
+            InfoValue::Text(text) => text.clone(),
+            InfoValue::Integers(values) => render_integers(values),
+            InfoValue::Floats(values) => render_floats(values),
+            InfoValue::Genotype(codes) if codes.is_empty() => ".".to_string(),
+            InfoValue::Genotype(codes) => {
+                let mut text = String::new();
+                for (at, code) in codes.iter().enumerate() {
+                    if at > 0 {
+                        text.push(if code & 1 == 1 { '|' } else { '/' });
+                    }
+                    match code >> 1 {
+                        0 => text.push('.'),
+                        allele => text.push_str(&(allele - 1).to_string()),
+                    }
+                }
+                text
             }
-        })
-        .collect()
+        }
+    }
+}
+
+/// `vcf_parse_format` for one sample: a value for each FORMAT key, one missing value where the text
+/// ends before it.
+fn parse_sample(header: &Header, format: &[String], text: &str) -> Result<Vec<InfoValue>, String> {
+    let mut values = text.split(':');
+    let parse = |key: &String| {
+        let held = values.next();
+        let text = held.unwrap_or(".");
+        let kind = header.format.get(key).map(|definition| definition.kind);
+        // What is not read of a number or a GT is an error, and not of a text.
+        let (value, read) = match (held, kind) {
+            (None, _) if key == "GT" => return Ok(InfoValue::Genotype(vec![super::bcf::MISSING])),
+            (Some(_), _) if key == "GT" => {
+                let (codes, read) = parse_genotype(text)?;
+                (InfoValue::Genotype(codes), read)
+            }
+            (_, Some(Kind::Integer)) => {
+                let (values, read) = numbers(text, |one| {
+                    let (number, overflow, read) = hts_str2int(one)?;
+                    let held = (INT32_LOWEST..=INT32_MAX).contains(&number) && !overflow;
+                    Some((held.then_some(number as i32), read))
+                });
+                (InfoValue::Integers(values), read)
+            }
+            (_, Some(Kind::Float)) => {
+                let (values, read) = numbers(text, |one| {
+                    hts_str2dbl(one).map(|(number, read)| (Some(number as f32), read))
+                });
+                (InfoValue::Floats(values), read)
+            }
+            _ => {
+                let text = held.map(|text| InfoValue::Text(text.to_string()));
+                return Ok(text.unwrap_or(InfoValue::Nothing));
+            }
+        };
+        match text.get(read..).and_then(|rest| rest.chars().next()) {
+            None => Ok(value),
+            Some(other) => Err(format!(
+                "Invalid character '{other}' in '{key}' FORMAT field"
+            )),
+        }
+    };
+    format.iter().map(parse).collect()
+}
+/// A FORMAT field's list of numbers, `.` or no number at all being a missing one, and how much of
+/// the text it is.
+fn numbers<T>(
+    text: &str,
+    read: impl Fn(&str) -> Option<(Option<T>, usize)>,
+) -> (Vec<Option<T>>, usize) {
+    let (mut values, mut at) = (Vec::new(), 0);
+    loop {
+        let rest = &text[at..];
+        let digit = rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        let (value, length) = match rest.starts_with('.') && !digit {
+            true => (None, 1),
+            false => read(rest).unwrap_or((None, 0)),
+        };
+        values.push(value);
+        at += length;
+        if !text[at..].starts_with(',') {
+            return (values, at);
+        }
+        at += 1;
+    }
+}
+
+/// A GT's text as BCF holds it, and how much of it that is.
+fn parse_genotype(text: &str) -> Result<(Vec<i32>, usize), String> {
+    let mut codes = Vec::new();
+    let (mut rest, mut phased) = (text, 0);
+    loop {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let allele = if let Some(after) = rest.strip_prefix('.') {
+            rest = after;
+            0
+        } else if digits == 0 {
+            return Err("Couldn't read GT data: value not a number or '.'".to_string());
+        } else {
+            let allele = rest[..digits].parse().ok();
+            let allele: i32 = allele
+                .filter(|allele| *allele < i32::MAX >> 1)
+                .ok_or("Couldn't read GT data: value too large")?;
+            rest = &rest[digits..];
+            allele + 1
+        };
+        codes.push(allele << 1 | phased);
+        phased = i32::from(rest.starts_with('|'));
+        match rest.strip_prefix(['|', '/']) {
+            Some(after) => rest = after,
+            None => return Ok((codes, text.len() - rest.len())),
+        }
+    }
 }
 
 #[cfg(test)]

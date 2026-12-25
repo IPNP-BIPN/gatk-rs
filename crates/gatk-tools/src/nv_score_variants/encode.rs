@@ -226,6 +226,7 @@ fn annotation(entry: &InfoEntry, definition: Option<&Definition>) -> Result<f64,
         },
         InfoValue::Text(text) => python_float(text)
             .ok_or_else(|| format!("ValueError: could not convert string to float: '{text}'")),
+        InfoValue::Genotype(_) => Err(sequence_error()),
     }
 }
 

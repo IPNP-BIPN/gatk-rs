@@ -64,7 +64,7 @@ crates/gatk-tools/src/gvcf_blocks/fold.rs 0.614
 crates/gatk-tools/src/gvcf_blocks/lines.rs 1.037
 crates/gatk-tools/src/gvcf_blocks/ref_block.rs 0.456
 crates/gatk-tools/src/multi_pass.rs 1.085
-crates/gatk-tools/src/nv_score_variants/vcf.rs 0.485
+crates/gatk-tools/src/nv_score_variants/vcf.rs 0.400
 crates/gatk-tools/src/pathseq_kryo.rs 2.013
 crates/gatk-tools/src/sam_file_header_merger.rs 0.764
 crates/gatk-tools/src/sequence_dictionary.rs 0.540

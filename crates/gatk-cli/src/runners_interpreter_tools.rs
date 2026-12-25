@@ -973,6 +973,10 @@ pub fn nv_score_variants(parser: &Parser) -> Outcome {
             eprintln!("Error running NVScoreVariants Python command: {why}");
             Ok(Some("1".to_string()))
         }
+        Err(nv::Stop::Crash(why)) => {
+            eprintln!("Error running NVScoreVariants Python command: {why}");
+            Ok(Some("139".to_string()))
+        }
         Err(nv::Stop::Limitation(why)) => Err(Thrown::non_user(
             PORT_LIMITATION,
             format!("{why}. This message is the port's own and not GATK's."),
