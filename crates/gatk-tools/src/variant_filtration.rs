@@ -71,6 +71,8 @@ pub struct Arguments {
     pub invalidate_previous_filters: bool,
     pub set_filtered_genotypes_to_no_call: bool,
     pub mask_extension: i32,
+    /// Whether the records come from a BCF, whose codec gives them no source.
+    pub from_bcf: bool,
 }
 
 impl Default for Arguments {
@@ -86,6 +88,7 @@ impl Default for Arguments {
             invalidate_previous_filters: false,
             set_filtered_genotypes_to_no_call: false,
             mask_extension: 0,
+            from_bcf: false,
         }
     }
 }
@@ -241,7 +244,8 @@ pub fn filter_one(
         jexl_match::matches(&expression.expression, names, missing, true)
             .map(|matched| matched != invert)
     };
-    let names = Names::new(record, None);
+    let source = (!arguments.from_bcf).then_some("Unknown");
+    let names = Names::new(record, None).from_source(source);
     for expression in site_expressions {
         if matches(expression, &names, arguments.invert_filter_expression)? {
             push_once(&mut filters, &expression.name);
@@ -268,7 +272,7 @@ pub fn filter_one(
             .unwrap_or_default();
         let called = genotype.is_called();
         if called {
-            let context = Names::new(record, Some(genotype));
+            let context = Names::new(record, Some(genotype)).from_source(source);
             for expression in genotype_expressions {
                 if matches(
                     expression,

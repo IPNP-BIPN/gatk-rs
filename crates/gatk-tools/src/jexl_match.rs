@@ -107,6 +107,8 @@ const GENOTYPES: &str = "htsjdk.variant.variantcontext.GenotypesContext";
 pub struct Names<'a> {
     vc: &'a VariantContext,
     genotype: Option<&'a Genotype>,
+    /// `getSource()`: the name of the codec that read the record, which a tool may have set.
+    source: Option<&'a str>,
     /// The class of the record's genotypes, which an error message names.
     context: &'static str,
     genotypes_read: Cell<bool>,
@@ -118,6 +120,8 @@ enum Held<'a> {
     Genotype(&'a Genotype),
     Allele(&'a Allele),
     Value(Value),
+    /// `vc.genotype`: the methods of that name that take an argument, which the next name is.
+    Indexed(Box<Held<'a>>, String),
 }
 
 impl<'a> Names<'a> {
@@ -125,6 +129,7 @@ impl<'a> Names<'a> {
         Names {
             vc,
             genotype,
+            source: Some("Unknown"),
             // `NO_GENOTYPES` of a record without samples is of the plain class.
             context: match vc.genotypes.is_empty() {
                 true => GENOTYPES,
@@ -140,6 +145,16 @@ impl<'a> Names<'a> {
             context: GENOTYPES,
             ..Self::new(vc, None)
         }
+    }
+
+    /// The same names of a record from `source`, `None` being a BCF's.
+    pub fn from_source(self, source: Option<&'a str>) -> Self {
+        Names { source, ..self }
+    }
+
+    /// The names of one of its genotypes.
+    pub fn of_genotype(&self, genotype: &'a Genotype) -> Self {
+        Self::new(self.vc, Some(genotype)).from_source(self.source)
     }
 
     pub fn vc(&self) -> &'a VariantContext {
@@ -247,7 +262,7 @@ impl<'a> Names<'a> {
         }
         if null(&held) && names_only {
             return Err(match owned {
-                true => JexlError::Invocation("inaccessible or unknown property".to_string()),
+                true => JexlError::Invocation(jexl::NO_PROPERTY.to_string()),
                 false => JexlError::UndefinedVariable(path),
             });
         }
@@ -256,6 +271,10 @@ impl<'a> Names<'a> {
             Held::Genotype(_) => object("htsjdk.variant.variantcontext.FastGenotype", None),
             Held::Allele(allele) => allele_value(allele),
             Held::Value(value) => value,
+            Held::Indexed(..) => object(
+                "org.apache.commons.jexl2.introspection.UberspectImpl$IndexedContainer",
+                None,
+            ),
         })
     }
 
@@ -318,6 +337,7 @@ impl<'a> Names<'a> {
             Held::Variant if name == "NO_LOG10_PERROR" => {
                 return Ok(Held::Value(Value::Double(1.0)))
             }
+            Held::Indexed(..) => return self.call(held, jexl::ELEMENT, &[text(name)]),
             _ => {}
         }
         let mut rest = name.chars();
@@ -326,6 +346,14 @@ impl<'a> Names<'a> {
             |verb: &str| -> String { verb.chars().chain(first).chain(rest.clone()).collect() };
         for method in [named("get"), named("is")] {
             if exists(held, &method) {
+                if INDEXED.split_whitespace().any(|one| one == method) {
+                    let holder = match held {
+                        Held::Variant => Held::Variant,
+                        Held::Genotype(genotype) => Held::Genotype(genotype),
+                        _ => return Err(unknown("indexed property", &method)),
+                    };
+                    return Ok(Held::Indexed(Box::new(holder), method));
+                }
                 return self.call(held, &method, &[]);
             }
         }
@@ -344,6 +372,45 @@ impl<'a> Names<'a> {
         method: &str,
         arguments: &[Value],
     ) -> Result<Held<'a>, JexlError> {
+        if let Held::Indexed(holder, getter) = held {
+            // `x.0` and `x['a']` hand the getter a number or a text; it has no method of its own but
+            // `get` and `set`.
+            let none = || JexlError::Invocation(format!("no method {method}"));
+            let index = match (method.strip_prefix('.'), arguments) {
+                (Some(number), _) => number.parse().ok().map(Value::Int),
+                (None, [index]) if method == jexl::ELEMENT => Some(index.clone()),
+                _ => None,
+            };
+            let index = match index {
+                Some(index) => index,
+                None if ["get", "set"].contains(&method) => {
+                    return Err(unknown("indexed property", method))
+                }
+                None => return Err(none()),
+            };
+            // Of a getter's forms, the engine asks the one with a single argument.
+            let taken = match getter.as_str() {
+                "getGenotype" => matches!(index, Value::Str(_) | Value::Int(_)),
+                "getAlternateAllele" | "getMaxPloidy" => matches!(index, Value::Int(_)),
+                "getAttribute" | "getAttributeAsList" => matches!(index, Value::Str(_)),
+                // Measured: of a record's two, for a text and for bases, neither answers.
+                "getAllele" => {
+                    matches!(holder.as_ref(), Held::Genotype(_)) && matches!(index, Value::Int(_))
+                }
+                "getAttributeAsInt"
+                | "getAttributeAsDouble"
+                | "getAttributeAsBoolean"
+                | "getAttributeAsString"
+                | "getAttributeAsIntList"
+                | "getAttributeAsDoubleList"
+                | "getAttributeAsStringList" => false,
+                _ => true,
+            };
+            if !taken {
+                return Err(none());
+            }
+            return self.call(holder, getter, &[index]);
+        }
         if method == jexl::ELEMENT || method.starts_with('.') {
             return match held {
                 Held::Value(value) => jexl::call(value, method, arguments),
@@ -361,6 +428,7 @@ impl<'a> Names<'a> {
         }
         let genotype = match held {
             Held::Variant => return self.variant_method(method, arguments),
+            Held::Indexed(..) => return Err(unknown("indexed property", method)),
             Held::Genotype(genotype) => *genotype,
             Held::Allele(allele) => {
                 return Ok(Held::Value(match (method, arguments) {
@@ -607,6 +675,7 @@ impl<'a> Names<'a> {
                 ),
             }),
             ("filtersWereApplied", []) => Value::Bool(vc.filters_were_applied()),
+            ("getSource", []) => self.source.map_or(Value::Null, text),
             ("getContig" | "getChr", []) => Value::Str(vc.contig.clone()),
             ("getStart", []) => Value::Int(vc.start as i32),
             ("getEnd", []) => Value::Int(vc.stop as i32),
@@ -618,6 +687,23 @@ impl<'a> Names<'a> {
             ("hasAttribute", [Value::Str(key)]) => Value::Bool(attribute(vc, key).is_some()),
             ("getAttribute", [Value::Str(key)]) => {
                 attribute(vc, key).map_or(Value::Null, object_of)
+            }
+            ("getAttributeAsList", [Value::Str(key)]) => match attribute(vc, key).map(object_of) {
+                None => array_list(Vec::new()),
+                Some(list @ (Value::List(_) | Value::Object(Object { items: Some(_), .. }))) => {
+                    list
+                }
+                Some(one) => array_list(vec![one]),
+            },
+            ("getAllele", [Value::Str(bases)]) => {
+                match vc
+                    .alleles
+                    .iter()
+                    .find(|allele| allele.display_string() == *bases)
+                {
+                    Some(allele) => return Ok(Held::Allele(allele)),
+                    None => Value::Null,
+                }
             }
             ("getAttribute", [Value::Str(key), other]) => {
                 attribute(vc, key).map_or_else(|| other.clone(), object_of)
@@ -816,6 +902,13 @@ const GENOTYPE_METHODS: &str = "compareTo countAllele getAD getAllele getAlleles
 const ALLELE_METHODS: &str = "basesMatch compareTo getBaseString getBases getDisplayBases \
     getDisplayString isBreakpoint isCalled isNoCall isNonRefAllele isNonReference isPrefixOf \
     isReference isSingleBreakend isSymbolic length";
+/// Those of them that have no form without an argument: `vc.genotype` is what `.A` then asks.
+const INDEXED: &str =
+    "getAllele getAlleleIndex getAlleleIndices getAlternateAllele getAnyAttribute \
+    getAttribute getAttributeAsBoolean getAttributeAsDouble getAttributeAsDoubleList \
+    getAttributeAsInt getAttributeAsIntList getAttributeAsList getAttributeAsString \
+    getAttributeAsStringList getExtendedAttribute getGLIndecesOfAlternateAllele \
+    getGLIndicesOfAlternateAllele getGenotype getGenotypesOrderedBy getMaxPloidy";
 const OBJECT_METHODS: &str = "equals getClass hashCode notify notifyAll toString wait";
 
 /// Whether `held` has a method of this name, or could: a value of java.util's is asked itself.
@@ -824,7 +917,7 @@ fn exists(held: &Held, method: &str) -> bool {
         Held::Variant => VARIANT_METHODS,
         Held::Genotype(_) => GENOTYPE_METHODS,
         Held::Allele(_) => ALLELE_METHODS,
-        Held::Value(_) => return true,
+        Held::Value(_) | Held::Indexed(..) => return true,
     };
     let mut names = (of_the_class.split_whitespace()).chain(OBJECT_METHODS.split_whitespace());
     names.any(|name| name == method)
@@ -881,6 +974,10 @@ mod tests {
             "vc.getReference().length() == 1",
             "AF.0 > 0.4",
             "size(ALLELES) == 2",
+            "vc.genotype.A.isHet() and vc.genotype.0.isHet() and vc.genotype['A'].dp == 12",
+            "vc.genotype.Z == null and vc.alternateAllele.0.length() == 2",
+            "vc.attribute.QD > 5.0",
+            "vc.getSource() == 'Unknown' and vc.source == 'Unknown'",
         ] {
             assert_eq!(answer(text, None, false), Ok(true), "{text}");
         }

@@ -119,6 +119,9 @@ pub enum JexlError {
     Thrown(&'static str, String),
 }
 
+/// What the strict engine says of a property that is null.
+pub const NO_PROPERTY: &str = "inaccessible or unknown property";
+
 impl JexlError {
     /// The class and the message of what `JexlEngine.createExpression` throws.
     pub fn thrown_by_the_parser(&self) -> (&'static str, String) {
@@ -1343,6 +1346,7 @@ fn evaluate(
     // A null where a name's absence is no failure of its own.
     let or_null = |one: &Node| match evaluate(one, context, methods) {
         Err(JexlError::UndefinedVariable(_)) => Ok(Value::Null),
+        Err(JexlError::Invocation(what)) if what == NO_PROPERTY => Ok(Value::Null),
         other => other,
     };
     let truth = |one: &Node| to_boolean(&value(one)?);

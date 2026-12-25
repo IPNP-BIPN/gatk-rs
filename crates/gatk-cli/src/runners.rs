@@ -1985,6 +1985,13 @@ fn has_feature_index(path: &str) -> bool {
         || std::path::Path::new(&index_feature_file::default_output(path)).is_file()
 }
 
+/// `getSource()` of the records of a driving input: its codec's name, which none but a tool that
+/// has several inputs sets, and which a BCF's codec has not. A workspace is read as a BCF is.
+fn codec_name(path: &str) -> Option<&'static str> {
+    let bcf = crate::bcf::is_bcf(path) || genomicsdb_query_runner::genomicsdb_path(path).is_some();
+    (!bcf).then_some("Unknown")
+}
+
 /// `FeatureDataSource.query` of an input [`has_feature_index`] finds no index for.
 fn unqueryable(path: &str) -> Thrown {
     Thrown::user(format!(
@@ -5906,6 +5913,7 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         invalidate_previous_filters: flag_of("invalidate-previous-filters"),
         set_filtered_genotypes_to_no_call: flag_of("set-filtered-genotype-to-no-call"),
         mask_extension: number_or(parser, "mask-extension", 0),
+        from_bcf: codec_name(&input).is_none(),
     };
 
     let kept: Vec<htsjdk_vcf::variant::VariantContext> =
@@ -21281,6 +21289,7 @@ fn variant_eval_report_run(
             .iter()
             .map(|(_, tag)| tag.clone().unwrap_or_else(|| "eval".to_string()))
             .collect(),
+        eval_sources: labels[..evals.len()].to_vec(),
         comp_names,
         known,
         strats_to_use: arguments(parser, "stratification-module"),
@@ -21394,6 +21403,18 @@ fn variant_eval_report_run(
                 })
             })
     };
+    let sources: Vec<ve::Source> = (driving.iter())
+        .map(|(path, source)| match codec_name(path) {
+            Some(_) => *source,
+            None => {
+                eprintln!(
+                    "WARN  VariantEval - The records of {path} count for no input, as in GATK: a \
+                     BCF's records do not say which file they are from. Give it as a VCF."
+                );
+                ve::Source::Unbound
+            }
+        })
+        .collect();
     // Streamed: anything that stops it asks for the whole run.
     if let Some(readers) = readers.take() {
         let records = opened
@@ -21406,7 +21427,7 @@ fn variant_eval_report_run(
                 continue;
             }
             let variant = ve::Driving {
-                source: driving[input].1,
+                source: sources[input],
                 record,
             };
             if let Some(group) = grouping.accept(variant) {
@@ -21432,7 +21453,7 @@ fn variant_eval_report_run(
             continue;
         }
         let variant = ve::Driving {
-            source: driving[input].1,
+            source: sources[input],
             record: record.clone(),
         };
         // The group is flushed from `apply` on the record that starts the next one, so
@@ -23761,6 +23782,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let mut pending: gatk_tools::select_variants::PendingWriter<Written> =
         gatk_tools::select_variants::PendingWriter::new();
     use gatk_tools::jexl_match::Names;
+    let source = codec_name(&input);
     let mut select =
         |reached: std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>| -> Result<(), Thrown> {
             let original = &*reached;
@@ -23782,7 +23804,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                 false => crate::variant_bridge::site_to_engine,
             };
             let mut bridged = bridge(original);
-            let names = Names::new(original, None);
+            let names = Names::new(original, None).from_source(source);
             if !gatk_tools::select_variants::passes_variant_filter(
                 &bridged,
                 &names,
@@ -23798,7 +23820,7 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                     .map_err(|error| Thrown::non_user(error.class, error.message))?;
                 let decoded = &*decoded.insert(made);
                 bridged = bridge(decoded);
-                (decoded, Names::new(decoded, None))
+                (decoded, Names::new(decoded, None).from_source(source))
             } else {
                 (original, names)
             };
@@ -23859,10 +23881,11 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
                 let fewer = set_no_calls
                     || after.genotypes.len() < original.genotypes.len()
                     || after.alleles.len() < original.alleles.len();
-                match fewer {
+                let names = match fewer {
                     true => Names::of_subset(after),
                     false => Names::new(after, None),
-                }
+                };
+                names.from_source(source)
             });
             if !gatk_tools::select_variants::keeps_after_subset(
                 &subset,

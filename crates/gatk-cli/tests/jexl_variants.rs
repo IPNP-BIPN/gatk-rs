@@ -7,10 +7,10 @@ use rayon::prelude::*;
 use std::path::Path;
 
 /// The reference's answers that this port does not give, by the start of what it says instead.
-const NOT_PORTED: [&str; 3] = [
-    "method call getSource(...)",
-    "method call getGenotype(...)",
+const NOT_PORTED: [&str; 2] = [
     "member read .",
+    // An address.
+    "the text of a org.apache.commons.jexl2.introspection.UberspectImpl$IndexedContainer",
 ];
 
 fn unescaped(text: &str) -> String {
@@ -43,7 +43,69 @@ fn filters(output: &str, genotypes: bool) -> String {
 }
 
 /// A run in the words of the golden, or none where the port says that it lacks something.
+/// What VariantEval's runs of the dump are stratified by.
+const OF_AN_EVAL: [&str; 8] = [
+    "vc.getSource() == 'Unknown'",
+    "vc.getSource() == 'eval'",
+    "vc.getSource() == 'foo'",
+    "vc.getSource() == 'bar'",
+    "vc.getSource() == null",
+    "vc.getSource().endsWith('/in.vcf')",
+    "vc.getSource().startsWith('/')",
+    "vc.genotype.A.isHet()",
+];
+
+/// VariantEval's whole report, over the inputs `line` names.
+fn report(output: &Path, line: &str) -> Result<String, String> {
+    let beside = |name: &str| output.with_file_name(name).to_string_lossy().into_owned();
+    let contents = [
+        ("ref.fasta", format!(">chr20\n{}\n", "A".repeat(3000))),
+        ("ref.fasta.fai", "chr20\t3000\t7\t3000\t3001\n".to_string()),
+        (
+            "ref.dict",
+            "@HD\tVN:1.6\n@SQ\tSN:chr20\tLN:3000\n".to_string(),
+        ),
+    ];
+    for (name, text) in contents {
+        std::fs::write(beside(name), text).expect("an input");
+    }
+    std::fs::copy(beside("in.vcf"), beside("in2.vcf")).expect("a copy");
+    let fixed = "--disable-sequence-dictionary-validation -no-ev -no-st -EV CountVariants \
+                 -EV CompOverlap -ST JexlExpression -ST EvalFeatureInput";
+    let mut arguments: Vec<String> = ["VariantEval", "-R", &beside("ref.fasta"), "-O"]
+        .map(str::to_string)
+        .into();
+    arguments.push(output.to_string_lossy().into_owned());
+    arguments.extend(fixed.split_whitespace().map(str::to_string));
+    for word in line.split(' ') {
+        arguments.push(match word.starts_with("in") {
+            true => beside(word),
+            false => word.to_string(),
+        });
+    }
+    for (at, expression) in OF_AN_EVAL.iter().enumerate() {
+        let name = format!("s{at}");
+        arguments.extend(["--selectNames", &name, "--selectExps", expression].map(str::to_string));
+    }
+    let ended = gatk_cli::run(&arguments);
+    match ended.status {
+        0 => Ok(std::fs::read_to_string(output).expect("a report")),
+        status if !ended.stderr.contains("PortLimitation") => {
+            let first = ended.stderr.lines().next().unwrap_or_default();
+            Ok(format!("E{status}:{first}"))
+        }
+        _ => Err(ended.stderr),
+    }
+}
+
 fn answer(input: &str, output: &Path, kind: &str, label: &str) -> Result<String, String> {
+    let (vcf, kind) = match kind.strip_prefix('b') {
+        Some(kind) => ("in.bcf", kind),
+        None => ("in.vcf", kind),
+    };
+    if kind == "v" {
+        return report(output, label);
+    }
     let line: Vec<&str> = match kind {
         "s" => vec!["SelectVariants", "--select", label],
         "t" => vec!["SelectVariants", "--select-genotype", label],
@@ -61,7 +123,7 @@ fn answer(input: &str, output: &Path, kind: &str, label: &str) -> Result<String,
         }
         _ => label.split(" | ").collect(),
     };
-    let vcf = output.with_file_name("in.vcf");
+    let vcf = output.with_file_name(vcf);
     let (vcf, out) = (vcf.to_string_lossy(), output.to_string_lossy());
     let mut arguments: Vec<String> = line.iter().map(|word| word.to_string()).collect();
     arguments.extend(["-V", &vcf, "-O", &out].map(str::to_string));
@@ -95,8 +157,15 @@ fn expressions_over_records_answer_as_the_reference_s_do() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/jexl_variants.txt.gz");
     let golden = gatk_corpus::read_golden(&data);
     let input = unescaped((golden.lines().find_map(|line| line.strip_prefix("input\t"))).unwrap());
+    let bcf = (golden.lines().find_map(|line| line.strip_prefix("bcf\t")))
+        .map(gatk_corpus::decode_base64)
+        .unwrap_or_default();
     let rows: Vec<Vec<&str>> = (golden.lines())
-        .filter(|line| !line.starts_with('#') && !line.starts_with("input\t"))
+        .filter(|line| {
+            !["#", "input\t", "bcf\t"]
+                .iter()
+                .any(|one| line.starts_with(one))
+        })
         .map(|line| line.splitn(3, '\t').collect())
         .collect();
     assert!(rows.len() > 1400, "{} rows", rows.len());
@@ -108,6 +177,7 @@ fn expressions_over_records_answer_as_the_reference_s_do() {
             };
             let dir = tempfile::tempdir().expect("a folder");
             std::fs::write(dir.path().join("in.vcf"), &input).expect("an input");
+            std::fs::write(dir.path().join("in.bcf"), &bcf).expect("an input");
             // An exception's first line, with the exit code its class has.
             let expected = match expected.strip_prefix("E:") {
                 Some(thrown) => {
@@ -117,9 +187,10 @@ fn expressions_over_records_answer_as_the_reference_s_do() {
                     } else {
                         3
                     };
-                    let message = message.split("\\n").next().unwrap_or_default();
+                    let message = unescaped(message.split("\\n").next().unwrap_or_default());
                     format!("E{status}:{class}: {message}")
                 }
+                None if kind == "v" => unescaped(expected),
                 None => expected.to_string(),
             };
             match answer(&input, &dir.path().join("out.vcf"), kind, label) {

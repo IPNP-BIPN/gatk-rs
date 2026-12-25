@@ -15,7 +15,9 @@
  *   f  VariantFiltration --filter-expression
  *   g  VariantFiltration --genotype-filter-expression
  *
- * and the answer is a digit for each record (1: kept), the filters of each record or genotype, or
+ * and a few again over the same records as a BCF, with a b before the letter. VariantEval (v) stratifies
+ * by some, over inputs that have names, and its whole report is the answer. Elsewhere
+ * the answer is a digit for each record (1: kept), the filters of each record or genotype, or
  * the exception. Then some command lines with several expressions, which are evaluated
  * in the order of a HashMap of their names.
  *
@@ -307,6 +309,14 @@ public class JexlVariantsDump {
             An.Score > 2 and DP > 5
             empty(An.Score)
             An.Score ?: 9 == 9
+            vc.nothing ?: 9 == 9
+            (vc.nothing ?: 9) == 9
+            vc.genotype.nobody ?: 9 == 9
+            vc.allele.A ?: 9 == 9
+            vc.allele.nothing == null
+            vc.allele.nothing ?: 9 == 9
+            vc.getAttributeAsList('AF').size() > 0
+            vc.getAllele('A').isReference() || true
             (An.Score ?: 9) == 9
             (An.Zed ?: 9) == 9
             An.Zed > 2
@@ -388,13 +398,73 @@ public class JexlVariantsDump {
             'inf' + 1.0 > 2.0
             '1e' < 2.0
             '1e' + 1.0 > 2.0
+            vc.getSource() == 'Unknown'
+            vc.getSource() == null
+            vc.getSource().length() == 7
+            vc.source == 'Unknown'
+            vc.source
+            vc.genotype.A.isHet()
+            vc.genotype.A
+            vc.genotype.A.GQ > 5
+            vc.genotype.A.sampleName == 'A'
+            vc.genotype.A.AD.0 > 10
+            vc.genotype.A.extendedAttribute.PGT == '0|1'
+            vc.genotype.Z == null
+            vc.genotype.Z.isHet()
+            vc.genotype.0.isHet()
+            vc.genotype.7.isHet()
+            vc.genotype['A'].isHet()
+            vc.genotype[1].isHet()
+            vc.genotype[1.5].isHet()
+            vc.genotype == null
+            vc.genotype == 'A'
+            vc.genotype.isHet()
+            size(vc.genotype)
+            empty(vc.genotype)
+            vc.attribute.QD > 5.0
+            vc.attribute.ZZ == null
+            vc.attribute.DP
+            vc.attribute.0 == null
+            vc.attribute.An.Score > 2
+            vc.alternateAllele.0.length() == 1
+            vc.alternateAllele.A
+            vc.alternateAllele.5.length() == 1
+            vc.allele.A.isReference()
+            vc.allele.G == null
+            vc.maxPloidy.2 == 2
+            vc.maxPloidy.x == 2
+            vc.attributeAsInt.DP > 5
+            vc.attributeAsList.AF.size() == 2
+            g.anyAttribute.DP > 5
+            g.allele.0.isReference()
+            g.extendedAttribute.PGT == '0|1'
+            g.genotype.A
             """;
+
+    /** What is asked of the records of a BCF, whose codec has no name. */
+    static final List<String> OF_A_BCF = List.of("vc.getSource() == null", "vc.getSource() == 'Unknown'",
+            "vc.getSource()", "vc.source.length() == 7", "vc.source ?: 'x' == 'x'", "vc.genotype.A.isHet()",
+            "vc.attribute.QD > 5.0", "vc.attribute.DP > 20");
+
+    /** What VariantEval's JexlExpression stratifies by. */
+    static final List<String> OF_AN_EVAL = List.of("vc.getSource() == 'Unknown'", "vc.getSource() == 'eval'",
+            "vc.getSource() == 'foo'", "vc.getSource() == 'bar'", "vc.getSource() == null",
+            "vc.getSource().endsWith('/in.vcf')", "vc.getSource().startsWith('/')", "vc.genotype.A.isHet()");
 
     public static void main(final String[] args) throws Exception {
         final Path input = Files.createTempDirectory("jexl-variants").resolve("in.vcf");
         Files.writeString(input, RECORDS, StandardCharsets.UTF_8);
         System.out.println("# JexlVariantsDump: expressions over records, from the reference");
         System.out.println("input\t" + ReferenceQueryDump.escape(RECORDS));
+        final Path bcf = input.resolveSibling("in.bcf");
+        new SelectVariants().instanceMain(new String[] {"-V", input.toString(), "-O", bcf.toString()});
+        System.out.println("bcf\t" + java.util.Base64.getEncoder().encodeToString(Files.readAllBytes(bcf)));
+        evals(input);
+        for (final String expression : OF_A_BCF) {
+            run("bs", expression, bcf, "SelectVariants", "--select", expression);
+            run("bt", expression, bcf, "SelectVariants", "--select-genotype", expression);
+            run("bu", expression, bcf, "SelectVariants", "--sample-name", "A", "--select", expression);
+        }
 
         for (final String expression : EXPRESSIONS.split("\n")) {
             run("s", expression, input, "SelectVariants", "--select", expression);
@@ -410,12 +480,61 @@ public class JexlVariantsDump {
             run("g", expression, input, "VariantFiltration", "--genotype-filter-name", "F",
                     "--genotype-filter-expression", expression);
         }
+        for (final String expression : OF_A_BCF) {
+            run("bf", expression, bcf, "VariantFiltration", "--filter-name", "F", "--filter-expression", expression);
+            run("bg", expression, bcf, "VariantFiltration", "--genotype-filter-name", "F",
+                    "--genotype-filter-expression", expression);
+        }
         several(input, "VariantFiltration", "--filter-name", "A", "--filter-expression", "AF > 'x'", "--filter-name", "B", "--filter-expression", "QD > 1");
         several(input, "VariantFiltration", "--filter-name", "B", "--filter-expression", "QD > 1", "--filter-name", "A", "--filter-expression", "TX");
         several(input, "VariantFiltration", "--filter-name", "zed", "--filter-expression", "DP", "--filter-name", "alpha", "--filter-expression", "QD > 1", "--filter-name", "m", "--filter-expression", "TX");
         several(input, "VariantFiltration", "--genotype-filter-name", "zed", "--genotype-filter-expression", "DP > 5", "--genotype-filter-name", "alpha", "--genotype-filter-expression", "isHet == 1");
         several(input, "VariantFiltration", "--filter-name", "A", "--filter-expression", "and", "--filter-name", "B", "--filter-expression", "((");
         several(input, "VariantFiltration", "--filter-name", "B", "--filter-expression", "and", "--filter-name", "A", "--filter-expression", "((");
+    }
+
+    /** VariantEval, whose inputs give their names to their records: the whole report. */
+    static void evals(final Path input) throws Exception {
+        final Path directory = input.getParent();
+        Files.copy(input, directory.resolve("in2.vcf"));
+        Files.writeString(directory.resolve("ref.fasta"), ">chr20\n" + "A".repeat(3000) + "\n");
+        Files.writeString(directory.resolve("ref.fasta.fai"), "chr20\t3000\t7\t3000\t3001\n");
+        Files.writeString(directory.resolve("ref.dict"), "@HD\tVN:1.6\n@SQ\tSN:chr20\tLN:3000\n");
+        eval(directory, "--eval in.vcf");
+        eval(directory, "--eval:foo in.vcf");
+        eval(directory, "--eval:foo in.vcf --eval:bar in2.vcf");
+        eval(directory, "--eval:foo in.vcf --eval:bar in2.vcf --merge-evals");
+        eval(directory, "--eval:foo in.vcf -ST Sample");
+        eval(directory, "--eval in.bcf");
+        eval(directory, "--eval:foo in.bcf");
+        eval(directory, "--eval:foo in.vcf --eval:bar in.bcf");
+        eval(directory, "--eval:foo in.vcf --comparison:bar in.bcf");
+        eval(directory, "--eval:foo in.vcf --comparison:bar in2.vcf");
+        eval(directory, "--eval:foo in.bcf --comparison:bar in2.vcf");
+    }
+
+    static void eval(final Path directory, final String line) throws Exception {
+        final Path output = directory.resolve("report");
+        Files.deleteIfExists(output);
+        final List<String> all = new ArrayList<>(List.of("-R", directory.resolve("ref.fasta").toString(),
+                "-O", output.toString(), "--disable-sequence-dictionary-validation", "-no-ev", "-no-st",
+                "-EV", "CountVariants", "-EV", "CompOverlap", "-ST", "JexlExpression", "-ST", "EvalFeatureInput"));
+        for (final String word : line.split(" ")) {
+            all.add(word.startsWith("in") ? directory.resolve(word).toString() : word);
+        }
+        for (int i = 0; i < OF_AN_EVAL.size(); i++) {
+            all.addAll(List.of("--selectNames", "s" + i, "--selectExps", OF_AN_EVAL.get(i)));
+        }
+        String answer;
+        try {
+            new org.broadinstitute.hellbender.tools.walkers.varianteval.VariantEval()
+                    .instanceMain(all.toArray(new String[0]));
+            answer = ReferenceQueryDump.escape(Files.readString(output, StandardCharsets.ISO_8859_1));
+        } catch (final Exception e) {
+            answer = "E:" + e.getClass().getName() + ":" + ReferenceQueryDump.escape(
+                    String.valueOf(e.getMessage()).replace(directory.toString(), "<dir>"));
+        }
+        System.out.println("v\t" + line + "\t" + answer);
     }
 
     static void several(final Path input, final String... arguments) throws Exception {
@@ -433,7 +552,7 @@ public class JexlVariantsDump {
         String answer;
         try {
             tool.instanceMain(all.toArray(new String[0]));
-            answer = select ? kept(output) : filtered(output, kind.equals("g"));
+            answer = select ? kept(output) : filtered(output, kind.endsWith("g"));
         } catch (final Exception e) {
             answer = "E:" + e.getClass().getName() + ":" + ReferenceQueryDump.escape(String.valueOf(e.getMessage()));
         }

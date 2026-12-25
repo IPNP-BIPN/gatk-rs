@@ -57,6 +57,9 @@ through its codecs' rules, with these gaps, none of them silent:
   exit 0 in GATK 4.7.0.0 and exit 3 in the port. Pileup `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
   a `PortLimitation`, since GATK prints it as `htsjdk.tribble.bed.FullBEDFeature@6b14e7fb`, a number
   that changes from run to run.
+- A BCF given to VariantEval's `--eval` or `--comparison` counts for nothing: the report is all zeros and
+  exit 0. That is GATK's answer, whose BCF records do not say which file they are from; the port gives
+  the same report and warns on standard error. Give the file as a VCF.
 - A line its codec refuses ends the run wherever it is in GroundTruthScorer's `--features-file`, which
   is read whole. GATK reads it by the index, so by its source it would not meet a line its queries
   stay short of; no run of GATK was made on such a file.

@@ -509,6 +509,8 @@ pub struct Arguments {
     /// `--reference-window-padding`, by which the walker widens each group's reference window.
     pub reference_window_padding: i32,
     pub eval_names: Vec<String>,
+    /// `getSource()` of each eval's records: its input's name.
+    pub eval_sources: Vec<String>,
     /// `comps`: the provided comps' names, then `dbsnp` when given.
     pub comp_names: Vec<String>,
     /// Indices into `comp_names` of the comps that are known.
@@ -562,7 +564,12 @@ struct SiteContext<'a> {
     comps_here: Vec<Vec<&'a VariantContext>>,
     reference_start_bases: Vec<u8>,
     tandem_context: Option<Vec<u8>>,
+    /// Which eval input the record looked at came from: with `--merge-evals`, any of them.
+    eval_input: std::cell::Cell<usize>,
 }
+
+/// The records of each stratification level, with the eval input each came from.
+type Bindings = Vec<(String, Vec<(usize, VariantContext)>)>;
 
 impl Stratifier {
     #[allow(clippy::too_many_arguments)]
@@ -715,7 +722,8 @@ impl Stratifier {
                 let mut states = vec![s("none")];
                 for select in &arguments.selects {
                     if let Some(eval) = eval {
-                        if jexl_matches(eval, select)? {
+                        let source = arguments.eval_sources.get(site.eval_input.get());
+                        if jexl_matches(eval, source.map(String::as_str), select)? {
                             states.push(State::Str(select.name.clone()));
                         }
                     }
@@ -1123,9 +1131,13 @@ fn bases_are_repeated(long: &[u8], short: &[u8], reference: &[u8], matches: usiz
 }
 
 /// `VariantContextUtils.match(eval, exp)` with the default treatment of a missing value: false.
-fn jexl_matches(vc: &VariantContext, select: &SelectExpression) -> Result<bool, EvalError> {
+fn jexl_matches(
+    vc: &VariantContext,
+    source: Option<&str>,
+    select: &SelectExpression,
+) -> Result<bool, EvalError> {
     use crate::jexl_match::{matches, Names, Refusal};
-    let names = Names::new(vc, None);
+    let names = Names::new(vc, None).from_source(source);
     matches(&select.expression, &names, false, false).map_err(|refusal| {
         let (class, message) = match refusal {
             Refusal::Thrown { class, message } => (class, message),
@@ -2770,6 +2782,9 @@ impl crate::multi_variant::Located for Driving {
 pub enum Source {
     Eval(usize),
     Comp(usize),
+    /// A record whose codec gave it no source, a BCF's: `drivingVariantSourceMap` has no input for
+    /// it, so it counts for none.
+    Unbound,
 }
 
 pub struct Engine {
@@ -2974,19 +2989,16 @@ impl Engine {
     }
 
     /// `bindVariantContexts` for the evals: per track, per sample, the subset records.
-    fn bind_evals<'a>(
-        &self,
-        by_input: &'a [Vec<&'a VariantContext>],
-    ) -> Vec<Vec<(String, Vec<VariantContext>)>> {
-        let mut bindings: Vec<Vec<(String, Vec<VariantContext>)>> = Vec::new();
+    fn bind_evals<'a>(&self, by_input: &'a [Vec<&'a VariantContext>]) -> Vec<Bindings> {
+        let mut bindings: Vec<Bindings> = Vec::new();
         for (track, records) in by_input.iter().enumerate() {
-            let mut mapping: Vec<(String, Vec<VariantContext>)> = Vec::new();
+            let mut mapping: Bindings = Vec::new();
             let mut add = |sample: &str, vc: VariantContext| match mapping
                 .iter_mut()
                 .find(|(name, _)| name == sample)
             {
-                Some((_, list)) => list.push(vc),
-                None => mapping.push((sample.to_string(), vec![vc])),
+                Some((_, list)) => list.push((track, vc)),
+                None => mapping.push((sample.to_string(), vec![(track, vc)])),
             };
             for vc in records {
                 let sub = if vc.genotypes.is_empty() {
@@ -3053,6 +3065,7 @@ impl Engine {
             match driving.source {
                 Source::Eval(index) => eval_inputs[index].push(&driving.record),
                 Source::Comp(index) => comp_inputs[index].push(&driving.record),
+                Source::Unbound => {}
             }
         }
         let any_eval = eval_inputs.iter().any(|list| !list.is_empty());
@@ -3081,6 +3094,7 @@ impl Engine {
             reference_start_bases: bases(start + 1),
             tandem_context: Some(bases(start + 50)),
             comps_here: comp_inputs.clone(),
+            eval_input: Default::default(),
         };
         let eval_bindings = if any_eval {
             self.bind_evals(&eval_inputs)
@@ -3101,13 +3115,18 @@ impl Engine {
                 self.sample_names_for_stratification.clone()
             };
             for level in &levels {
-                let by_sample: Vec<Option<&VariantContext>> =
+                let by_sample: Vec<Option<&(usize, VariantContext)>> =
                     match eval_set.iter().find(|(name, _)| name == level) {
                         Some((_, list)) => list.iter().map(Some).collect(),
                         None => vec![None],
                     };
-                let present: Vec<&VariantContext> = by_sample.iter().flatten().copied().collect();
+                let present: Vec<&VariantContext> =
+                    by_sample.iter().flatten().map(|(_, vc)| vc).collect();
                 for eval in by_sample {
+                    let eval = eval.map(|(input, vc)| {
+                        site.eval_input.set(*input);
+                        vc
+                    });
                     // The bases are read before the null check, so a level with no eval here dies.
                     let annotated = match (&mut self.ancestral, eval) {
                         (None, _) => None,

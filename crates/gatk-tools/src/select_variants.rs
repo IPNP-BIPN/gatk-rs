@@ -1187,7 +1187,7 @@ fn passes_jexl_filters(names: &Names, arguments: &FilterArguments) -> Result<boo
             message: error.message,
         })?;
         for genotype in genotypes {
-            if matches(true, expression, &Names::new(names.vc(), Some(genotype)))? {
+            if matches(true, expression, &names.of_genotype(genotype))? {
                 return Ok(true);
             }
         }
