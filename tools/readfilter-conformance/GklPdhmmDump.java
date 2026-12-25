@@ -141,6 +141,45 @@ public class GklPdhmmDump {
             likelihoods("batches", level, 2, 1, longReads, longHaps);
         }
 
+        // A batch's status is its last failure's, and the first batch that fails ends the call: an
+        // unknown base (o) and a likelihood over one (f) in the same batch, then in two. The last
+        // read is the serial code's at the vector levels.
+        final Random other = new Random(20261226L);
+        for (final int[] failing : new int[][]{{3, 20}, {20, 3}, {3, 38}, {38, 3}, {39, 3}}) {
+            final List<ReadDataHolder> some = new ArrayList<>(longReads);
+            final ReadDataHolder unknown = read(other, source, 200, 10, 45);
+            for (int j = 0; j < 200; j += 3) {
+                unknown.readBases[j] = '*';
+            }
+            some.set(failing[0], unknown);
+            final ReadDataHolder over = read(other, source, 200, 60, 60);
+            java.util.Arrays.fill(over.readBases, (byte) 'N');
+            java.util.Arrays.fill(over.overallGCP, (byte) 1);
+            java.util.Arrays.fill(over.insertionGOP, (byte) 0);
+            java.util.Arrays.fill(over.deletionGOP, (byte) 0);
+            some.set(failing[1], over);
+            final String name = "failing-o" + failing[0] + "-f" + failing[1];
+            print(name, some, longHaps);
+            for (final String level : levels) {
+                likelihoods(name, level, 1, 1, some, longHaps);
+            }
+        }
+        // A gap quality below zero, and a haplotype so long that a megabyte does not hold one pair.
+        final List<ReadDataHolder> negative = List.of(read(other, source, 30, 10, 45));
+        negative.get(0).insertionGOP[7] = -1;
+        final List<HaplotypeDataHolder> endlessHap = List.of(new HaplotypeDataHolder());
+        endlessHap.get(0).haplotypeBases = "A".repeat(530_000).getBytes();
+        endlessHap.get(0).haplotypePDBases = new byte[530_000];
+        print("negative-quality", negative, longHaps.subList(1, 2));
+        print("no-room", longReads.subList(0, 1), endlessHap);
+        for (final String level : levels) {
+            // No caller gives a negative quality, whose refusal the vector levels may drop.
+            if (level.equals("SCALAR")) {
+                likelihoods("negative-quality", level, 1024, 1, negative, longHaps.subList(1, 2));
+            }
+            likelihoods("no-room", level, 1, 1, longReads.subList(0, 1), endlessHap);
+        }
+
         // Under a possible SNP the vector code takes any byte but C, G and T, in either case, for A.
         final List<ReadDataHolder> odd = new ArrayList<>();
         for (int i = 0; i < 8; i++) {

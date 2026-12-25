@@ -307,3 +307,29 @@ pub fn log10(x: f64) -> f64 {
     let z = y * LOG10_2LO + IVLN10 * log(m);
     z + y * LOG10_2HI
 }
+
+#[cfg(test)]
+mod tests {
+    use super::log10;
+
+    /// A subnormal is scaled before its exponent is read. The bits are `x86-validation.yml`'s to
+    /// check; here, that the scaling is undone.
+    #[test]
+    fn a_subnormal_has_its_own_logarithm() {
+        for x in [
+            5e-324,
+            1e-320,
+            2.2e-308,
+            f64::MIN_POSITIVE,
+            3e-308,
+            0.5,
+            7e300,
+        ] {
+            let (ours, theirs) = (log10(x), x.log10());
+            assert!(
+                (ours - theirs).abs() < 1e-12,
+                "log10({x}): {ours}, {theirs}"
+            );
+        }
+    }
+}

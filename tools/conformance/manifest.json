@@ -8001,7 +8001,7 @@
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 181,
+      "expect_rows": 458,
       "expect_contains": [
         "lkerror\todd-bases\tSCALAR",
         "error\tmemory-zero\tjava.lang.IllegalArgumentException:maxMemoryInMB must be a positive integer.",
