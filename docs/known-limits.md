@@ -31,7 +31,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
-| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter |
+| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowFeatureMapper's GVCF writer; CpxVariantInterpreter |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
 | JavaScript | Nashorn JavaScript in FilterVcf |
 | optional programs | R draws every plot (docs/plots.md); MUMmer 4 aligns for CompareReferences `--base-comparison FULL_ALIGNMENT` (section 2). Without them the run says what to install |

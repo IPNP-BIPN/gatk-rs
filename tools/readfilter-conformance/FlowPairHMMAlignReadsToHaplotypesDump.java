@@ -6,7 +6,7 @@
  * measures: what it measures is the two output formats, and above all what the concise one makes
  * of the reference haplotype.
  *
- * Ten behaviours this is built to catch.
+ * Eleven behaviours this is built to catch.
  *
  *   - THE EXPANDED FORMAT IS ONE COLUMN PER HAPLOTYPE, headed by the FASTA's own names in the
  *     FASTA's own order, and one row per read;
@@ -27,6 +27,8 @@
  *     difference and not an equality;
  *   - EVERY SCORE IS PRINTED WITH THREE DECIMALS, and an infinity prints as `Infinity` rather
  *     than as a number;
+ *   - FlowBasedHMM READS THE CALLERS' PCR MODEL AND GAP PENALTIES and refuses a flow order cycle
+ *     other than four, which FlowBased takes;
  *   - AND AN ENGINE THE TOOL DOES NOT HAVE IS A BARE RuntimeException naming the two it does.
  *
  * Output:
@@ -157,6 +159,30 @@ public class FlowPairHMMAlignReadsToHaplotypesDump {
         run(dir, "concise-tied", bam, tiedPath,
                 List.of("--concise-output-format", "true", "--ref-haplotype", "hap_ref"));
         run(dir, "expanded-tied", bam, tiedPath, List.of());
+
+        // FlowBasedHMM's own arguments, no read at all, and the flow order cycle it refuses. The
+        // tool holds the engine's arguments in a STATIC field, so one JVM's next run starts from
+        // this one's: the default run is above, and the second names every one the first changed.
+        run(dir, "hmm-no-pcr-model", bam, fastaPath, List.of("-E", "FlowBasedHMM",
+                "--pcr-indel-model", "NONE", "--pair-hmm-gap-continuation-penalty", "5",
+                "--flow-hmm-engine-flat-insertion-penatly", "30",
+                "--flow-hmm-engine-flat-deletion-penatly", "35"));
+        run(dir, "hmm-hostile", bam, fastaPath, List.of("-E", "FlowBasedHMM",
+                "--pcr-indel-model", "HOSTILE", "--pair-hmm-gap-continuation-penalty", "10",
+                "--flow-hmm-engine-flat-insertion-penatly", "45",
+                "--flow-hmm-engine-flat-deletion-penatly", "45",
+                "--flow-hmm-engine-min-indel-adjust", "20"));
+        final Path empty = dir.resolve("empty.bam").toAbsolutePath();
+        new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(readHeader(), true, empty).close();
+        run(dir, "hmm-no-reads", empty, fastaPath, List.of("-E", "FlowBasedHMM"));
+        run(dir, "hmm-cycle", bam, fastaPath,
+                List.of("-E", "FlowBasedHMM", "--flow-order-cycle-length", "8"));
+
+        // A haplotype no allele may hold, refused before the engine is looked at.
+        final String refused = ">hap_iupac\nATGCR\n";
+        final Path refusedPath = write(dir, "refused.fasta", refused);
+        System.out.printf("fasta\trefused=%s%n", ReferenceQueryDump.escape(refused));
+        run(dir, "refused-haplotype", bam, refusedPath, List.of("-E", "PairHMM"));
     }
 
     /**

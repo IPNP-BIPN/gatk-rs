@@ -203,12 +203,7 @@ impl FlowLikelihoodEngine {
         let mut scored_haplotypes = Vec::with_capacity(haplotypes.len());
         for haplotype in haplotypes {
             let bases = haplotype.bases();
-            let flow = FlowHaplotype::new(&bases, &flow_order).ok_or_else(|| {
-                FlowEngineError::Thrown(
-                    "org.broadinstitute.hellbender.exceptions.GATKException",
-                    "baseArrayToKey".to_string(),
-                )
-            })?;
+            let flow = flow_haplotype(&bases, &flow_order)?;
             let location = haplotype.genome_location();
             scored_haplotypes.push(ScoredHaplotype {
                 flow,
@@ -506,6 +501,19 @@ pub struct FlowHmmEngine {
 const FLOW_SIZE: usize = 4;
 
 impl FlowHmmEngine {
+    /// The engine whose [`sample_matrix`](Self::sample_matrix) alone is asked: its scores are
+    /// neither normalized nor filtered, so the arguments of those two steps go unread.
+    pub fn unnormalized(arguments: FlowHmmArguments) -> FlowHmmEngine {
+        FlowHmmEngine {
+            arguments,
+            log10_global_read_mismapping_rate: 0.0,
+            expected_error_rate_per_base: 0.0,
+            dynamic_disqualification: false,
+            read_disqualification_scale: 0.0,
+            filter_poorly_modeled: false,
+        }
+    }
+
     /// The constructor's check: the HMM steps four flows at a time.
     pub fn check(&self) -> Result<(), FlowEngineError> {
         let cycle = self.arguments.flow.flow_order_cycle_length;
@@ -594,7 +602,8 @@ impl FlowHmmEngine {
         )
     }
 
-    fn sample_matrix(
+    /// `computeReadLikelihoods(likelihoods, hdr)`: the scores of `reads`, haplotype first.
+    pub fn sample_matrix(
         &self,
         haplotypes: &[Haplotype],
         header: &SamHeader,
@@ -661,14 +670,7 @@ impl FlowHmmEngine {
         }
         let scored: Vec<FlowHaplotype> = haplotypes
             .iter()
-            .map(|h| {
-                FlowHaplotype::new(&h.bases(), &flow_order).ok_or_else(|| {
-                    FlowEngineError::Thrown(
-                        "org.broadinstitute.hellbender.exceptions.GATKException",
-                        "baseArrayToKey".to_string(),
-                    )
-                })
-            })
+            .map(|h| flow_haplotype(&h.bases(), &flow_order))
             .collect::<Result<_, _>>()?;
         let mut values = vec![vec![0.0; processed.len()]; haplotypes.len()];
         for (r, (read, ins, del, gcp)) in processed.iter().enumerate() {
@@ -684,6 +686,19 @@ impl FlowHmmEngine {
         }
         Ok(values)
     }
+}
+
+/// `new FlowBasedHaplotype`, or its key's period guard.
+pub fn flow_haplotype(bases: &[u8], flow_order: &str) -> Result<FlowHaplotype, FlowEngineError> {
+    FlowHaplotype::new(bases, flow_order).ok_or_else(|| {
+        FlowEngineError::Thrown(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            format!(
+                "baseArrayToKey periodGuard tripped, on {}, flowOrder: {flow_order} This probably indicates the presence of a base (value) in the sequence that is not included in the provided flow order",
+                String::from_utf8_lossy(bases)
+            ),
+        )
+    })
 }
 
 /// `FlowBasedKeyCodec.baseArrayToKeySpace`: each flow's smallest value over the bases it reads,

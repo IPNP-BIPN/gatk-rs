@@ -6623,8 +6623,9 @@
         "each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch, a",
         "copy with three substitutions, one with a three-base deletion and one shorter than any read;",
         "haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names the",
-        "first, the second, or nothing in the file. --aligner PairHMM is the engine refusal; FlowBasedHMM is",
-        "not ported and left out. The PairHMM engine's own paths are held. --dragstr-params-path and",
+        "first, the second, or nothing in the file. --aligner PairHMM is the engine refusal.",
+        "--pcr-indel-model, the gap continuation penalty and --flow-hmm-engine-* are FlowBasedHMM's alone;",
+        "a cycle length other than four, which it refuses, is measured by the suite. --dragstr-params-path and",
         "--pair-hmm-results-file are absent, given or (the parameters) a file that does not exist: this tool",
         "builds its aligner itself and reads neither, so every value answers the same.",
         "--read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
@@ -6665,7 +6666,30 @@
       ],
       "--aligner": [
         "FlowBased",
+        "FlowBasedHMM",
         "PairHMM"
+      ],
+      "--pcr-indel-model": [
+        "CONSERVATIVE",
+        "NONE",
+        "HOSTILE",
+        "AGGRESSIVE"
+      ],
+      "--pair-hmm-gap-continuation-penalty": [
+        "10",
+        "5"
+      ],
+      "--flow-hmm-engine-min-indel-adjust": [
+        "6",
+        "20"
+      ],
+      "--flow-hmm-engine-flat-insertion-penatly": [
+        "45",
+        "30"
+      ],
+      "--flow-hmm-engine-flat-deletion-penatly": [
+        "45",
+        "35"
       ],
       "--flow-fill-empty-bins-value": [
         "0.001",

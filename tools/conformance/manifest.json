@@ -6295,7 +6295,7 @@
         {
           "dump": "FlowPairHMMAlignReadsToHaplotypesDump",
           "golden": "crates/gatk-tools/tests/data/flow_pairhmm_align_reads_to_haplotypes.txt.gz",
-          "why": "Twelve runs over one BAM of five reads and three haplotype FASTAs: the reference first and last, two haplotypes equally far from one read, both engines, no reference haplotype, a reference the FASTA does not name, and an engine the tool does not have."
+          "why": "Seventeen runs over one BAM of five reads and three haplotype FASTAs: the reference first and last, two haplotypes equally far from one read, both engines, no reference haplotype, a reference the FASTA does not name, and an engine the tool does not have; FlowBasedHMM's own arguments, no read, a flow order cycle it refuses and a haplotype no allele may hold."
         }
       ]
     },

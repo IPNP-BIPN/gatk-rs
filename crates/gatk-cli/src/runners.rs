@@ -15279,8 +15279,10 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
 ///
 /// Each buffer takes its flow order and maximal class from its FIRST read's group and applies
 /// them to all of its reads, which is the engine's own shortcut ("all reads belong to the same
-/// sample"). An empty final buffer takes the first usable flow order of the header instead. The
-/// `FlowBasedHMM` engine is not ported.
+/// sample"). An empty final buffer takes the first usable flow order of the header instead.
+///
+/// `--aligner` picks the engine. The tool also declares the callers' `--likelihood-calculation-engine`
+/// and `--dragstr-params-path`, and reads neither.
 pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
     use gatk_tools::flow_based_read::{read_group_info, FlowRead};
     use gatk_tools::flow_pairhmm_align_reads_to_haplotypes as align;
@@ -15335,22 +15337,32 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
             is_reference: *is_reference,
         })
         .collect();
-    match scalar(parser, "aligner").as_deref() {
-        None | Some("FlowBased") => {}
-        Some("FlowBasedHMM") => return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "the FlowBasedHMM engine is not ported. This message is the port's own and not GATK's."
-                .to_string(),
-        )),
+    // `new Haplotype`, before the engine is chosen: it refuses bases no allele may hold.
+    let alleles = (records_kept.iter())
+        .map(|(bases, is_reference)| gatk_engine::haplotype::Haplotype::new(bases, *is_reference))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            Thrown::non_user("java.lang.IllegalArgumentException", error.to_string())
+        })?;
+    let mut flow = flow_arguments(parser);
+    flow.keep_boundary_flows = true;
+    let hmm = match scalar(parser, "aligner").as_deref() {
+        None | Some("FlowBased") => None,
+        Some("FlowBasedHMM") => {
+            let mut arguments =
+                flow_hmm_engine_arguments(parser, haplotype_caller::pcr_model(parser), None);
+            arguments.flow.flow = flow.clone();
+            let engine = gatk_tools::flow_likelihood_engine::FlowHmmEngine::unnormalized(arguments);
+            engine.check().map_err(flow_engine_refusal)?;
+            Some(engine)
+        }
         Some(_) => {
             return Err(Thrown::non_user(
                 "java.lang.RuntimeException",
                 align::UNKNOWN_ENGINE_MESSAGE.to_string(),
             ))
         }
-    }
-    let mut flow = flow_arguments(parser);
-    flow.keep_boundary_flows = true;
+    };
     let optimized = flag(parser, "flow-likelihood-optimized-comp");
     let cycle = number_or(parser, "flow-order-cycle-length", 4).max(0) as usize;
     let cycle_order = |order: &str| -> Result<String, Thrown> {
@@ -15374,7 +15386,28 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
             buffer.map_err(reads_traversal_error)
         })
     });
+    let row = |read: &BamRecord, scores: &[f64]| -> String {
+        let mut row = if concise {
+            align::concise_row(&read.read_name, &align::concise(&haplotypes, scores))
+        } else {
+            align::expanded_row(&read.read_name, scores)
+        };
+        row.push('\n');
+        row
+    };
     let score = |reads: Vec<BamRecord>| -> Result<String, Thrown> {
+        if let Some(engine) = &hmm {
+            let matrix =
+                (engine.sample_matrix(&alleles, &header, &reads)).map_err(flow_engine_refusal)?;
+            return Ok((reads.iter().enumerate())
+                .map(|(r, read)| {
+                    row(
+                        read,
+                        &matrix.iter().map(|scores| scores[r]).collect::<Vec<_>>(),
+                    )
+                })
+                .collect());
+        }
         let (flow_order, max_class) = match reads.first() {
             Some(first) => {
                 let info = read_group_info(first, &header).map_err(flow_refusal)?;
@@ -15426,12 +15459,7 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
                 .map(|haplotype| scorer.score(haplotype, 0..haplotype.key.len()))
                 .collect();
             likely = scorer.likely;
-            rows += &if concise {
-                align::concise_row(&read.read_name, &align::concise(&haplotypes, &scores))
-            } else {
-                align::expanded_row(&read.read_name, &scores)
-            };
-            rows.push('\n');
+            rows += &row(read, &scores);
         }
         Ok(rows)
     };
@@ -16104,10 +16132,16 @@ pub(crate) fn flow_hmm_arguments(
     pcr_error_model: gatk_engine::pair_hmm_likelihood_engine::PcrErrorModel,
     dragstr_params: Option<gatk_engine::dragstr::DragstrParams>,
 ) -> Option<gatk_tools::flow_likelihood_engine::FlowHmmArguments> {
-    if scalar(parser, "likelihood-calculation-engine").as_deref() != Some("FlowBasedHMM") {
-        return None;
-    }
-    Some(gatk_tools::flow_likelihood_engine::FlowHmmArguments {
+    (scalar(parser, "likelihood-calculation-engine").as_deref() == Some("FlowBasedHMM"))
+        .then(|| flow_hmm_engine_arguments(parser, pcr_error_model, dragstr_params))
+}
+
+fn flow_hmm_engine_arguments(
+    parser: &Parser,
+    pcr_error_model: gatk_engine::pair_hmm_likelihood_engine::PcrErrorModel,
+    dragstr_params: Option<gatk_engine::dragstr::DragstrParams>,
+) -> gatk_tools::flow_likelihood_engine::FlowHmmArguments {
+    gatk_tools::flow_likelihood_engine::FlowHmmArguments {
         flow: gatk_tools::flow_likelihood_engine::FlowEngineArguments {
             flow: flow_arguments(parser),
             flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4).max(0)
@@ -16123,7 +16157,7 @@ pub(crate) fn flow_hmm_arguments(
         flat_insertion_penalty: number_or(parser, "flow-hmm-engine-flat-insertion-penatly", 45)
             as u8,
         flat_deletion_penalty: number_or(parser, "flow-hmm-engine-flat-deletion-penatly", 45) as u8,
-    })
+    }
 }
 
 /// The flow matrix arguments every flow-capable caller honours: what shapes a read's matrix, and
@@ -16706,6 +16740,16 @@ fn flow_refusal(refusal: gatk_tools::flow_based_read::FlowReadError) -> Thrown {
         )
     } else {
         Thrown::non_user(refusal.class, refusal.message)
+    }
+}
+
+/// The flow engines' refusals: GATK's own, or a likelihood matrix the port could not build.
+fn flow_engine_refusal(refusal: gatk_tools::flow_likelihood_engine::FlowEngineError) -> Thrown {
+    use gatk_tools::flow_likelihood_engine::FlowEngineError;
+    match refusal {
+        FlowEngineError::Read(refusal) => flow_refusal(refusal),
+        FlowEngineError::Thrown(class, message) => Thrown::non_user(class, message),
+        FlowEngineError::Likelihoods(message) => Thrown::non_user(PORT_FAILURE, message),
     }
 }
 
