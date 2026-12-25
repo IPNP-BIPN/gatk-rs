@@ -30815,17 +30815,19 @@ impl<'p> SvClusterWalker<'p> {
 
     /// `SVClusterWalker.apply` up to `applyRecord`: the conversion, and `--fast-mode`'s carriers.
     ///
-    /// A record the traversal owns gives its genotypes up rather than copying them: it is a
-    /// streamed run's, whose refusals are never shown.
+    /// A record the traversal owns gives its genotypes up rather than copying them, and keeps the
+    /// file's text of them, which a refusal prints.
     fn member(
         &self,
         record: &mut std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>,
     ) -> Result<gatk_tools::sv_collapser::Member, Thrown> {
+        // Before `create` decodes them.
+        let text = matches!(record, std::borrow::Cow::Owned(_)).then(|| record.genotypes.clone());
         let call = gatk_tools::sv_call_record::create(record, &self.sequences)
             .map_err(|_| self.wrapped(record, false))?;
         let mut genotypes: Vec<htsjdk_vcf::variant::Genotype> = match record {
             std::borrow::Cow::Owned(owned) => {
-                std::mem::replace(&mut owned.genotypes, Vec::new().into()).into_vec()
+                std::mem::replace(&mut owned.genotypes, text.unwrap_or_default()).into_vec()
             }
             std::borrow::Cow::Borrowed(borrowed) => borrowed.genotypes.iter().cloned().collect(),
         };
