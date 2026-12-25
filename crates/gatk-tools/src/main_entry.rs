@@ -199,6 +199,8 @@ impl Thrown {
     pub fn status(&self) -> i32 {
         if self.is_uncaught() {
             1
+        } else if self.exception == "java.lang.OutOfMemoryError" {
+            OUT_OF_MEMORY_EXIT_VALUE
         } else {
             exit_status(self.failure)
         }

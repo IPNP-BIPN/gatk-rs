@@ -25,6 +25,7 @@ fn sam<T>(message: impl Into<String>) -> Result<T, JavaException> {
 }
 
 /// A line of a `.fai`.
+#[derive(Clone)]
 pub struct Entry {
     pub contig: String,
     pub size: i64,
@@ -130,6 +131,11 @@ pub fn subsequence(
     each: &mut dyn FnMut(&[u8]),
 ) -> Result<(), JavaException> {
     let (length, bases, bytes) = (stop - start + 1, entry.bases_per_line, entry.bytes_per_line);
+    // The longest array the JVM makes is two short of the longest an int counts.
+    if (i64::from(i32::MAX - 1)..=i64::from(i32::MAX)).contains(&length) {
+        let what = "Requested array size exceeds VM limit";
+        return Err(refused("java.lang.OutOfMemoryError", what));
+    }
     if bases == 0 || (bytes == 0 && length > 0) {
         return Err(refused("java.lang.ArithmeticException", "/ by zero"));
     }

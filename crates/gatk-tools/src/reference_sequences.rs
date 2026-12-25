@@ -124,6 +124,11 @@ impl ReferenceSequences {
         let mut stream = BgzfReader::new(open()?);
         let mut names = Vec::new();
         for (at, entry) in entries.iter().enumerate() {
+            // `(int) entry.getSize()`.
+            let entry = &Entry {
+                size: i64::from(entry.size as i32),
+                ..entry.clone()
+            };
             let unloaded = || {
                 format!(
                     "Unable to load {}(1, {}) from {}",
@@ -183,6 +188,11 @@ impl ReferenceSequences {
                     message: thrown.message,
                 })
             };
+            if entry.size < 0 {
+                let end = entry.size;
+                let what = format!("Malformed query; start point 1 lies after end point {end}");
+                return Err(Thrown::non_user(SAM_EXCEPTION, what));
+            }
             fasta_index::subsequence(entry, 1, entry.size, &mut read, &mut |bases| {
                 each(at, bases)
             })?;

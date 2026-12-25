@@ -66,7 +66,8 @@ impl Code {
     }
 }
 
-/// What igzip inflates into before it hands anything over: a refusal further on is never met.
+/// What igzip inflates into before it hands anything over: once it has more, a refusal further on is
+/// never met.
 const WINDOW: usize = 1 << 16;
 
 /// How many bytes igzip makes of `deflated`, up to its end or the stream's, or its words for a refusal.
@@ -79,7 +80,7 @@ pub fn walk(deflated: &[u8]) -> Result<usize, &'static str> {
     loop {
         let last = bits.take(1);
         match block(&mut bits, &mut written) {
-            Ok(()) if last == Some(0) && written < WINDOW => {}
+            Ok(()) if last == Some(0) && written <= WINDOW => {}
             Ok(()) | Err(None) => return Ok(written),
             Err(Some(words)) => return Err(words),
         }
@@ -97,7 +98,7 @@ fn block(bits: &mut Bits<'_>, written: &mut usize) -> Step<()> {
             let left = bits.bytes.len().saturating_sub(bits.at / 8);
             bits.at += 8 * length;
             *written += length.min(left);
-            return if length > left { Err(None) } else { Ok(()) };
+            return Ok(());
         }
         Some(1) => {
             let lengths = [(144, 8), (112, 9), (24, 7), (8, 8)];
@@ -109,7 +110,7 @@ fn block(bits: &mut Bits<'_>, written: &mut usize) -> Step<()> {
         None => return Err(None),
     };
     let (literals, distances) = (literals.ok_or(Some(BLOCK))?, distances.ok_or(Some(BLOCK))?);
-    while *written < WINDOW {
+    while *written <= WINDOW {
         let symbol = literals.next(bits)?;
         let length = match symbol {
             0..=255 => {
@@ -189,6 +190,8 @@ mod tests {
         assert_eq!(walk(&[0b111]), Err(BLOCK));
         // A stored block whose length does not match its check.
         assert_eq!(walk(&[1, 5, 0, 5, 0]), Err(BLOCK));
+        // A stored block cut after two of its five bytes.
+        assert_eq!(walk(&[1, 5, 0, 0xfa, 0xff, 1, 2]), Ok(2));
         // Fixed codes: 3 bases back before anything was written, then a length code of none.
         let bits = |text: &str| -> Vec<u8> {
             let bits: Vec<u8> = text

@@ -1056,6 +1056,12 @@ const KNOWN: &[(&str, &str, &str)] = &[
     ),
     (
         "bgzf: pathseq_kmers.txt.gz:",
+        "htsjdk-rs Ok(65536), noodles Err(\"invalid data\")",
+        "blocks that go on past the 65536 bytes they declare, on purpose (`window1` and on): \
+         htsjdk-bgzf stops at what is declared, as GATK does",
+    ),
+    (
+        "bgzf: pathseq_kmers.txt.gz:",
         "htsjdk-rs Err(IncorrectHeaderSize), noodles Ok(39)",
         "a file cut nine bytes into a block's header on purpose (`bgzf-cut`): noodles takes that \
          for the end of the file, and GATK, whose answer the golden holds, refuses it as \
