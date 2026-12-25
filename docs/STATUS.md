@@ -240,7 +240,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `FlagStat` | reporting-walker | oracle-backed | counting-walkers, read-inputs | 2 | t=2, 21/21 rows (100%) | 0.003 / 0.067 |
 | `FlagStatSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 20/20 rows (100%) | not measured |
 | `FlowFeatureMapper` | flow-based | oracle-backed | flow-feature-mapper | 1 | t=2, 26/26 rows (100%), **on an older array** | 0.003 / 0.061 |
-| `FlowPairHMMAlignReadsToHaplotypes` | flow-based | oracle-backed | flow-pairhmm-align-reads-to-haplotypes | 1 | t=2, 38/38 rows (100%) | 0.258 / 2.834 |
+| `FlowPairHMMAlignReadsToHaplotypes` | flow-based | oracle-backed | flow-pairhmm-align-reads-to-haplotypes | 1 | t=2, 38/38 rows (100%), **on an older array** | 0.258 / 2.834 |
 | `FuncotateSegments` | variant-walker | oracle-backed | funcotate-segments | 1 | t=2, 25/25 rows (100%), **on an older array** | 0.002 / 0.054 |
 | `Funcotator` | variant-walker | oracle-backed | funcotator | 1 | t=2, 32/32 rows (100%), **on an older array** | 0.003 / 0.059 |
 | `FuncotatorDataSourceDownloader` | variant-walker | oracle-backed | funcotator-data-source-downloader | 1 | t=2, 18/18 rows (100%) | not measured |
