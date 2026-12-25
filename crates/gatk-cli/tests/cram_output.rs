@@ -209,6 +209,49 @@ fn every_file_is_the_one_the_reference_wrote() {
         }
     }
     split_cram_refuses_a_damaged_block();
+    a_padded_header_is_read();
+}
+
+/// samtools leaves zeros after the header's block, inside its container, and htsjdk reads the first
+/// block alone. A damaged first block is refused all the same.
+fn a_padded_header_is_read() {
+    let mut cram = std::fs::read("cram-output/cram/out.cram").expect("the CRAM");
+    let container = htsjdk_cram::container::ContainerHeader::read(&cram[26..], 3).expect("one");
+    let blocks = 26 + container.byte_length;
+    let end = blocks + container.blocks_byte_size as usize;
+    let padded = (container.blocks_byte_size + 1000).to_le_bytes();
+    cram[26..30].copy_from_slice(&padded);
+    let mut crc = flate2::Crc::new();
+    crc.update(&cram[26..blocks - 4]);
+    cram[blocks - 4..blocks].copy_from_slice(&crc.sum().to_le_bytes());
+    cram.splice(end..end, [0; 1000]);
+    let run = |tool: &str, input: &str, output: &str| {
+        let mut args = vec![tool, "-I", input, "-O", output];
+        if tool != "SplitCRAM" {
+            args.extend(["-R", "fixtures/reference.fasta"]);
+        }
+        gatk_cli::run(&args.into_iter().map(String::from).collect::<Vec<_>>())
+    };
+    std::fs::write("padded.cram", &cram).expect("a padded CRAM");
+    for (tool, output) in [
+        ("SplitCRAM", "padded_%04d.cram"),
+        ("PrintReads", "padded.bam"),
+        ("PrintReadsSpark", "padded_spark.bam"),
+    ] {
+        let run = run(tool, "padded.cram", output);
+        assert_eq!(run.status, 0, "{tool}: {}", run.stderr);
+    }
+    cram[end - 5] ^= 1;
+    std::fs::write("damaged_header.cram", cram).expect("a damaged CRAM");
+    for tool in ["SplitCRAM", "PrintReads"] {
+        let run = run(tool, "damaged_header.cram", "refused_%04d.bam");
+        assert_eq!(run.status, 3, "{tool}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("Block CRC32 mismatch"),
+            "{}",
+            run.stderr
+        );
+    }
 }
 
 /// `SplitCRAM` copies the blocks without inflating them, and still refuses one that its checksum is

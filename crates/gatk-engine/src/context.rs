@@ -241,6 +241,17 @@ impl ReferenceContext {
         Ok(self.cached.clone().unwrap_or_default())
     }
 
+    /// [`Self::bases`] for a walk whose contexts mostly move forward: a slice of the reference
+    /// read ahead, see [`ReferenceFileSource::query_windowed`].
+    pub fn bases_ahead(&self, source: &mut ReferenceFileSource) -> Result<Vec<u8>, ContextError> {
+        match &self.window {
+            Some(window) if self.backed => {
+                Ok(source.query_windowed(&window.contig, window.start, window.end)?)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// `getBases(window)`: an arbitrary window, trimmed, and **not** cached.
     pub fn bases_of(
         &self,

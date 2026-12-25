@@ -542,23 +542,16 @@ pub struct Classified {
     complex: Vec<FineTuned>,
 }
 
-/// `SvDiscoverFromLocalAssemblyContigAlignmentsSpark.preprocess`.
+/// `SvDiscoverFromLocalAssemblyContigAlignmentsSpark.preprocess`, the reads being in `partitions`.
 pub fn preprocess(
     records: &[BamRecord],
     header: &SamHeader,
     canonical: &[String],
+    partitions: usize,
 ) -> Result<Classified, Failed> {
-    let by_name = append_only_group(
-        records
-            .iter()
-            .filter(|record| record.flags & 0x100 == 0)
-            .map(|record| (record.read_name.clone(), record))
-            .collect(),
-        |name: &String| string_hash_code(name),
-    );
-    let mut parsed = Vec::with_capacity(by_name.len());
-    for (_, reads) in &by_name {
-        parsed.push(parse_contig(reads, header, false)?);
+    let mut parsed = Vec::new();
+    for (_, reads) in alignments_by_name(records, partitions) {
+        parsed.push(parse_contig(&reads, header, false)?);
     }
     let mut classified = Classified {
         unknown: Vec::new(),
@@ -2351,6 +2344,7 @@ pub fn pair_iteration_adjacencies(
     records: &[BamRecord],
     header: &SamHeader,
     canonical: &[String],
+    partitions: usize,
 ) -> Result<Adjacencies, Failed> {
     let relevant: Vec<&String> = calls
         .iter()
@@ -2362,7 +2356,7 @@ pub fn pair_iteration_adjacencies(
         .filter(|record| relevant.contains(&&record.read_name))
         .cloned()
         .collect();
-    let classified = preprocess(&chosen, header, canonical)?;
+    let classified = preprocess(&chosen, header, canonical, partitions)?;
     let contigs: Vec<&Contig> = classified
         .complex
         .iter()

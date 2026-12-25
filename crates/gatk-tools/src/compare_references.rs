@@ -33,6 +33,8 @@
 //! with a row per lie. `ALWAYS_RECALCULATE` ignores what the dictionary says.
 
 use gatk_engine::java_hash::{hash_map_order, string_hash_code};
+use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::variant::VariantContext;
 use std::collections::BTreeSet;
 
 /// `ReferenceSequenceTable.MISSING_ENTRY_DISPLAY_STRING`.
@@ -386,10 +388,9 @@ pub fn write_by_sequence_name(
     out
 }
 
-/// `runFindSNPS`'s selection: each name `queryBySequenceName` finds under exactly two MD5s, with
-/// its length. Two rows of different lengths are skipped (the reference logs and moves on).
-pub fn snp_candidates(table: &Table, references: &[Reference]) -> Vec<(String, i64)> {
-    let mut candidates = Vec::new();
+/// Each name `queryBySequenceName` finds under exactly two MD5s, with those two rows.
+fn mismatching<'a>(table: &'a Table, references: &[Reference]) -> Vec<(String, [&'a Row; 2])> {
+    let mut found = Vec::new();
     for name in sequence_names(references) {
         let rows: Vec<&Row> = table
             .rows
@@ -400,13 +401,157 @@ pub fn snp_candidates(table: &Table, references: &[Reference]) -> Vec<(String, i
                     .any(|cell| cell.as_deref() == Some(name.as_str()))
             })
             .collect();
-        if let [first, second] = rows.as_slice() {
-            if first.length == second.length {
-                candidates.push((name, first.length));
-            }
+        if let [first, second] = rows[..] {
+            found.push((name, [first, second]));
         }
     }
-    candidates
+    found
+}
+
+/// `runFindSNPS`'s selection: the mismatching names, with their length. Two rows of different
+/// lengths are skipped (the reference logs and moves on).
+pub fn snp_candidates(table: &Table, references: &[Reference]) -> Vec<(String, i64)> {
+    mismatching(table, references)
+        .into_iter()
+        .filter(|(_, [first, second])| first.length == second.length)
+        .map(|(name, [first, _])| (name, first.length))
+        .collect()
+}
+
+/// `runFullAlignment`'s selection: the mismatching names, whatever their lengths.
+pub fn alignment_candidates(table: &Table, references: &[Reference]) -> Vec<String> {
+    mismatching(table, references)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Why `convertSnpsFileToVCF` stopped: the Java exception and its message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SnpsError {
+    pub java_class: &'static str,
+    pub message: String,
+}
+
+fn illegal_argument(message: String) -> SnpsError {
+    SnpsError {
+        java_class: "java.lang.IllegalArgumentException",
+        message,
+    }
+}
+
+/// An indel being joined from consecutive rows of the table, `MummerIndel`.
+struct Indel {
+    contig: String,
+    start: i64,
+    reference: String,
+    alternate: String,
+    insertion: bool,
+}
+
+impl Indel {
+    fn record(&self) -> Result<VariantContext, SnpsError> {
+        record(&self.contig, self.start, &self.reference, &self.alternate)
+    }
+}
+
+fn record(
+    contig: &str,
+    start: i64,
+    reference: &str,
+    alt: &str,
+) -> Result<VariantContext, SnpsError> {
+    let allele = |bases: &str, is_ref| {
+        Allele::from_str(bases, is_ref).map_err(|error| illegal_argument(error.to_string()))
+    };
+    let alleles = vec![allele(reference, true)?, allele(alt, false)?];
+    Ok(VariantContext::new(contig, start, alleles))
+}
+
+/// `convertSnpsFileToVCF`: the rows of `show-snps -rlTH`, one a base, as records. Rows of an
+/// insertion share a position and those of a deletion follow each other; both are joined into one
+/// record with the reference's base before it, from `base(contig, position)`. The records made
+/// before a failure come with it, since the reference has written them.
+///
+/// GATK's own arithmetic is kept: `show-snps` gives an insertion the position of the base BEFORE
+/// it, GATK takes the base before that one, and the record sits one base too far left. Joining looks
+/// at the position alone, so the rows of two contigs can meet in one record.
+pub fn snps_to_records(
+    table: &str,
+    mut base: impl FnMut(&str, i64) -> Result<String, SnpsError>,
+) -> (Vec<VariantContext>, Option<SnpsError>) {
+    let mut records = Vec::new();
+    let failure = joined_rows(table, &mut base, &mut records).err();
+    (records, failure)
+}
+
+fn joined_rows(
+    table: &str,
+    base: &mut impl FnMut(&str, i64) -> Result<String, SnpsError>,
+    records: &mut Vec<VariantContext>,
+) -> Result<(), SnpsError> {
+    let mut open: Option<Indel> = None;
+    let mut previous = -1;
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [position, reference, alt, contig] = [0, 1, 2, 12].map(|at| fields.get(at).copied());
+        let (Some(position), Some(reference), Some(alt), Some(contig)) =
+            (position, reference, alt, contig)
+        else {
+            return Err(SnpsError {
+                java_class: "java.lang.ArrayIndexOutOfBoundsException",
+                message: format!("Index 12 out of bounds for length {}", fields.len()),
+            });
+        };
+        let position: i64 = position.parse().map_err(|_| SnpsError {
+            java_class: "org.broadinstitute.hellbender.exceptions.UserException",
+            message: "Expected integer position, but found non-integer value.".to_string(),
+        })?;
+        let insertion = reference == "." && alt != ".";
+        if !insertion && (reference == "." || alt != ".") {
+            if let Some(indel) = open.take() {
+                records.push(indel.record()?);
+            }
+            records.push(record(contig, position, reference, alt)?);
+        } else {
+            let next = if insertion { previous } else { previous + 1 };
+            match &mut open {
+                Some(indel) if indel.insertion == insertion && position == next => {
+                    let grown = if insertion {
+                        &mut indel.alternate
+                    } else {
+                        &mut indel.reference
+                    };
+                    grown.push_str(if insertion { alt } else { reference });
+                }
+                _ => {
+                    if let Some(indel) = open.take() {
+                        records.push(indel.record()?);
+                    }
+                    let start = position - 1;
+                    if start < 1 {
+                        return Err(illegal_argument(format!(
+                            "Invalid interval. Contig:{contig} start:{start} end:{start}"
+                        )));
+                    }
+                    let padding = base(contig, start)?;
+                    let bases = |more: &str| format!("{padding}{more}");
+                    open = Some(Indel {
+                        contig: contig.to_string(),
+                        start,
+                        reference: bases(if insertion { "" } else { reference }),
+                        alternate: bases(if insertion { alt } else { "" }),
+                        insertion,
+                    });
+                }
+            }
+        }
+        previous = position;
+    }
+    if let Some(indel) = open {
+        records.push(indel.record()?);
+    }
+    Ok(())
 }
 
 /// `FindSNPsOnlyTableWriter`: one row per base that differs, at its 1-based position, each base
@@ -449,16 +594,16 @@ pub fn sequence_names(references: &[Reference]) -> Vec<String> {
     names
 }
 
-/// `ReferenceUtils.calculateMD5`: every base upper-cased, and the digest printed as a
+/// `ReferenceUtils.calculateMD5` of a sequence read in `pieces`: every base upper-cased, and the digest printed as a
 /// `BigInteger` left-padded to thirty-two characters rather than as fixed-width hex.
 ///
 /// The two agree on every digest whose leading bytes are non-zero and differ on the rest, which is
 /// why the padding is written out rather than left to a formatter.
-pub fn calculate_md5(bases: &[u8]) -> String {
+pub fn calculate_md5<E>(pieces: impl Iterator<Item = Result<Vec<u8>, E>>) -> Result<String, E> {
     use md5::Digest;
     let mut digest = md5::Md5::new();
-    for base in bases {
-        digest.update([base.to_ascii_uppercase()]);
+    for piece in pieces {
+        digest.update(piece?.to_ascii_uppercase());
     }
     let bytes = digest.finalize();
     let hash = bytes
@@ -466,5 +611,5 @@ pub fn calculate_md5(bases: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let trimmed = hash.trim_start_matches('0');
-    format!("{:0>32}", trimmed)
+    Ok(format!("{:0>32}", trimmed))
 }

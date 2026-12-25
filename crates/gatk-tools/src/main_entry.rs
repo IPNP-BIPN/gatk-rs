@@ -31,6 +31,36 @@ pub const BANNER: &str = "******************************************************
 /// The prefix `handleUserException` hands the decorator.
 pub const USER_ERROR_PREFIX: &str = "A USER ERROR has occurred: ";
 
+/// What htsjdk's `VCFEncoder` throws at a record it cannot write: the class and the message.
+pub fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> (&'static str, String) {
+    use htsjdk_vcf::encoder::EncodeError;
+    match error {
+        EncodeError::MissingFromHeader {
+            key,
+            field,
+            contig,
+            start,
+        } => (
+            "java.lang.IllegalStateException",
+            format!(
+                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
+                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
+                 by default."
+            ),
+        ),
+        EncodeError::UnavailableGenotype(_) => (
+            "java.lang.IllegalStateException",
+            "GTs cannot be missing for some samples if they are available for others in the record"
+                .to_string(),
+        ),
+        EncodeError::AlleleNotInVariant(allele) => (
+            "java.lang.RuntimeException",
+            format!("Allele {allele} is not an allele in the variant context"),
+        ),
+        EncodeError::Genotypes(error) => (error.class, error.message),
+    }
+}
+
 /// Which stream a path writes its usage to, which is the difference between asking for help and
 /// being refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,9 +192,22 @@ impl Thrown {
         is_user_exception(self.failure)
     }
 
+    /// An `Error` other than running out of memory is no `Exception`: `mainEntry` catches neither, so
+    /// the JVM's own handler prints it and exits 1.
+    fn is_uncaught(&self) -> bool {
+        self.failure == Failure::Other
+            && self.exception.starts_with("java.lang.")
+            && self.exception.ends_with("Error")
+            && self.exception != "java.lang.OutOfMemoryError"
+    }
+
     /// The status `mainEntry` exits with.
     pub fn status(&self) -> i32 {
-        exit_status(self.failure)
+        if self.is_uncaught() {
+            1
+        } else {
+            exit_status(self.failure)
+        }
     }
 
     /// What the handler writes to stderr, which is not the same text for the two of them.
@@ -172,7 +215,52 @@ impl Thrown {
         if self.is_user() {
             user_exception_report(self.message.as_deref().unwrap_or_default())
         } else {
-            non_user_exception_report(self.exception, self.message.as_deref())
+            let report = non_user_exception_report(self.exception, self.message.as_deref());
+            if self.is_uncaught() {
+                format!("Exception in thread \"main\" {report}")
+            } else {
+                report
+            }
+        }
+    }
+}
+
+/// A column the table does not have is `DataLine`'s own refusal, anything else a `BadInput`, whose
+/// constructor puts `Bad input: ` in front of the message.
+impl From<gatk_engine::tsv_table::TableError> for Thrown {
+    fn from(error: gatk_engine::tsv_table::TableError) -> Self {
+        let (exception, message) = (error.java_class(), error.message());
+        match error {
+            gatk_engine::tsv_table::TableError::NoSuchColumn(_) => {
+                Self::non_user(exception, message)
+            }
+            _ => Self {
+                failure: Failure::User,
+                exception,
+                message: Some(format!("Bad input: {message}")),
+            },
+        }
+    }
+}
+
+impl From<gatk_engine::concordance_walker::UnknownContig> for Thrown {
+    fn from(error: gatk_engine::concordance_walker::UnknownContig) -> Self {
+        Self::non_user(error.java_class(), error.message())
+    }
+}
+
+impl From<crate::sequence_dictionary::DictionaryRefusal> for Thrown {
+    fn from(refusal: crate::sequence_dictionary::DictionaryRefusal) -> Self {
+        let (exception, message) = (refusal.java_class(), refusal.message());
+        match refusal {
+            crate::sequence_dictionary::DictionaryRefusal::Undetected { .. } => {
+                Self::non_user(exception, message)
+            }
+            _ => Self {
+                failure: Failure::User,
+                exception,
+                message: Some(message),
+            },
         }
     }
 }

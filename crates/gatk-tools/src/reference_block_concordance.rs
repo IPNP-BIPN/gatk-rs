@@ -28,12 +28,16 @@
 //! variant site is dropped from both sides. A multi-sample file passes that filter on its first
 //! sample and is refused afterwards, by the length extraction.
 
+use gatk_engine::concordance_walker::ConcordanceRecord;
 use htsjdk_metrics::file::{Histogram, MetricsFile};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// One reference block, as far as this tool reads one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
-    pub contig: String,
+    /// Shared by the blocks of a contig, which a GVCF has millions of.
+    pub contig: Rc<str>,
     pub start: i32,
     /// `getEnd()`, which the `END` attribute sets.
     pub end: i32,
@@ -41,6 +45,8 @@ pub struct Block {
     pub gq: i32,
     /// Whether the record's genotype 0 is hom-ref, which is the only filter the tool has.
     pub is_hom_ref: bool,
+    /// `isFiltered()`, which only the walk asks for.
+    pub filtered: bool,
     /// How many genotypes the record carries, which the length extraction refuses unless it is 1.
     pub genotypes: usize,
     /// The record as `toStringDecodeGenotypes` renders it, which the refusal quotes.
@@ -51,6 +57,18 @@ impl Block {
     /// `getLengthOnReference()`.
     pub fn length(&self) -> i32 {
         self.end - self.start + 1
+    }
+}
+
+impl ConcordanceRecord for Block {
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.start
+    }
+    fn is_filtered(&self) -> bool {
+        self.filtered
     }
 }
 
@@ -74,41 +92,24 @@ impl MultiSample {
     }
 }
 
-/// A histogram keyed by a string, which is what the tool builds: counts in insertion order, sorted
-/// as strings when it is written.
+/// A histogram keyed by a `Pair` of integers, which the file names by [`pair_key`].
 #[derive(Debug, Clone, Default)]
-pub struct StringHistogram {
-    bins: Vec<(String, f64)>,
-    /// Where each key's bin is, so an increment is a lookup rather than a scan of every bin.
-    index: std::collections::HashMap<String, usize>,
+pub struct PairHistogram {
+    bins: HashMap<(i32, i32), f64>,
 }
 
-impl StringHistogram {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn increment(&mut self, key: &str) {
-        self.increment_by(key, 1.0);
-    }
-
-    pub fn increment_by(&mut self, key: &str, amount: f64) {
-        match self.index.get(key) {
-            Some(&at) => self.bins[at].1 += amount,
-            None => {
-                self.index.insert(key.to_string(), self.bins.len());
-                self.bins.push((key.to_string(), amount));
-            }
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.bins.is_empty()
+impl PairHistogram {
+    pub fn increment_by(&mut self, pair: (i32, i32), amount: f64) {
+        *self.bins.entry(pair).or_insert(0.0) += amount;
     }
 
     /// The bins as the metrics file writes them: sorted by the key AS A STRING.
     pub fn sorted(&self) -> Vec<(String, f64)> {
-        let mut sorted = self.bins.clone();
+        let mut sorted: Vec<(String, f64)> = self
+            .bins
+            .iter()
+            .map(|((first, second), count)| (pair_key(*first, *second), *count))
+            .collect();
         sorted.sort_by(|left, right| left.0.cmp(&right.0));
         sorted
     }
@@ -119,80 +120,71 @@ pub fn pair_key(first: i32, second: i32) -> String {
     format!("{first},{second}")
 }
 
-/// The three histograms one run produces.
+/// The three histograms one run produces, and the block each side holds.
 #[derive(Debug, Clone, Default)]
 pub struct Histograms {
-    pub truth_blocks: StringHistogram,
-    pub eval_blocks: StringHistogram,
-    pub confidence_concordance: StringHistogram,
+    pub truth_blocks: PairHistogram,
+    pub eval_blocks: PairHistogram,
+    pub confidence_concordance: PairHistogram,
+    current_truth: Option<Block>,
+    current_eval: Option<Block>,
 }
 
-/// `apply` over every step of the walk.
-///
-/// `steps` are the walker's own, as `(truth index, eval index)`; the two slices hold the blocks
-/// that survived the hom-ref filter, in file order.
-pub fn accumulate(
-    truth: &[Block],
-    eval: &[Block],
-    steps: &[(Option<usize>, Option<usize>)],
-) -> Result<Histograms, MultiSample> {
-    let mut histograms = Histograms::default();
-    let mut current_truth: Option<&Block> = None;
-    let mut current_eval: Option<&Block> = None;
-
-    for (truth_index, eval_index) in steps {
+impl Histograms {
+    /// `apply` over one step of the walk: the blocks it carries, each having passed the hom-ref
+    /// filter.
+    pub fn apply(&mut self, truth: Option<Block>, eval: Option<Block>) -> Result<(), MultiSample> {
         // The step's own span, which is whichever side it carries: both sides of a step are at the
         // same locus, so either one answers.
-        let step = match (truth_index, eval_index) {
-            (Some(index), _) => &truth[*index],
-            (None, Some(index)) => &eval[*index],
-            (None, None) => continue,
+        let from_truth = truth.is_some();
+        if let Some(block) = truth {
+            self.truth_blocks.increment_by(key_of(&block)?, 1.0);
+            self.current_truth = Some(block);
+        }
+        if let Some(block) = eval {
+            self.eval_blocks.increment_by(key_of(&block)?, 1.0);
+            self.current_eval = Some(block);
+        }
+        let step = if from_truth {
+            &self.current_truth
+        } else {
+            &self.current_eval
         };
-
-        if let Some(index) = truth_index {
-            let block = &truth[*index];
-            histograms.truth_blocks.increment(&key_of(block)?);
-            current_truth = Some(block);
-        }
-        if let Some(index) = eval_index {
-            let block = &eval[*index];
-            histograms.eval_blocks.increment(&key_of(block)?);
-            current_eval = Some(block);
-        }
 
         // `!currentTruthVariantContext.overlaps(truthVersusEval)`, which drops a held block as soon
         // as the walk has passed it.
-        if let Some(block) = current_truth {
-            if !overlaps(block, step) {
-                current_truth = None;
-            }
+        let held = |block: &Option<Block>| match (block, step) {
+            (Some(block), Some(step)) => overlaps(block, step),
+            _ => false,
+        };
+        let (truth_held, eval_held) = (held(&self.current_truth), held(&self.current_eval));
+        if !truth_held {
+            self.current_truth = None;
         }
-        if let Some(block) = current_eval {
-            if !overlaps(block, step) {
-                current_eval = None;
-            }
+        if !eval_held {
+            self.current_eval = None;
         }
 
-        if let (Some(held_truth), Some(held_eval)) = (current_truth, current_eval) {
-            if overlaps(held_truth, held_eval) {
-                let bases = intersection_length(held_truth, held_eval);
-                histograms
-                    .confidence_concordance
-                    .increment_by(&pair_key(held_truth.gq, held_eval.gq), f64::from(bases));
+        if let (Some(truth), Some(eval)) = (&self.current_truth, &self.current_eval) {
+            if overlaps(truth, eval) {
+                self.confidence_concordance.increment_by(
+                    (truth.gq, eval.gq),
+                    f64::from(intersection_length(truth, eval)),
+                );
             }
         }
+        Ok(())
     }
-    Ok(histograms)
 }
 
 /// `extractLengthAndGQ`, which refuses anything but a single sample.
-fn key_of(block: &Block) -> Result<String, MultiSample> {
+fn key_of(block: &Block) -> Result<(i32, i32), MultiSample> {
     if block.genotypes != 1 {
         return Err(MultiSample {
             rendered: block.rendered.clone(),
         });
     }
-    Ok(pair_key(block.length(), block.gq))
+    Ok((block.length(), block.gq))
 }
 
 fn overlaps(left: &Block, right: &Block) -> bool {
@@ -207,7 +199,7 @@ fn intersection_length(left: &Block, right: &Block) -> i32 {
 /// One of the three metrics files, which carry a histogram and no metric rows.
 ///
 /// `headers` are the two the engine adds, which the golden masks.
-pub fn write_histogram(histogram: &StringHistogram, headers: &[String]) -> String {
+pub fn write_histogram(histogram: &PairHistogram, headers: &[String]) -> String {
     let mut file = MetricsFile::new();
     for header in headers {
         file.add_header(header);

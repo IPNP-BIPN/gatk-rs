@@ -19,7 +19,7 @@
 //! a read *is*.
 
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
+use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::java_exception::throw;
 use crate::read_pileup::MAX_SAM_QUAL_SCORE;
@@ -164,6 +164,36 @@ pub fn mapping_quality(read: &BamRecord) -> u8 {
 /// `RG` is `rg_absent` passes `HasReadGroupReadFilter` on a header that has never heard of it.
 /// The conformance corpus now carries exactly that record, and the reference keeps it.
 pub fn has_read_group(read: &BamRecord) -> bool {
+    read_group(read, |_| ()).is_some()
+}
+
+/// `f` of `SAMRecordToGATKReadAdapter.getReadGroup`, or `None` for a read that names none. Java casts
+/// the attribute to a string, and throws where it is anything else.
+pub fn read_group<T>(read: &BamRecord, f: impl FnOnce(&str) -> T) -> Option<T> {
+    let tag = Tag::new(b"RG");
     // Asked of the block itself: iterating would parse every tag of every read.
-    read.tags.contains(Tag::new(b"RG"))
+    let group = read.tags.with_str(tag, |id| id.map(f));
+    group.or_else(|| read.tags.get(tag).map(|value| not_a_string(value)))
+}
+
+#[cold]
+fn not_a_string(value: &TagValue) -> ! {
+    let class = match value {
+        TagValue::Char(_) => "java.lang.Character",
+        TagValue::Int(value) if i32::try_from(*value).is_ok() => "java.lang.Integer",
+        TagValue::Int(_) => "java.lang.Long",
+        TagValue::Float(_) => "java.lang.Float",
+        TagValue::Str(_) => "java.lang.String",
+        TagValue::ByteArray { .. } => "[B",
+        TagValue::ShortArray { .. } => "[S",
+        TagValue::IntArray { .. } => "[I",
+        TagValue::FloatArray(_) => "[F",
+    };
+    throw(
+        "java.lang.ClassCastException",
+        format!(
+            "class {class} cannot be cast to class java.lang.String ({class} and java.lang.String \
+             are in module java.base of loader 'bootstrap')"
+        ),
+    )
 }

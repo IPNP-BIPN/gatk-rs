@@ -21,7 +21,7 @@
 //!    element, so a position covered only by `N`s or only by adaptor bases is skipped in silence.
 //!    Emitting empty loci is a different class's job, and not this one's.
 
-use crate::alignment_state::AlignmentStateMachine;
+use crate::alignment_state::{AlignmentStateMachine, MalformedRead};
 use crate::pileup::PileupElement;
 use crate::read_pileup::ReadPileup;
 use crate::read_states::{ReadStateError, ReadStateManager};
@@ -60,6 +60,133 @@ pub fn adaptor_of(read: &BamRecord) -> Option<(i32, bool)> {
         return None;
     }
     Some((boundary, crate::read::is_reverse_strand(read)))
+}
+
+/// The elements [`Contexts`] piles up of one read at the loci from `first` to `last`, deletions in
+/// and `N`s out, each with its locus.
+///
+/// With reads in the order of their starts and no downsampler, a pileup is one element of each read
+/// over the locus, in that order. So what a tool only adds up over its pileups is the same, to the
+/// last bit, added up one read after the other: no pileup is made, and no state advanced per read
+/// and locus.
+pub fn elements_of<'a>(
+    read: &'a BamRecord,
+    window: (i32, i32),
+    mut each: impl FnMut(i32, PileupElement<'a>),
+) -> Result<(), MalformedRead> {
+    pieces_of(read, window, |piece| match piece {
+        Piece::Run(run) => (0..run.bases.len()).for_each(|at| {
+            let (locus, element) = run.element(at);
+            each(locus, element);
+        }),
+        Piece::One(locus, element) => each(locus, element),
+    })
+}
+
+/// The bases strictly inside one aligned element of a read's cigar, or some of them.
+///
+/// None of them is before, after or next to an insertion, a deletion or a clip. What a tool makes of
+/// each hangs on the base, its quality and the reference, so it can go over the three side by side.
+pub struct Run<'a> {
+    /// The locus of the first.
+    pub locus: i32,
+    pub bases: &'a [u8],
+    pub quals: &'a [u8],
+    pub first: PileupElement<'a>,
+}
+
+impl<'a> Run<'a> {
+    /// The element of its base `at`, with its locus.
+    pub fn element(&self, at: usize) -> (i32, PileupElement<'a>) {
+        let (at, first) = (at as i32, &self.first);
+        let element = PileupElement::new(
+            first.read,
+            first.offset + at,
+            first.current_cigar_element,
+            first.current_cigar_offset,
+            first.offset_in_current_cigar + at,
+        );
+        (self.locus + at, element)
+    }
+}
+
+/// Some of a read's elements: many alike, or one with its locus.
+pub enum Piece<'a> {
+    Run(Run<'a>),
+    One(i32, PileupElement<'a>),
+}
+
+/// [`elements_of`], those of a [`Run`] handed over together.
+pub fn pieces_of<'a>(
+    read: &'a BamRecord,
+    (first, last): (i32, i32),
+    mut each: impl FnMut(Piece<'a>),
+) -> Result<(), MalformedRead> {
+    if read.alignment_start > last {
+        return Ok(());
+    }
+    let (from, to) = match adaptor_of(read) {
+        Some((boundary, true)) => (first.max(boundary.saturating_add(1)), last),
+        Some((boundary, false)) => (first, last.min(boundary.saturating_sub(1))),
+        None => (first, last),
+    };
+    // The locus the next cigar element starts at, and the offset of the read's base before it.
+    let (mut locus, mut offset) = (read.alignment_start, -1);
+    for (index, &element) in read.cigar.elements.iter().enumerate() {
+        let length = element.length as i32;
+        let on_read = element.op.consumes_read_bases();
+        let on_genome = element.op.consumes_reference_bases();
+        if element.op == Op::D && length > 0 && offset < 0 {
+            return Err(MalformedRead::StartsWithDeletion);
+        }
+        if on_genome && element.op != Op::N {
+            // Past the bases of a read shorter than its cigar there is no element.
+            let held = if on_read {
+                length.min(read.read_bases.len() as i32 - offset - 1)
+            } else {
+                length
+            };
+            let end = held.min(to.saturating_sub(locus).saturating_add(1));
+            let start = from.saturating_sub(locus).max(0);
+            let element = |at| {
+                // A deletion stays at the base before it.
+                let base = if on_read { offset + 1 + at } else { offset };
+                PileupElement::new(read, base, element, index as i32, at)
+            };
+            let (mut at, past) = (start, end.min(length - 1));
+            while at < end {
+                let inside = (offset + 1 + at) as usize..(offset + 1 + past) as usize;
+                match read.base_qualities.get(inside.clone()) {
+                    Some(quals) if on_read && 0 < at && at < past => {
+                        each(Piece::Run(Run {
+                            locus: locus + at,
+                            bases: &read.read_bases[inside],
+                            quals,
+                            first: element(at),
+                        }));
+                        at = past;
+                    }
+                    // Also of a read without its qualities, for whoever asks for one.
+                    _ => {
+                        each(Piece::One(locus + at, element(at)));
+                        at += 1;
+                    }
+                }
+            }
+        }
+        if on_read {
+            offset += length;
+        }
+        if on_genome {
+            locus += length;
+        }
+    }
+    // The state machine finds this as it steps off the read's last locus.
+    let deletion_last = (read.cigar.elements.last()).is_some_and(|element| element.op == Op::D);
+    if deletion_last && locus - 1 <= last {
+        return Err(MalformedRead::EndsWithDeletion);
+    }
+    Ok(())
 }
 
 /// `AlignmentContext`: a locus and its pileup.
@@ -224,7 +351,7 @@ impl<'a, 'h> Contexts<'a, 'h> {
 
             // Critical, and the reference says so: the states advance only after the current
             // offsets and location have been read.
-            states.update_read_states()?;
+            states.update_read_states(header)?;
 
             if elements.is_empty() {
                 self.spare = elements;

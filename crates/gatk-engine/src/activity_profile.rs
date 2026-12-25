@@ -428,9 +428,10 @@ impl ActivityProfile {
         max_region_size: usize,
         force_conversion: bool,
     ) -> Option<usize> {
-        if !force_conversion
-            && self.states.len() < max_region_size + self.max_prob_propagation_distance() as usize
-        {
+        // `maxRegionSize + getMaxProbPropagationDistance()` is an `int`: a size next to the largest
+        // one wraps to below 0, and the profile is then cut at every locus.
+        let needed = (max_region_size as i32).wrapping_add(self.max_prob_propagation_distance());
+        if !force_conversion && (self.states.len() as i32) < needed {
             // Not enough profile yet for the probabilities near the end to be final.
             return None;
         }

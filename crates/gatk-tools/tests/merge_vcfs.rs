@@ -86,7 +86,8 @@ fn every_merged_file_matches_the_golden() {
         "comments",
         "empty-file",
     ] {
-        let ours = merge(&inputs(&text, label), &comments(label)).expect("a run the tool allows");
+        let ours =
+            merge(&inputs(&text, label), false, &comments(label)).expect("a run the tool allows");
         assert_eq!(ours, output(&text, label), "{label}");
         compared += 1;
     }
@@ -102,8 +103,8 @@ fn a_tie_is_written_the_same_way_whichever_order_the_files_came_in() {
         "the reference writes the same file both ways"
     );
     assert_eq!(
-        merge(&inputs(&text, "two-files"), &[]).expect("a run"),
-        merge(&inputs(&text, "reversed"), &[]).expect("a run"),
+        merge(&inputs(&text, "two-files"), false, &[]).expect("a run"),
+        merge(&inputs(&text, "reversed"), false, &[]).expect("a run"),
         "and so does the port"
     );
 }
@@ -118,7 +119,7 @@ fn the_five_refusals_carry_the_references_messages() {
         "different-samples",
         "no-contigs",
     ] {
-        let error = merge(&inputs(&text, label), &[]).expect_err("a refusal");
+        let error = merge(&inputs(&text, label), false, &[]).expect_err("a refusal");
         assert_eq!(
             format!("{}:{}", error.java_class(), error.message()),
             refusal(&text, label),

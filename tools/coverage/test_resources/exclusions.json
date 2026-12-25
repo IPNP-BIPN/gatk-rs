@@ -1,0 +1,4 @@
+{
+ "$comment": "Invocations of tools/coverage/test_resources/gatk.json that are not replayed, each with its reason. Only an invocation the reference itself gives no answer to on the CI runner belongs here; one the port refuses is replayed and counted as a divergence until it is fixed or justified.",
+ "invocations": {}
+}

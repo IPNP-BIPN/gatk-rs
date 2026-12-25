@@ -7,10 +7,11 @@
 //!
 //! # The locatable columns are found by name from a fixed list
 //!
-//! The config names twelve spellings of the contig column, sixteen of the start and sixteen of the
+//! The config names twelve spellings of the contig column, fourteen of the start and sixteen of the
 //! end, and `Position` (with `position`, `pos` and `POS`) is in BOTH the start list and the end
 //! list. A file whose only coordinate column is `Position` therefore parses as one-base regions,
-//! its start and its end being the same column.
+//! its start and its end being the same column. A file that has two of a list's names is read by the
+//! one the LIST has first, wherever the columns stand.
 //!
 //! # The output is always this format, whatever the input was
 //!
@@ -42,8 +43,8 @@ pub const CONTIG_COLUMNS: [&str; 12] = [
     "chr",
 ];
 
-/// `start_column`. `segment_start` appears twice in the config and is listed once here.
-pub const START_COLUMNS: [&str; 15] = [
+/// `start_column`, in which `segment_start` appears twice.
+pub const START_COLUMNS: [&str; 14] = [
     "START",
     "start",
     "Start",
@@ -57,7 +58,6 @@ pub const START_COLUMNS: [&str; 15] = [
     "position",
     "pos",
     "POS",
-    "segment_start",
     "segment_start",
 ];
 
@@ -113,8 +113,19 @@ pub struct AnnotatedIntervalCollection {
 /// What reading a collection refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollectionError {
-    /// No column of the input names a contig, a start or an end.
-    NoLocatableColumns,
+    /// No line of the input is a column line.
+    NoHeader,
+    /// `Collectors.toMap` over the columns: a name that is there twice, and its two places.
+    RepeatedColumn(String, usize, usize),
+    /// No column of the input is in this list of a contig's, a start's or an end's names.
+    NoLocatableColumns(&'static [&'static str]),
+    /// A line of tabs alone, which `String.split` leaves no field of, and the codec's count of the
+    /// lines it was given.
+    NoFields(usize),
+    /// A start or an end that is no int.
+    NotAnInt(String),
+    /// `new SimpleInterval` of a row's contig, start and end.
+    InvalidInterval(String, i32, i32),
     /// A column line with no rows under it: the annotations are read off record zero.
     NoRecords,
     /// `IntervalUtils.compareContigs`, reached by a sort over a contig the dictionary lacks.
@@ -124,9 +135,18 @@ pub enum CollectionError {
 impl CollectionError {
     pub fn java_class(&self) -> &'static str {
         match self {
-            CollectionError::NoLocatableColumns => {
+            CollectionError::NoHeader
+            | CollectionError::RepeatedColumn(..)
+            | CollectionError::NoLocatableColumns(_) => {
                 "htsjdk.tribble.TribbleException$MalformedFeatureFile"
             }
+            CollectionError::NoFields(_) => {
+                "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+            }
+            CollectionError::NotAnInt(_) => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile"
+            }
+            CollectionError::InvalidInterval(..) => "java.lang.IllegalArgumentException",
             CollectionError::NoRecords => "java.lang.IndexOutOfBoundsException",
             CollectionError::ContigNotInDictionary => "java.lang.IllegalArgumentException",
         }
@@ -141,87 +161,127 @@ impl CollectionError {
     /// The reader is given text rather than a path here, so the source is the caller's to supply;
     /// an empty one leaves the message without tribble's trailing clause.
     pub fn message_with_source(&self, source: &str) -> String {
-        match self {
-            CollectionError::NoLocatableColumns => {
-                let mut text = format!(
-                    "Unable to parse header with error: Bad input: Input did not contain any \
-                     headers from the list: {}",
-                    CONTIG_COLUMNS.join(",")
-                );
-                if !source.is_empty() {
-                    text.push_str(&format!(", for input source: {source}"));
-                }
-                text
+        let header = match self {
+            CollectionError::NoHeader => {
+                "Bad input: Given file is malformed - does not contain a header!".to_string()
             }
-            CollectionError::NoRecords => "Index 0 out of bounds for length 0".to_string(),
+            CollectionError::RepeatedColumn(name, first, second) => {
+                format!("Duplicate key {name} (attempted merging values {first} and {second})")
+            }
+            CollectionError::NoLocatableColumns(names) => format!(
+                "Bad input: Input did not contain any headers from the list: {}",
+                names.join(",")
+            ),
+            CollectionError::NoFields(line) => {
+                return format!(
+                    "Bad input: XSV file has a line with no delimiter at line number: {line}"
+                )
+            }
+            CollectionError::NotAnInt(text) => {
+                return format!(
+                    "Unknown file is malformed: Could not convert value (For input string: \
+                     \"{text}\") from input file into a number for Data Source: "
+                )
+            }
+            CollectionError::InvalidInterval(contig, start, end) => {
+                return format!("Invalid interval. Contig:{contig} start:{start} end:{end}")
+            }
+            CollectionError::NoRecords => return "Index 0 out of bounds for length 0".to_string(),
             CollectionError::ContigNotInDictionary => {
-                "Can't do comparison because Locatables' contigs not found in sequence dictionary"
+                return "Can't do comparison because Locatables' contigs not found in sequence \
+                        dictionary"
                     .to_string()
             }
-        }
+        };
+        let source = match source {
+            "" => String::new(),
+            source => format!(", for input source: {source}"),
+        };
+        format!("Unable to parse header with error: {header}{source}")
     }
 }
 
-/// The first column of `columns` that appears in `names`, which is how the codec picks each one.
-fn pick<'a>(columns: &[&str], names: &'a [String]) -> Option<&'a String> {
-    names.iter().find(|name| columns.contains(&name.as_str()))
+/// Where the column the codec picks from a list stands: the first name of the list that is there.
+fn pick(columns: &'static [&'static str], names: &[&str]) -> Result<usize, CollectionError> {
+    columns
+        .iter()
+        .find_map(|column| names.iter().position(|name| name == column))
+        .ok_or(CollectionError::NoLocatableColumns(columns))
+}
+
+/// `String.split("\t")`, which drops the empty fields a line ends with, and all of them where it
+/// has no other.
+fn split(line: &str) -> Vec<&str> {
+    match line.trim_end_matches('\t') {
+        "" if !line.is_empty() => Vec::new(),
+        kept => kept.split('\t').collect(),
+    }
 }
 
 /// Read a file. `text` is the whole file, lines and all.
 pub fn read(text: &str) -> Result<AnnotatedIntervalCollection, CollectionError> {
-    let mut header_lines = Vec::new();
-    let mut comments = Vec::new();
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        if line.starts_with('@') {
-            header_lines.push(line.to_string());
-        } else if let Some(comment) = line.strip_prefix('#') {
-            comments.push(comment.to_string());
-        } else {
-            rows.push(line);
+    // `determinePreambleLineStart`: a file has one marker, and it is a SAM header's only where the
+    // file starts as one.
+    let sam = text.starts_with("@HD\tVN:");
+    let marker = if sam { '@' } else { '#' };
+    let mut preamble = Vec::new();
+    let mut lines = text.lines();
+    let column_line = loop {
+        let line = lines.next().ok_or(CollectionError::NoHeader)?;
+        match line.strip_prefix(marker) {
+            Some(comment) => preamble.push(if sam { line } else { comment }.to_string()),
+            None => break line,
+        }
+    };
+    let header_length = preamble.len() + 1;
+    let (header_lines, comments) = if sam {
+        (preamble, Vec::new())
+    } else {
+        (Vec::new(), preamble)
+    };
+    let names = split(column_line);
+    for (at, name) in names.iter().enumerate() {
+        if let Some(first) = names[..at].iter().position(|earlier| earlier == name) {
+            return Err(CollectionError::RepeatedColumn(name.to_string(), first, at));
         }
     }
-    let Some(column_line) = rows.first() else {
-        return Err(CollectionError::NoLocatableColumns);
-    };
-    let names: Vec<String> = column_line.split('\t').map(str::to_string).collect();
-    let (Some(contig_column), Some(start_column), Some(end_column)) = (
-        pick(&CONTIG_COLUMNS, &names),
-        pick(&START_COLUMNS, &names),
-        pick(&END_COLUMNS, &names),
-    ) else {
-        return Err(CollectionError::NoLocatableColumns);
-    };
-    let (contig_column, start_column, end_column) = (
-        contig_column.clone(),
-        start_column.clone(),
-        end_column.clone(),
-    );
-    let mut records = Vec::new();
-    for row in &rows[1..] {
-        let fields: Vec<&str> = row.split('\t').collect();
-        let field = |wanted: &str| {
-            names
-                .iter()
-                .position(|name| name == wanted)
-                .and_then(|index| fields.get(index))
-                .copied()
-                .unwrap_or("")
-        };
-        let mut annotations = BTreeMap::new();
-        for (index, name) in names.iter().enumerate() {
-            if *name == contig_column || *name == start_column || *name == end_column {
-                continue;
-            }
-            annotations.insert(
-                name.clone(),
-                fields.get(index).copied().unwrap_or("").to_string(),
-            );
+    let contig_at = pick(&CONTIG_COLUMNS, &names)?;
+    let start_at = pick(&START_COLUMNS, &names)?;
+    let end_at = pick(&END_COLUMNS, &names)?;
+    let mut records: Vec<AnnotatedInterval> = Vec::new();
+    for (at, line) in lines.enumerate() {
+        if line.starts_with(marker) {
+            continue;
         }
+        let mut fields = split(line);
+        if fields.is_empty() {
+            // The codec is given the header twice, to read it and then as the file's first lines.
+            return Err(CollectionError::NoFields(2 * header_length + at + 1));
+        }
+        // Which is why it passes over the column line until it has read a record.
+        if records.is_empty() && fields == names {
+            continue;
+        }
+        fields.resize(names.len(), "");
+        let int = |at: usize| {
+            let refused = |_| CollectionError::NotAnInt(fields[at].to_string());
+            fields[at].parse::<i32>().map_err(refused)
+        };
+        let (contig, start, end) = (fields[contig_at].to_string(), int(start_at)?, int(end_at)?);
+        if start < 1 || end < start {
+            return Err(CollectionError::InvalidInterval(contig, start, end));
+        }
+        let annotations = names
+            .iter()
+            .zip(&fields)
+            .enumerate()
+            .filter(|(at, _)| ![contig_at, start_at, end_at].contains(at))
+            .map(|(_, (name, value))| (name.to_string(), value.to_string()))
+            .collect();
         records.push(AnnotatedInterval {
-            contig: field(&contig_column).to_string(),
-            start: field(&start_column).parse().unwrap_or(0),
-            end: field(&end_column).parse().unwrap_or(0),
+            contig,
+            start,
+            end,
             annotations,
         });
     }
@@ -235,9 +295,9 @@ pub fn read(text: &str) -> Result<AnnotatedIntervalCollection, CollectionError> 
         comments,
         annotations,
         records,
-        contig_column,
-        start_column,
-        end_column,
+        contig_column: names[contig_at].to_string(),
+        start_column: names[start_at].to_string(),
+        end_column: names[end_at].to_string(),
     })
 }
 

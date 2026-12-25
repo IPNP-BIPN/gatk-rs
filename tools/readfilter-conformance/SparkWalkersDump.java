@@ -179,10 +179,12 @@ public class SparkWalkersDump {
                 "collision");
         markingFixture(DIR.resolve("marking-scattered.bam"), SAMFileHeader.SortOrder.unsorted,
                 "scattered");
-        insertSizeFixture(DIR.resolve("pairs.bam"), SAMFileHeader.SortOrder.coordinate, false);
-        insertSizeFixture(DIR.resolve("pairs-away.bam"), SAMFileHeader.SortOrder.coordinate, true);
+        insertSizeFixture(DIR.resolve("pairs.bam"), SAMFileHeader.SortOrder.coordinate, false, PAIRS);
+        insertSizeFixture(DIR.resolve("pairs-away.bam"), SAMFileHeader.SortOrder.coordinate, true, PAIRS);
         insertSizeFixture(DIR.resolve("pairs-unsorted.bam"), SAMFileHeader.SortOrder.unsorted,
-                false);
+                false, PAIRS);
+        insertSizeFixture(DIR.resolve("pairs-meeting.bam"), SAMFileHeader.SortOrder.coordinate,
+                false, MEETING_PAIRS);
 
         kmerFixtures();
         callerFixtures();
@@ -206,7 +208,7 @@ public class SparkWalkersDump {
                 "revert.bad-map.tsv", "names.txt", "dup-a.bam", "dup-a.bai", "dup-marks.bam",
                 "dup-marks.bai", "dup-renamed.bam", "dup-uneven.bam", "dup-moved.bam",
                 "dup-no-group.bam", "dup-other-group.bam", "dup-fewer.bam", "pairs.bam",
-                "pairs.bai", "pairs-away.bam", "pairs-unsorted.bam", "marking.bam", "marking.bai",
+                "pairs.bai", "pairs-away.bam", "pairs-unsorted.bam", "pairs-meeting.bam", "marking.bam", "marking.bai",
                 "marking-queryname.bam", "marking-unsorted.bam", "marking-one-library.bam",
                 "marking-clean.bam", "marking-no-groups.bam", "marking-no-groups.bai", "marking-no-read-group.bam",
                 "marking-unknown-read-group.bam", "marking-three.bam", "marking-collision.bam",
@@ -309,6 +311,9 @@ public class SparkWalkersDump {
         }
         run("insert-size-away", null, insert, "-I", DIR.resolve("pairs-away.bam").toString(),
                 "-H", "unused.pdf", "-O", out("insert-size-away", "insert.metrics"));
+        run("insert-size-meeting", "insert.metrics", insert, "-I",
+                DIR.resolve("pairs-meeting.bam").toString(), "-H", "unused.pdf", "-M", "0.0",
+                "-O", out("insert-size-meeting", "insert.metrics"));
         run("insert-size-none-pass", "insert.metrics", insert, "-I", pairsBam, "-H", "unused.pdf",
                 "-M", "1.0", "-O", out("insert-size-none-pass", "insert.metrics"));
         run("insert-size-unsorted", null, insert, "-I", DIR.resolve("pairs-unsorted.bam").toString(),
@@ -1049,7 +1054,7 @@ public class SparkWalkersDump {
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(order == SAMFileHeader.SortOrder.coordinate)
-                .makeBAMWriter(header, presorted, bam.toFile())) {
+                .makeBAMWriter(header, presorted, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1121,13 +1126,37 @@ public class SparkWalkersDump {
             records.add(record);
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header, false, bam.toFile())) {
+                .makeBAMWriter(header, false, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
 
+    /** start, mate start, insert, first's flags beyond paired/first/proper, group, mate cigar. */
+    static final Object[][] PAIRS = {
+            {100, 190, 100, 0x20, "rg1", null}, {200, 300, 110, 0x20, "rg1", null},
+            {300, 390, 100, 0x20, "rg1", null}, {400, 510, 120, 0x20, "rg1", null},
+            {500, 620, 130, 0x20, "rg2", null}, {600, 690, 100, 0x20, "rg2", null},
+            {700, 5690, 5000, 0x20, "rg1", null}, {800, 910, 120, 0x420, "rg1", null},
+            {900, 1010, 120, 0x20, null, null},
+            // The reverse read first: RF, on either side of the forward mate.
+            {1100, 1050, -40, 0x10, "rg1", null}, {1200, 1140, -50, 0x10, "rg2", null},
+            // Both forward.
+            {1300, 1400, 110, 0, "rg1", null},
+    };
+
+    /**
+     * Pairs whose 5' ends meet or cross, the mate's end told by MC, by the insert size or by the
+     * read itself: FR where the two ends are one base, and where only MC knows how far the mate goes.
+     */
+    static final Object[][] MEETING_PAIRS = {
+            {1000, 1090, 100, 0x20, "rg1", "10M"}, {2091, 2100, -1, 0x10, "rg1", null},
+            {3100, 3091, 1, 0x20, "rg1", "10M"}, {4200, 4195, -15, 0x20, "rg1", "10M"},
+            {5200, 5195, -15, 0x20, "rg1", null}, {6195, 6200, 15, 0x10, "rg1", "10M"},
+            {7200, 7100, -110, 0x20, "rg1", "10M"},
+    };
+
     static void insertSizeFixture(final Path bam, final SAMFileHeader.SortOrder order,
-                                  final boolean away) {
+                                  final boolean away, final Object[][] pairs) {
         final SAMFileHeader header = new SAMFileHeader();
         final SAMSequenceDictionary dictionary = new SAMSequenceDictionary();
         dictionary.addSequence(new SAMSequenceRecord("chr1", 100000));
@@ -1142,18 +1171,6 @@ public class SparkWalkersDump {
         final SAMReadGroupRecord two = new SAMReadGroupRecord("rg2");
         two.setSample("sample1");
         header.addReadGroup(two);
-        // start, mate start, insert, first's flags beyond paired/first/proper, group.
-        final Object[][] pairs = {
-                {100, 190, 100, 0x20, "rg1"}, {200, 300, 110, 0x20, "rg1"},
-                {300, 390, 100, 0x20, "rg1"}, {400, 510, 120, 0x20, "rg1"},
-                {500, 620, 130, 0x20, "rg2"}, {600, 690, 100, 0x20, "rg2"},
-                {700, 5690, 5000, 0x20, "rg1"}, {800, 910, 120, 0x420, "rg1"},
-                {900, 1010, 120, 0x20, null},
-                // The reverse read first: RF, on either side of the forward mate.
-                {1100, 1050, -40, 0x10, "rg1"}, {1200, 1140, -50, 0x10, "rg2"},
-                // Both forward.
-                {1300, 1400, 110, 0, "rg1"},
-        };
         final List<SAMRecord> records = new ArrayList<>();
         for (int index = 0; index < pairs.length; index++) {
             final Object[] pair = pairs[index];
@@ -1181,6 +1198,7 @@ public class SparkWalkersDump {
                 if (pair[4] != null) {
                     record.setAttribute("RG", pair[4]);
                 }
+                record.setAttribute("MC", pair[5]);
                 records.add(record);
             }
         }
@@ -1204,7 +1222,7 @@ public class SparkWalkersDump {
                 .thenComparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(
                 order == SAMFileHeader.SortOrder.coordinate)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1244,7 +1262,7 @@ public class SparkWalkersDump {
                 {"u1", -1, 0, 0x4, "*"},
         };
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, false, bam.toFile())) {
+                .makeBAMWriter(header, false, bam)) {
             for (final Object[] read : reads) {
                 final String name = (String) read[0];
                 if (edits.contains("drop=" + name)) {
@@ -1907,7 +1925,7 @@ public class SparkWalkersDump {
             final htsjdk.samtools.SAMFileWriterFactory factory = new htsjdk.samtools.SAMFileWriterFactory()
                     .setCreateIndex(one[1].equals("coordinate"));
             try (final htsjdk.samtools.SAMFileWriter writer =
-                         factory.makeBAMWriter(own, false, DIR.resolve(one[0]).toFile())) {
+                         factory.makeBAMWriter(own, false, DIR.resolve(one[0]))) {
                 records.forEach(writer::addAlignment);
             }
         }
@@ -1934,20 +1952,20 @@ public class SparkWalkersDump {
         dupHeader.getReadGroup("rg1").setPlatform("ILLUMINA");
         dupHeader.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                .setCreateIndex(true).makeBAMWriter(dupHeader, false, DIR.resolve("caller-dups.bam").toFile())) {
+                .setCreateIndex(true).makeBAMWriter(dupHeader, false, DIR.resolve("caller-dups.bam"))) {
             withDuplicates.forEach(writer::addAlignment);
         }
         final SAMFileHeader dupNames = dupHeader.clone();
         dupNames.setSortOrder(SAMFileHeader.SortOrder.queryname);
         try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                .makeBAMWriter(dupNames, false, DIR.resolve("caller-dups-names.bam").toFile())) {
+                .makeBAMWriter(dupNames, false, DIR.resolve("caller-dups-names.bam"))) {
             withDuplicates.forEach(writer::addAlignment);
         }
         final SAMFileHeader noGroups = header.clone();
         noGroups.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         noGroups.setReadGroups(new ArrayList<>());
         try (final htsjdk.samtools.SAMFileWriter writer = new htsjdk.samtools.SAMFileWriterFactory()
-                .makeBAMWriter(noGroups, false, DIR.resolve("caller-no-groups.bam").toFile())) {
+                .makeBAMWriter(noGroups, false, DIR.resolve("caller-no-groups.bam"))) {
             for (final SAMRecord record : records) {
                 final SAMRecord copy = record.deepCopy();
                 copy.setAttribute("RG", null);
@@ -2195,7 +2213,7 @@ public class SparkWalkersDump {
 
     static void writeFilterBam(final SAMFileHeader header, final List<SAMRecord> reads, final String name) {
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header, true, DIR.resolve(name).toFile())) {
+                .makeBAMWriter(header, true, DIR.resolve(name))) {
             reads.forEach(writer::addAlignment);
         }
     }
@@ -2746,7 +2764,7 @@ public class SparkWalkersDump {
         header.addReadGroup(group);
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, dir.resolve("sv_quality_missing.bam").toFile())) {
+                .makeBAMWriter(header, true, dir.resolve("sv_quality_missing.bam"))) {
             for (int at = 0; at < 2; at++) {
                 final htsjdk.samtools.SAMRecord read = new htsjdk.samtools.SAMRecord(header);
                 read.setReadName("read" + at);
@@ -2867,7 +2885,7 @@ public class SparkWalkersDump {
         }
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         final java.util.Random random = new java.util.Random(seed);
-        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam.toFile())) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam)) {
             final java.util.List<htsjdk.samtools.SAMRecord> reads = new java.util.ArrayList<>();
             for (final Object[] contig : contigs) {
                 for (int at = 1; at < contig.length; at += 5) {
@@ -3040,7 +3058,7 @@ public class SparkWalkersDump {
                 record.setMateAlignmentStart(record.getAlignmentStart());
             }
         }
-        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam.toFile())) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam)) {
             reads.forEach(writer::addAlignment);
         }
     }

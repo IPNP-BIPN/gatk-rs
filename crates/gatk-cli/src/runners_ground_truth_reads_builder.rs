@@ -21,9 +21,11 @@
 //! `--subsampling-ratio` draws from an unseeded `java.util.Random`, so a ratio strictly between
 //! nought and one is the port's limitation: the reference itself answers differently on each run.
 use super::*;
+use gatk_engine::reference::ReferenceFileSource;
 use gatk_tools::flow_based_read::FlowRead;
 use gatk_tools::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
 use gatk_tools::ground_truth_reads_builder as gtrb;
+use gatk_tools::in_order::{batches, each_in_order_apart, threads, Spares};
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
 
@@ -127,9 +129,9 @@ fn reference_haplotype(
     false_snp_compensation: bool,
 ) -> Result<(Vec<u8>, i32), Thrown> {
     let mut bases = gtrb::oriented(reference, reverse(read));
-    let read_bases = gtrb::oriented(&softclipped_bases(read), reverse(read));
     let mut length = length;
     if false_snp_compensation {
+        let read_bases = gtrb::oriented(&softclipped_bases(read), reverse(read));
         let first_h = *bases.first().ok_or_else(|| {
             Thrown::non_user(
                 "java.lang.ArrayIndexOutOfBoundsException",
@@ -154,12 +156,13 @@ fn reference_haplotype(
     Ok((bases, length))
 }
 
-/// `scoreReadAgainstHaplotype` and `scoreReadAgainstReference`, which are the same computation.
+/// `scoreReadAgainstHaplotype` and `scoreReadAgainstReference`, which are the same computation, on
+/// the read as it was synthesised: a reverse one is turned round for the first haplotype.
 fn score(
-    read: &BamRecord,
+    flow_read: &mut FlowRead,
+    to_turn: &mut bool,
     haplotype: &[u8],
     info: &gatk_tools::flow_based_read::ReadGroupInfo,
-    flow: &gatk_tools::flow_based_read::FlowArguments,
 ) -> Result<f64, Thrown> {
     let flow_haplotype = FlowHaplotype::new(haplotype, &info.flow_order).ok_or_else(|| {
         Thrown::non_user(
@@ -171,9 +174,7 @@ fn score(
             ),
         )
     })?;
-    let mut flow_read =
-        FlowRead::new(read, &info.flow_order, info.max_class, flow).map_err(flow_refusal)?;
-    if reverse(read) {
+    if std::mem::take(to_turn) {
         flow_read.flip_to_synthesis();
         flow_read.apply_alignment().map_err(flow_refusal)?;
     }
@@ -181,7 +182,7 @@ fn score(
         return Ok(-1.0);
     }
     gatk_tools::flow_feature_mapper::compute_likelihood_local(
-        &flow_read,
+        flow_read,
         &flow_haplotype,
         flow_haplotype.key.len(),
     )
@@ -194,29 +195,78 @@ type Span = (String, i32, i32);
 /// The translation tables, read the first time an ancestor and a contig need one.
 struct Translators {
     base: String,
-    tables: Vec<(String, gtrb::Translator)>,
+    /// By ancestor and contig.
+    tables: Vec<(&'static str, String, gtrb::Translator)>,
+}
+
+/// The files a read is looked up in: every thread has its own handles.
+struct Sources {
+    maternal: ReferenceFileSource,
+    paternal: ReferenceFileSource,
+    reference: Option<ReferenceFileSource>,
+    translators: Translators,
+}
+
+/// Where they are.
+struct Paths {
+    maternal: String,
+    paternal: String,
+    reference: Option<String>,
+    translators: String,
+}
+
+impl Paths {
+    fn open(&self) -> Result<Sources, Thrown> {
+        Ok(Sources {
+            maternal: open(&self.maternal)?,
+            paternal: open(&self.paternal)?,
+            reference: self.reference.as_deref().map(open).transpose()?,
+            translators: Translators {
+                base: self.translators.clone(),
+                tables: Vec::new(),
+            },
+        })
+    }
+}
+
+fn required(parser: &Parser, name: &str) -> Result<String, Thrown> {
+    argument(parser, name).ok_or_else(|| {
+        Thrown::command_line(format!(
+            "Argument {name} was missing: Argument '{name}' is required"
+        ))
+    })
+}
+
+fn open(path: &str) -> Result<ReferenceFileSource, Thrown> {
+    ReferenceFileSource::open(std::path::Path::new(path))
+        .map_err(|error| Thrown::user(format!("{error:?}")))
+}
+
+fn query(
+    source: &mut ReferenceFileSource,
+    contig: &str,
+    start: i32,
+    end: i32,
+) -> Result<Vec<u8>, Thrown> {
+    (source.query_windowed(contig, start, end)).map_err(|error| Thrown::user(format!("{error:?}")))
 }
 
 impl Translators {
-    fn position(&mut self, ancestor: &str, contig: &str, from: i32) -> Result<i32, Thrown> {
-        let key = format!("{ancestor}.{contig}.csv");
-        if !self.tables.iter().any(|(k, _)| *k == key) {
-            let path = format!("{}{key}", self.base);
+    fn position(&mut self, ancestor: &'static str, contig: &str, from: i32) -> Result<i32, Thrown> {
+        let mut tables = self.tables.iter();
+        let known = tables.position(|(a, c, _)| *a == ancestor && c == contig);
+        if known.is_none() {
+            let path = format!("{}{ancestor}.{contig}.csv", self.base);
             let text = std::fs::read_to_string(&path).map_err(|_| {
                 Thrown::non_user(
                     PORT_LIMITATION,
                     format!("{path}: an unreadable translation table is not ported. This message is the port's own and not GATK's."),
                 )
             })?;
-            self.tables
-                .push((key.clone(), gtrb::Translator::parse(&text)));
+            let table = gtrb::Translator::parse(&text);
+            self.tables.push((ancestor, contig.to_string(), table));
         }
-        let table = &self
-            .tables
-            .iter()
-            .find(|(k, _)| *k == key)
-            .expect("a table")
-            .1;
+        let (_, _, table) = &self.tables[known.unwrap_or(self.tables.len() - 1)];
         table.translate(from).ok_or_else(|| {
             Thrown::non_user(
                 "java.lang.ArrayIndexOutOfBoundsException",
@@ -258,24 +308,23 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
         filters,
     } = read_walker_startup(parser, "GroundTruthReadsBuilder")?;
     let filter = read_filter(parser, &filters, &header)?;
-    let required = |name: &str| {
-        argument(parser, name).ok_or_else(|| {
-            Thrown::command_line(format!(
-                "Argument {name} was missing: Argument '{name}' is required"
-            ))
-        })
+    let output = required(parser, "output-csv")?;
+    let maternal = required(parser, "maternal-ref")?;
+    let paternal = required(parser, "paternal-ref")?;
+    let mut translators = required(parser, "ancestral-translators-base-path")?;
+    // `getURIString()` ends an existing folder with a slash, and the file's name is appended to it.
+    if std::path::Path::new(&translators).is_dir() && !translators.ends_with('/') {
+        translators.push('/');
+    }
+    let paths = Paths {
+        maternal,
+        paternal,
+        reference: argument(parser, "reference"),
+        translators,
     };
-    let output = required("output-csv")?;
-    let open = |path: &str| {
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
-    let mut maternal_reference = open(&required("maternal-ref")?)?;
-    let mut paternal_reference = open(&required("paternal-ref")?)?;
-    let mut translators = Translators {
-        base: required("ancestral-translators-base-path")?,
-        tables: Vec::new(),
-    };
+    // The two ancestors are opened here, the reference with the traversal.
+    open(&paths.maternal)?;
+    open(&paths.paternal)?;
     let engine =
         scalar(parser, "likelihood-calculation-engine").unwrap_or_else(|| "PairHMM".to_string());
     likelihood_engine_side_effects(parser, &engine)?;
@@ -285,41 +334,26 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
             "must use a flow based likelihood calculation engine".to_string(),
         ));
     }
-    let mut csv = gtrb::header();
-    csv.push('\n');
+    let mut csv = CsvOutput::create(&output)?;
+    csv.row(&gtrb::header())?;
     let result = ground_truth_reads_builder_traverse(
-        parser,
-        &source,
-        &header,
-        &intervals,
-        &filter,
-        [&mut maternal_reference, &mut paternal_reference],
-        &mut translators,
-        &mut csv,
+        parser, &source, &header, &intervals, &filter, &paths, &mut csv,
     );
-    let bytes = if output.ends_with(".gz") {
-        java_gzip(csv.as_bytes(), 6)
-    } else {
-        csv.into_bytes()
-    };
-    write_file(&output, &bytes)?;
+    csv.close()?;
     result?;
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn ground_truth_reads_builder_traverse(
     parser: &Parser,
     source: &ReadsDataSource,
     header: &SamHeader,
     intervals: &[gatk_engine::interval::SimpleInterval],
     filter: &Filter,
-    ancestors: [&mut gatk_engine::reference::ReferenceFileSource; 2],
-    translators: &mut Translators,
-    csv: &mut String,
+    paths: &Paths,
+    csv: &mut CsvOutput,
 ) -> Result<(), Thrown> {
     use gatk_engine::read_utils;
-    let [maternal_reference, paternal_reference] = ancestors;
     let flow = flow_arguments(parser);
     let ratio = double_or(parser, "subsampling-ratio", 1.0);
     let max_output_reads = number_or(parser, "max-output-reads", 20_000_000);
@@ -346,86 +380,64 @@ fn ground_truth_reads_builder_traverse(
                 .to_string(),
         ));
     }
-    let mut reference = match argument(parser, "reference") {
-        Some(path) => Some(
-            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        ),
-        None => None,
-    };
-    let reads = gatk_tools::read_walker::traverse(source, intervals, filter)
+    let sources = paths.open()?;
+    let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
-    let query = |source: &mut gatk_engine::reference::ReferenceFileSource,
-                 contig: &str,
-                 start: i32,
-                 end: i32| {
-        source
-            .query(contig, start, end)
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
-    let mut count = 0i32;
-    for read in &reads {
-        if max_output_reads != 0 && count >= max_output_reads {
-            break;
-        }
+    // `apply` on one read: whether it counts, and if it does its row after those in `rows`.
+    let row = |read: &BamRecord,
+               sources: &mut Sources,
+               rows: &mut Vec<u8>|
+     -> Result<bool, Thrown> {
         if min_mq != 0.0 && f64::from(read.mapping_quality) < min_mq {
-            continue;
+            return Ok(false);
         }
         if read.flags & 0x800 != 0 && !include_supp {
-            continue;
+            return Ok(false);
         }
         if discard_softclipped && end_softclipped(read) && !end_polyt_softclipped(read) {
-            continue;
+            return Ok(false);
         }
         // `random.nextDouble() > subsamplingRatio`, which a ratio of one never passes and a
         // negative one always does.
         if ratio < 0.0 {
-            continue;
+            return Ok(false);
         }
         let info =
             gatk_tools::flow_based_read::read_group_info(read, header).map_err(flow_refusal)?;
-        let build =
-            || FlowRead::new(read, &info.flow_order, info.max_class, &flow).map_err(flow_refusal);
-        let mut flow_read: Option<FlowRead> = None;
+        let mut flow_read =
+            FlowRead::new(read, &info.flow_order, info.max_class, &flow).map_err(flow_refusal)?;
         if max_rq != 0.0 {
-            let built = build()?;
-            let quality: f64 = (0..built.key.len())
-                .map(|n| built.prob(n, built.max_hmer))
+            let quality: f64 = (0..flow_read.key.len())
+                .map(|n| flow_read.prob(n, flow_read.max_hmer))
                 .sum();
             if quality > max_rq {
-                continue;
+                return Ok(false);
             }
-            flow_read = Some(built);
         }
-        let flow_read = match flow_read {
-            Some(built) => built,
-            None => build()?,
-        };
+        let mut read_key = flow_read.key.clone();
 
         let contig = usize::try_from(read.reference_index)
             .ok()
             .and_then(|at| header.sequences.get(at))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_default();
+            .map_or("", |sequence| sequence.name.as_str());
         let (start, end) = (read_utils::start(read), read_utils::end(read));
-        let Some(spans) = translators.translate(&contig, start, end)? else {
-            continue;
+        let Some(spans) = sources.translators.translate(contig, start, end)? else {
+            return Ok(false);
         };
         let rev = reverse(read);
         let mut scored: Vec<Scored> = Vec::new();
-        for (index, (ancestor_contig, s, e)) in spans.iter().enumerate() {
-            let source: &mut gatk_engine::reference::ReferenceFileSource = if index == 0 {
-                maternal_reference
-            } else {
-                paternal_reference
+        for (index, (contig, start, end)) in spans.into_iter().enumerate() {
+            let source = match index {
+                0 => &mut sources.maternal,
+                _ => &mut sources.paternal,
             };
-            let bases = query(source, ancestor_contig, *s, *e)?;
+            let bases = query(source, &contig, start, end)?;
             let (haplotype, haplotype_length) =
-                reference_haplotype(&bases, e - s + 1, read, false_snp)?;
+                reference_haplotype(&bases, end - start + 1, read, false_snp)?;
             scored.push(Scored {
-                contig: ancestor_contig.clone(),
-                start: *s,
-                end: *e,
+                contig,
+                start,
+                end,
                 haplotype,
                 haplotype_length,
                 clipped: None,
@@ -436,10 +448,9 @@ fn ground_truth_reads_builder_traverse(
         }
         // `buildExtendedRef`, maternal then paternal.
         for (index, sh) in scored.iter_mut().enumerate() {
-            let source: &mut gatk_engine::reference::ReferenceFileSource = if index == 0 {
-                maternal_reference
-            } else {
-                paternal_reference
+            let source = match index {
+                0 => &mut sources.maternal,
+                _ => &mut sources.paternal,
             };
             let (mut extend_start, mut extend_end) = (0i32, 0i32);
             if fill_softclipped {
@@ -504,29 +515,30 @@ fn ground_truth_reads_builder_traverse(
         }
 
         // The reference's own score, then each ancestor's unless its haplotype IS the reference.
-        let reference_bases = match reference.as_mut() {
-            Some(source) => query(source, &contig, start, end)?,
+        let reference_bases = match sources.reference.as_mut() {
+            Some(source) => query(source, contig, start, end)?,
             None => Vec::new(),
         };
         let (reference_haplotype_bases, _) =
             reference_haplotype(&reference_bases, end - start + 1, read, false_snp)?;
-        let reference_score = score(read, &reference_haplotype_bases, &info, &flow)?;
+        let mut to_turn = rev;
+        let mut score = |haplotype: &[u8]| score(&mut flow_read, &mut to_turn, haplotype, &info);
+        let reference_score = score(&reference_haplotype_bases)?;
         let oriented_reference = gtrb::oriented(&reference_bases, rev);
         for sh in scored.iter_mut() {
             sh.score = if sh.haplotype == oriented_reference {
                 reference_score
             } else {
-                score(read, &sh.haplotype, &info, &flow)?
+                score(&sh.haplotype)?
             };
         }
         let (maternal_score, paternal_score) = (scored[0].score, scored[1].score);
         if min_score != 0.0 && maternal_score.min(paternal_score) > min_score {
-            continue;
+            return Ok(false);
         }
         if min_delta != 0.0 && (maternal_score - paternal_score).abs() > min_delta {
-            continue;
+            return Ok(false);
         }
-        count += 1;
 
         // `emit`.
         let tm =
@@ -552,18 +564,26 @@ fn ground_truth_reads_builder_traverse(
         } else {
             gtrb::DEFAULT_FILL_VALUE
         };
+        let read_flow_order = gtrb::oriented(info.flow_order.as_bytes(), rev);
+        let order = String::from_utf8_lossy(&read_flow_order);
         // Paternal first, as the reference builds them.
         let mut keys: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+        // The two mostly have the same bases, and then the same key.
+        let alike =
+            scored[0].unclipped == scored[1].unclipped && scored[0].clipped == scored[1].clipped;
         for index in [1usize, 0] {
+            if alike && index == 0 {
+                keys[0] = keys[1].clone();
+                scored[0].unclipped = scored[1].unclipped.clone();
+                scored[0].softclip_front_fill = scored[1].softclip_front_fill;
+                break;
+            }
             let sh = &mut scored[index];
-            let key = gtrb::haplotype_key(&sh.unclipped, &info.flow_order, rev).map_err(thrown)?;
+            sh.unclipped = gtrb::oriented(&sh.unclipped, rev);
+            let key = gtrb::haplotype_key(&sh.unclipped, &order).map_err(thrown)?;
             sh.softclip_front_fill = if start_softclipped(read) {
-                let clipped = gtrb::haplotype_key(
-                    sh.clipped.as_deref().unwrap_or_default(),
-                    &info.flow_order,
-                    rev,
-                )
-                .map_err(thrown)?;
+                let clipped = gtrb::oriented(sh.clipped.as_deref().unwrap_or_default(), rev);
+                let clipped = gtrb::haplotype_key(&clipped, &order).map_err(thrown)?;
                 key.len() as i64 - clipped.len() as i64
             } else {
                 0
@@ -586,8 +606,7 @@ fn ground_truth_reads_builder_traverse(
         }
         let mut sequences: [String; 2] = [String::new(), String::new()];
         for index in [1usize, 0] {
-            let sh = &scored[index];
-            let oriented = gtrb::oriented(&sh.unclipped, rev);
+            let oriented = &scored[index].unclipped;
             let count = gtrb::key_bases(&keys[index]);
             if count > oriented.len() {
                 return Err(Thrown::non_user(
@@ -596,7 +615,7 @@ fn ground_truth_reads_builder_traverse(
                 ));
             }
             let mut text = prepend.clone().unwrap_or_default();
-            text.push_str(&String::from_utf8_lossy(&oriented[..count]));
+            text.push_str(&base_text(&oriented[..count]));
             if let Some(append) = &append {
                 text.push_str(append);
             }
@@ -620,46 +639,104 @@ fn ground_truth_reads_builder_traverse(
         };
         let consensus = gtrb::consensus_key(&keys[1], &keys[0]);
         let read_sequence = gtrb::oriented(&read.read_bases, rev);
-        let mut read_key = flow_read.key.clone();
         if rev {
             read_key.reverse();
         }
-        let read_flow_order = gtrb::oriented(info.flow_order.as_bytes(), rev);
-        let interval = |sh: &Scored| format!("{}:{}-{}", sh.contig, sh.start, sh.end);
-        let columns = [
-            read.read_name.clone(),
-            contig.clone(),
-            start.to_string(),
-            end.to_string(),
-            gatk_engine::java_format::format_decimals(paternal_score, 6),
-            gatk_engine::java_format::format_decimals(maternal_score, 6),
-            gatk_engine::java_format::format_decimals(reference_score, 6),
-            gtrb::read_key_csv(&read_key, &read_sequence, &read_flow_order).map_err(thrown)?,
-            if same {
-                gtrb::key_csv(&consensus)
-            } else {
-                gtrb::key_csv(&keys[best])
-            },
-            gtrb::key_csv(&consensus),
-            tm.clone().unwrap_or_default(),
-            read.mapping_quality.to_string(),
-            read.flags.to_string(),
-            read.cigar.to_text(),
-            String::from_utf8_lossy(&read_sequence).into_owned(),
-            sequences[1].clone(),
-            sequences[0].clone(),
-            sequences[best].clone(),
-            read_utils::unclipped_start(read).to_string(),
-            unclipped_end(read).to_string(),
-            interval(&scored[1]),
-            interval(&scored[0]),
-        ];
-        if !no_output {
-            csv.push_str(&columns.join(","));
-            csv.push('\n');
+        let read_key =
+            gtrb::read_key(&read_key, &read_sequence, &read_flow_order).map_err(thrown)?;
+        if no_output {
+            return Ok(true);
         }
-    }
-    Ok(())
+
+        print_to(
+            rows,
+            format_args!("{},{contig},{start},{end}", read.read_name),
+        );
+        for score in [paternal_score, maternal_score, reference_score] {
+            let score = gatk_engine::java_format::format_decimals(score, 6);
+            print_to(rows, format_args!(",{score}"));
+        }
+        quoted_integers(rows, &read_key);
+        let best_key = rows.len();
+        quoted_integers(rows, if same { &consensus } else { &keys[best] });
+        if same {
+            rows.extend_from_within(best_key..);
+        } else {
+            quoted_integers(rows, &consensus);
+        }
+        print_to(
+            rows,
+            format_args!(
+                ",{},{},{},{},{},{},{},{},{},{}",
+                tm.as_deref().unwrap_or_default(),
+                read.mapping_quality,
+                read.flags,
+                read.cigar.to_text(),
+                base_text(&read_sequence),
+                sequences[1],
+                sequences[0],
+                sequences[best],
+                read_utils::unclipped_start(read),
+                unclipped_end(read),
+            ),
+        );
+        for index in [1, 0] {
+            let Scored {
+                contig, start, end, ..
+            } = &scored[index];
+            print_to(rows, format_args!(",{contig}:{start}-{end}"));
+        }
+        rows.push(b'\n');
+        Ok(true)
+    };
+
+    let mut count = 0i32;
+    let spare_sources = Spares::default();
+    spare_sources.put(Some(sources));
+    let spare_rows = Spares::<Vec<u8>>::default();
+    let outcome = each_in_order_apart(
+        threads(),
+        batches(reads.map(|read| read.map_err(|error| Some(reads_traversal_error(error))))),
+        |reads| {
+            // The rows, and what became of each read: where its row ends, if it counts.
+            let mut rows = spare_rows.take(Vec::new);
+            let mut applied = Vec::with_capacity(reads.len());
+            let outcome = spare_sources.with(Default::default, |held: &mut Option<Sources>| {
+                let sources = match held {
+                    Some(sources) => sources,
+                    None => held.insert(paths.open()?),
+                };
+                reads.iter().try_for_each(|read| {
+                    let counts = row(read, sources, &mut rows)?;
+                    applied.push(Ok(counts.then_some(rows.len())));
+                    Ok(())
+                })
+            });
+            applied.extend(outcome.err().map(Err));
+            (rows, applied)
+        },
+        |(mut rows, applied)| {
+            let mut written = 0;
+            let mut ended = Ok(());
+            for read in applied {
+                // An end that is no failure is the traversal's stop at `--max-output-reads`.
+                if max_output_reads != 0 && count >= max_output_reads {
+                    ended = Err(None);
+                    break;
+                }
+                match read {
+                    Ok(Some(end)) => (count, written) = (count + 1, end),
+                    Ok(None) => (),
+                    Err(error) => ended = Err(Some(error)),
+                }
+            }
+            csv.rows(&rows[..written]).map_err(Some)?;
+            rows.clear();
+            spare_rows.put(rows);
+            ended
+        },
+    );
+    outcome.or_else(|end| end.map_or(Ok(()), Err))
 }
 
 /// `shouldFillFromHaplotype`: a soft clip decides first, then the `tm` tag's letters.

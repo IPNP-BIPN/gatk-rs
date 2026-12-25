@@ -117,7 +117,8 @@ fn called(reads: &[ContigRead]) -> Vec<String> {
         &DiscoveryArguments::default(),
         &mut reference,
     )
-    .expect("the golden's reads are all interpreted");
+    .expect("the golden's reads are all interpreted")
+    .expect("none of its contigs is a complex event");
     body(&write_vcf(&variants, &dictionary, &[]))
 }
 

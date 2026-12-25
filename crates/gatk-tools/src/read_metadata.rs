@@ -74,7 +74,25 @@ pub const UNMAPPED: i32 = i32::MAX;
 /// all is what a split exists to avoid.
 pub trait ReadPartitions {
     fn count(&self) -> usize;
-    fn reads(&self, partition: usize) -> Result<Vec<BamRecord>, ReadsError>;
+    /// A partition's reads as they are read.
+    fn reads(&self, partition: usize) -> Result<PartitionReads<'_>, ReadsError>;
+}
+
+pub type PartitionReads<'a> = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>;
+
+/// What `fold` makes of a partition's reads, unless one of those it takes cannot be read.
+pub fn fold_partition<T>(
+    reads: &dyn ReadPartitions,
+    partition: usize,
+    fold: impl FnOnce(&mut dyn Iterator<Item = BamRecord>) -> T,
+) -> Result<T, ReadsError> {
+    let mut failure = None;
+    let folded = fold(
+        &mut reads
+            .reads(partition)?
+            .map_while(|record| record.map_err(|error| failure = Some(error)).ok()),
+    );
+    failure.map_or(Ok(folded), Err)
 }
 
 const MIN_COVERAGE: f32 = 10.0;

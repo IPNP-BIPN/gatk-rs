@@ -101,7 +101,7 @@ pub struct Member {
     /// The `PL`s, absent when the member has none.
     pub likelihoods: Option<Vec<i32>>,
     /// The `PP`s, which are preferred over the `PL`s when present.
-    pub posteriors: Option<Vec<i32>>,
+    pub posteriors: Option<Vec<f64>>,
 }
 
 impl Member {
@@ -208,10 +208,7 @@ pub fn likelihoods_as_map(member: Option<&Member>) -> [f64; NUM_CALLED_GENOTYPE_
     };
     if member.genotype_type.is_called() {
         if let Some(posteriors) = &member.posteriors {
-            let vector: Vec<f64> = posteriors
-                .iter()
-                .map(|value| f64::from(*value) / -10.0)
-                .collect();
+            let vector: Vec<f64> = posteriors.iter().map(|value| value / -10.0).collect();
             let normalized = normalize_log10(&vector);
             return [normalized[0], normalized[1], normalized[2]];
         }
@@ -479,6 +476,7 @@ fn phred_scale_joint(value: f64) -> i32 {
 // The record-level step `CalculateGenotypePosteriors.apply` runs before the population priors
 // ---------------------------------------------------------------------------------------------
 
+use crate::calculate_genotype_posteriors::Refused;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotype_type::GenotypeType as HtsjdkType;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -527,57 +525,57 @@ fn genotype_type(genotype: &Genotype) -> GenotypeType {
     }
 }
 
-/// The `PP` as integers, which `getLikelihoodsAsMapSafeNull` splits on commas.
-fn posteriors_of(genotype: &Genotype) -> Option<Vec<i32>> {
-    let text = genotype.get("PP")?.format()?;
-    Some(
-        text.split(',')
-            .filter_map(|piece| piece.trim().parse().ok())
-            .collect(),
-    )
-}
-
-fn member_of(genotype: &Genotype) -> Member {
-    Member {
-        sample: genotype.sample_name.clone(),
-        genotype_type: genotype_type(genotype),
-        likelihoods: genotype.pl.clone(),
-        posteriors: posteriors_of(genotype),
-    }
-}
-
-/// `getLikelihoodsAsMapSafeNull`'s refusal of anything but three values, which it reaches for each
-/// member before the trio is judged at all, so an uncalled child does not save a haploid parent.
-fn ploidy_refusal(genotype: &Genotype) -> Option<String> {
+/// A member, or `getLikelihoodsAsMapSafeNull`'s refusal of a `PP` that holds no numbers and of
+/// anything but three values. It reaches each member before the trio is judged at all, so an
+/// uncalled child does not save a haploid parent.
+fn member_of(genotype: &Genotype) -> Result<Member, Refused> {
     let called = genotype_type(genotype).is_called();
-    let count = match (called, posteriors_of(genotype), &genotype.pl) {
+    let posteriors = match genotype.get("PP").and_then(Value::format) {
+        Some(text) if called => {
+            // `String.split(",")` drops the empty pieces at the end.
+            let pieces = text.trim_end_matches(',').split(',');
+            let values = pieces.map(gatk_engine::variant_getters::java_double);
+            let values = values.collect::<Result<Vec<f64>, _>>();
+            Some(values.map_err(|error| Refused::Java(error.class(), error.message()))?)
+        }
+        _ => None,
+    };
+    let count = match (called, &posteriors, &genotype.pl) {
         (true, Some(posteriors), _) => posteriors.len(),
         (true, None, Some(likelihoods)) => likelihoods.len(),
         _ => NUM_CALLED_GENOTYPE_TYPES,
     };
     if count == NUM_CALLED_GENOTYPE_TYPES {
-        return None;
+        return Ok(Member {
+            sample: genotype.sample_name.clone(),
+            genotype_type: genotype_type(genotype),
+            likelihoods: genotype.pl.clone(),
+            posteriors,
+        });
     }
     let key = if genotype.get("PP").is_some() {
         "PP"
     } else {
         "PL"
     };
-    Some(format!(
-        "{} has {count} {key} values, should be {NUM_CALLED_GENOTYPE_TYPES} since only the diploid \
-         case is supported when applying family priors.",
-        crate::variant_annotator_engine::java_genotype_string(genotype)
+    Err(Refused::Java(
+        crate::main_entry::USER_EXCEPTION,
+        format!(
+            "{} has {count} {key} values, should be {NUM_CALLED_GENOTYPE_TYPES} since only the \
+             diploid case is supported when applying family priors.",
+            crate::variant_annotator_engine::java_genotype_string(genotype)
+        ),
     ))
 }
 
 /// `calculatePosteriorGLs`: every trio read from the record as it came in and written into the
 /// copy, so a sample in two trios (a parent who is also a child) keeps the LAST trio's answer.
-/// The error is the `UserException` message a member that is not diploid raises.
+/// A member that is not diploid raises a `UserException`.
 pub fn calculate_posterior_gls(
     vc: &VariantContext,
     trios: &[TrioIds],
     de_novo_prior: f64,
-) -> Result<VariantContext, String> {
+) -> Result<VariantContext, Refused> {
     let mut out = vc.clone();
     let find = |id: &str| vc.genotypes.iter().find(|g| g.sample_name == id);
     let ploidy = vc.genotypes.iter().map(Genotype::ploidy).max().unwrap_or(2);
@@ -586,15 +584,10 @@ pub fn calculate_posterior_gls(
         if mother.is_none() && father.is_none() || child.is_none() {
             continue;
         }
-        for genotype in [mother, father, child].into_iter().flatten() {
-            if let Some(message) = ploidy_refusal(genotype) {
-                return Err(message);
-            }
-        }
         let members = [
-            mother.map(member_of),
-            father.map(member_of),
-            child.map(member_of),
+            mother.map(member_of).transpose()?,
+            father.map(member_of).transpose()?,
+            child.map(member_of).transpose()?,
         ];
         let Some(configuration) = configuration_likelihoods(
             members[0].as_ref(),
@@ -614,6 +607,13 @@ pub fn calculate_posterior_gls(
             let (Some(original), Some(log10)) = (original, update.log10_posteriors.as_ref()) else {
                 continue;
             };
+            // `GenotypesCache.get(1, 2)` calls a third allele.
+            if argmax(log10) > ploidy {
+                return Err(Refused::Java(
+                    "java.lang.IndexOutOfBoundsException",
+                    format!("Index 2 out of bounds for length {}", vc.alleles.len()),
+                ));
+            }
             let rebuilt = updated_genotype(vc, original, ploidy, log10, &update);
             if let Some(slot) = out
                 .genotypes

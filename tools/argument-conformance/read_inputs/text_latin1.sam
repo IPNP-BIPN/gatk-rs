@@ -1,0 +1,7 @@
+@HD	VN:1.6	SO:coordinate
+@SQ	SN:chr1	LN:6000
+@SQ	SN:chr2	LN:3000
+@RG	ID:g1	SM:s	PL:ILLUMINA	DS:café
+@CO	café
+café	0	chr1	100	60	10M	*	0	0	GCTGTGTCCA	IIIIIIIIII	RG:Z:g1	XZ:Z:café
+plain	0	chr1	200	60	10M	*	0	0	GGACACTCGC	IIIIIIIIII	RG:Z:g1	XZ:Z:café

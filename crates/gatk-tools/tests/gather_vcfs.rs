@@ -12,6 +12,7 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::gather_vcfs::{gather, Arguments, GatherError, GatherType, Shard};
+use gatk_tools::picard_gather_vcfs::Sequence;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -63,7 +64,7 @@ fn shard(text: &str, label: &str) -> Shard {
     let mut records = Vec::new();
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("##contig=<ID=") {
-            dictionary.push(rest.split(',').next().expect("a contig").to_string());
+            dictionary.push(rest.split(',').next().expect("a contig"));
         } else if let Some(rest) = line.strip_prefix("#CHROM") {
             samples = rest
                 .split('\t')
@@ -77,7 +78,7 @@ fn shard(text: &str, label: &str) -> Shard {
     }
     Shard {
         name: format!("file:///work/gathervcfs-dump/{label}.vcf"),
-        dictionary,
+        dictionary: Sequence::named(&dictionary),
         samples,
         records,
     }
@@ -246,7 +247,7 @@ fn ignoring_the_safety_checks_relabels_a_genotype() {
     assert!(gather(&shards, &arguments).is_ok());
 }
 
-/// The dictionary refusal comes from the indexer, after the validation has passed.
+/// The dictionary refusal is the index's, made before the validation asks for one.
 #[test]
 fn a_missing_dictionary_is_the_indexers_refusal() {
     let text = golden();

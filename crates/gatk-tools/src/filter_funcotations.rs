@@ -234,10 +234,15 @@ impl Variant {
 
 impl VariantKey {
     /// `variantContextsMatch`, whose alternate-allele test is a size check and a containsAll.
+    ///
+    /// It compares the reference alleles with `==`, which in Java asks whether they are one object.
+    /// `Allele.create` gives one object for a base and a new one for anything longer, and the two
+    /// passes read the file apart, so a variant with a longer reference never matches.
     pub fn matches(&self, other: &VariantKey) -> bool {
         self.contig == other.contig
             && self.start == other.start
             && self.end == other.end
+            && self.reference_allele.len() == 1
             && self.reference_allele == other.reference_allele
             && self.alternate_alleles.len() == other.alternate_alleles.len()
             && other
@@ -407,41 +412,70 @@ pub fn ar_homvar_filter(
     interesting && variant.hom_var_count > 0
 }
 
-/// The first pass of `ArHetvarFilter`: the variants of every autosomal recessive gene that carries
-/// more than one het variant.
+/// Whether a transcript names an autosomal recessive gene: both `AR` filters ask that first, and
+/// only then for the variant's genotypes.
+pub fn names_recessive_gene(transcripts: &[Funcotations], reference: Reference) -> bool {
+    let gene_key = reference.key("hugoSymbol");
+    let genes = transcripts.iter().flat_map(|one| one.get(&gene_key));
+    genes
+        .into_iter()
+        .any(|gene| AUTOSOMAL_RECESSIVE_GENES.contains(&gene))
+}
+
+/// The first pass of `ArHetvarFilter`, a variant at a time: the variants of every autosomal
+/// recessive gene that carries more than one het variant.
 ///
 /// The reference appends a variant once per transcript whose funcotations name the gene, so a
 /// variant naming the same gene on two transcripts fills a list of two by itself.
+pub struct CompoundHets {
+    gene_key: String,
+    by_gene: Vec<(String, Vec<VariantKey>)>,
+}
+
+impl CompoundHets {
+    pub fn new(reference: Reference) -> Self {
+        CompoundHets {
+            gene_key: reference.key("hugoSymbol"),
+            by_gene: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, variant: &Variant, transcripts: &[Funcotations]) {
+        for funcotations in transcripts {
+            // findFirst, so only the first gene funcotation of a transcript is looked at.
+            let genes = funcotations.get(&self.gene_key);
+            let Some(gene) = genes.first() else {
+                continue;
+            };
+            if !AUTOSOMAL_RECESSIVE_GENES.contains(gene) || variant.het_count <= 0 {
+                continue;
+            }
+            match self.by_gene.iter_mut().find(|(name, _)| name == gene) {
+                Some((_, keys)) => keys.push(variant.key()),
+                None => (self.by_gene).push((gene.to_string(), vec![variant.key()])),
+            }
+        }
+    }
+
+    pub fn variants(self) -> Vec<VariantKey> {
+        self.by_gene
+            .into_iter()
+            .filter(|(_, keys)| keys.len() > 1)
+            .flat_map(|(_, keys)| keys)
+            .collect()
+    }
+}
+
+/// [`CompoundHets`] over variants already read.
 pub fn compound_het_variants(
     variants: &[(Variant, Vec<Funcotations>)],
     reference: Reference,
 ) -> Vec<VariantKey> {
-    let gene_key = reference.key("hugoSymbol");
-    let mut by_gene: Vec<(String, Vec<VariantKey>)> = Vec::new();
+    let mut hets = CompoundHets::new(reference);
     for (variant, transcripts) in variants {
-        for funcotations in transcripts {
-            // findFirst, so only the first gene funcotation of a transcript is looked at.
-            let Some(gene) = funcotations
-                .get(&gene_key)
-                .first()
-                .map(|gene| gene.to_string())
-            else {
-                continue;
-            };
-            if !AUTOSOMAL_RECESSIVE_GENES.contains(&gene.as_str()) || variant.het_count <= 0 {
-                continue;
-            }
-            match by_gene.iter_mut().find(|(name, _)| *name == gene) {
-                Some((_, keys)) => keys.push(variant.key()),
-                None => by_gene.push((gene, vec![variant.key()])),
-            }
-        }
+        hets.add(variant, transcripts);
     }
-    by_gene
-        .into_iter()
-        .filter(|(_, keys)| keys.len() > 1)
-        .flat_map(|(_, keys)| keys)
-        .collect()
+    hets.variants()
 }
 
 /// `ArHetvarFilter`'s rule.

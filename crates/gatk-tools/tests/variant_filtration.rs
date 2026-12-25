@@ -13,9 +13,9 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::variant_filtration::{
-    filter_records, rendered_filters, rendered_genotype_filter, Arguments, GenotypeFields,
-    MatchExp, Record,
+    filter_records, rendered_filters, rendered_genotype_filter, Arguments, MatchExp,
 };
+use htsjdk_vcf::variant::VariantContext;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -55,83 +55,15 @@ fn unescape(text: &str) -> String {
     out
 }
 
-/// One data line of a vcf as a record, with its INFO and its genotypes.
-fn parse_record(line: &str) -> Record {
-    let field: Vec<&str> = line.split('\t').collect();
-    let start: i32 = field[1].parse().expect("a position");
-    let reference = field[3];
-    let is_snp = reference.len() == 1 && field[4].split(',').all(|alternate| alternate.len() == 1);
-    let info = field[7]
-        .split(';')
-        .filter(|entry| !entry.is_empty() && *entry != ".")
-        .filter_map(|entry| entry.split_once('='))
-        // The text of the INFO column, which is what htsjdk's codec leaves in the attribute map
-        // and therefore what the reference's context hands JEXL.
-        .map(|(key, value)| {
-            (
-                key.to_string(),
-                gatk_engine::jexl::Value::Str(value.to_string()),
-            )
-        })
-        .collect();
-    let format: Vec<&str> = field[8].split(':').collect();
-    let genotypes = field[9..]
-        .iter()
-        .map(|sample| {
-            let values: Vec<&str> = sample.split(':').collect();
-            let mut fields = std::collections::HashMap::new();
-            let mut filters = Vec::new();
-            for (key, value) in format.iter().zip(&values) {
-                if *key == "FT" {
-                    if *value != "PASS" && *value != "." {
-                        filters = value.split(';').map(|name| name.to_string()).collect();
-                    }
-                } else {
-                    fields.insert(
-                        key.to_string(),
-                        gatk_engine::jexl::Value::Str(value.to_string()),
-                    );
-                }
-            }
-            // `isCalled()`: some allele that is not `.`; no GT at all is UNAVAILABLE.
-            let called = format
-                .iter()
-                .zip(&values)
-                .find(|(key, _)| **key == "GT")
-                .is_some_and(|(_, gt)| gt.split(['/', '|']).any(|allele| allele != "."));
-            GenotypeFields {
-                fields,
-                filters,
-                called,
-            }
-        })
-        .collect();
-    Record {
-        contig: field[0].to_string(),
-        start,
-        stop: start + reference.len() as i32 - 1,
-        is_snp,
-        filters: match field[6] {
-            "." => None,
-            "PASS" => Some(Vec::new()),
-            names => Some(names.split(';').map(|name| name.to_string()).collect()),
-        },
-        info,
-        genotypes,
-    }
-}
-
-fn input(text: &str, label: &str) -> Vec<Record> {
+/// The records of one input file, as the reader has them.
+fn input(text: &str, label: &str) -> Vec<VariantContext> {
     let whole = rows(text, "input")
         .into_iter()
         .find(|row| row[0] == label)
         .unwrap_or_else(|| panic!("no input {label}"))[1]
         .to_string();
-    unescape(&whole)
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(parse_record)
-        .collect()
+    let file = htsjdk_vcf::reader::read_vcf(&unescape(&whole)).expect("the input reads");
+    file.records
 }
 
 /// The output lines of one run, as `POS FILTER sample...`.
@@ -270,16 +202,21 @@ fn every_filter_column_is_the_reference_s() {
     for run in &all {
         let (arguments, site, genotype, label) = setup(run);
         let records = input(&text, label);
-        let mask = if run.starts_with("mask") {
-            input(&text, "mask")
-                .iter()
-                .map(|record| (record.contig.clone(), record.start, record.stop))
-                .collect()
-        } else {
-            Vec::new()
+        let mask = match run.starts_with("mask") {
+            true => input(&text, "mask"),
+            false => Vec::new(),
+        };
+        let extension = i64::from(arguments.mask_extension);
+        let masked = |record: &VariantContext| {
+            mask.iter().any(|one| {
+                one.contig == record.contig
+                    && one.start <= record.stop + extension
+                    && record.start - extension <= one.stop
+            })
         };
 
-        let ours = filter_records(&records, &site, &genotype, &mask, &arguments);
+        let ours =
+            filter_records(&records, &site, &genotype, &masked, &arguments).expect("answers");
         let expected = written(&text, run);
         assert_eq!(ours.len(), expected.len(), "count/{run}");
         for (index, filtered) in ours.iter().enumerate() {
@@ -299,7 +236,7 @@ fn the_ft_column_is_per_record() {
     let text = golden();
     let (arguments, site, genotype, label) = setup("genotype-filter");
     let records = input(&text, label);
-    let ours = filter_records(&records, &site, &genotype, &[], &arguments);
+    let ours = filter_records(&records, &site, &genotype, &|_| false, &arguments).expect("answers");
     let expected = written(&text, "genotype-filter");
 
     for (index, filtered) in ours.iter().enumerate() {
@@ -335,7 +272,14 @@ fn an_empty_set_is_pass_or_a_dot() {
     let text = golden();
     for run in ["no-filters", "no-filters-invalidated"] {
         let (arguments, site, genotype, label) = setup(run);
-        let ours = filter_records(&input(&text, label), &site, &genotype, &[], &arguments);
+        let ours = filter_records(
+            &input(&text, label),
+            &site,
+            &genotype,
+            &|_| false,
+            &arguments,
+        )
+        .expect("answers");
         let expected = written(&text, run);
         for (index, filtered) in ours.iter().enumerate() {
             assert_eq!(rendered_filters(filtered), expected[index][6], "{run}");

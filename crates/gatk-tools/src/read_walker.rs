@@ -205,12 +205,14 @@ pub(crate) fn parts<'a>(
     traverse_unmapped: bool,
 ) -> Result<impl Iterator<Item = Result<Records<'a>, ReadsError>> + 'a, ReadsError> {
     let unmapped = traverse_unmapped || source.traverses_unmapped();
-    let first = match intervals.is_empty() {
+    // One pass over a source that scans gives the unplaced reads too.
+    let scans = unmapped && source.scans();
+    let first = match intervals.is_empty() && !scans {
         false => Some(source.query_iter(intervals)?),
         true if unmapped => None,
         true => Some(source.records_all()?),
     };
-    let tail = unmapped.then_some(()).into_iter();
+    let tail = (unmapped && !scans).then_some(()).into_iter();
     let tail = tail.map(move |()| source.query_unmapped_iter());
     Ok(first.map(Ok).into_iter().chain(tail))
 }

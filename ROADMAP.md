@@ -22,11 +22,11 @@ when they are stale.
 <!-- counts:begin -->
 | Repo | Scope | State |
 |---|---|---|
-| **htsjdk-rs** (vendored at `a3c0cfa3`) | the I/O and math foundation | 103 conformance suites over 103 cases, 103 oracle-backed |
-| **picard-rs** (vendored at `3a2921df`) | 121 Picard-origin tools, 121 with a covering array | 124 suites over 140 cases, 119 oracle-backed and 5 golden-pending; t=2 arrays at 1.000: 121 of 121 |
-| **gatk-rs** | 208 tools declared (191 GATK-origin) | 374 conformance suites over 379 cases, 374 oracle-backed. t=2 arrays at 1.000: 208 of 208. t=3 arrays: 11 committed, 11 measured, 11 at 1.000. Fuzzer: 208 tools, 0 divergences |
+| **htsjdk-rs** (vendored at `9a3fbb5f`) | the I/O and math foundation | 103 conformance suites over 103 cases, 103 oracle-backed |
+| **picard-rs** (vendored at `444e84be`) | 121 Picard-origin tools, 121 with a covering array | 124 suites over 141 cases, 119 oracle-backed and 5 golden-pending; t=2 arrays at 1.000: 121 of 121 |
+| **gatk-rs** | 208 tools declared (191 GATK-origin) | 376 conformance suites over 381 cases, 376 oracle-backed. t=2 arrays at 1.000: 208 of 208. t=3 arrays: 11 committed, 11 measured, 11 at 1.000. Fuzzer: 208 tools, 0 divergences |
 
-Across the three repositories: **596 oracle-backed suites**. Inventory: **312 tools** (191 GATK-origin, 121 Picard-origin), ~13,363 arguments.
+Across the three repositories: **598 oracle-backed suites**. Inventory: **312 tools** (191 GATK-origin, 121 Picard-origin), ~13,363 arguments.
 <!-- counts:end -->
 The generated dashboard ([docs/STATUS.md](docs/STATUS.md)) puts **all 312 tools** in an
 oracle-backed state. What oracle-backed does not yet say is the whole argument surface.

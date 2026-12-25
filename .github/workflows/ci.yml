@@ -46,6 +46,9 @@ jobs:
       heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
       # The hours-long jobs (covering arrays, t=3, the fuzzer, the device) stay nightly, off the queue.
       full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # The integration tests' replay alone (16 runner-hours less than `full`): a pull request
+      # labelled `test-resources`, to measure tools/coverage/test_resources/measured.json.
+      replay: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'test-resources') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -201,7 +204,7 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --release ${{ needs.changes.outputs.packages }}
+      - run: cargo test --release --no-fail-fast ${{ needs.changes.outputs.packages }}
 
       - name: Which PairHMM kernels this runner held to the single pair, and what each costs
         if: contains(needs.changes.outputs.packages, 'gatk-engine') || needs.changes.outputs.packages == '--workspace'
@@ -284,7 +287,7 @@ jobs:
           sudo locale-gen fr_FR.UTF-8 || true
           LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 TZ=Asia/Kolkata \
             TMPDIR=/tmp/gatk-rs-elsewhere RUST_TEST_THREADS=1 \
-            cargo test --workspace --release
+            cargo test --workspace --release --no-fail-fast
 
       - name: Two clean builds of the same source are the same bytes
         # A port whose own build is not reproducible cannot support a claim that its output is.
@@ -713,8 +716,8 @@ jobs:
             suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/75"
-            slug: "port-limitations-gcnv-ploidy-paths"
-            suites: "port-limitations gcnv-ploidy-paths"
+            slug: "evidence-files-port-limitations-gcnv-ploidy-paths-jexl-variants"
+            suites: "evidence-files port-limitations gcnv-ploidy-paths jexl-variants"
     steps:
       - uses: actions/checkout@v7
 
@@ -1170,12 +1173,241 @@ jobs:
           path: tools/fuzz/findings/
           if-no-files-found: ignore
 
+  test-resources:
+    name: "The reference's integration tests, on both sides (shard ${{ matrix.shard }}/8)"
+    # V.12, criterion (1): every invocation GATK's `*IntegrationTest.java` makes on its
+    # `src/test/resources`, read statically into tools/coverage/test_resources/gatk.json, is run
+    # against the pinned oracle and against the port and compared like an array row. The number
+    # goes to tools/coverage/test_resources/measured.json, frozen from this job's artefacts like
+    # every other measurement; a divergence is a finding to fix or exclude in writing, not a red
+    # build. It loads (or rebuilds) the image itself, so the `test-resources` label runs it alone.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned GATK sources, without their LFS payloads
+        # The Android SDK is not ours, and the Broad's image (8.5 GB), which the R and python
+        # tools' reference runs in, does not fit beside the LFS files without the room.
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 tools/coverage/test_resources.py lfs-include --shard ${{ matrix.shard }}/8 > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        # Only the large files the shard's invocations name, kept between runs so the Broad's LFS
+        # is not downloaded from on every push.
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the shard's invocations name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        # Rebuilt from the pinned inputs when the cache entry was evicted, as the other jobs do.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar && rm /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: The Broad's image, where the R and python tools' reference runs
+        # Pulled here, not left to `docker run`: on 16 Dec every shard left it to that implicit pull,
+        # and each R and python row measured docker's exit 125 instead of the tool (run 49882774115).
+        # A pull that fails now fails here, by name. The room is the toolchains this job does not use.
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker pull -q --platform linux/amd64 "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+          df -h /
+
+      - name: nasm, which gkl-igzip needs to build, and h5py, which reads an HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm python3-h5py
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/test_resources.py run --gatk gatk-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/8 --jobs 2 --out test-resources-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-resources-shard-${{ matrix.shard }}
+          path: test-resources-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  test-resources-measured:
+    name: The integration tests' replay, folded into one measurement
+    needs: [changes, test-resources]
+    # Skipped with the shards; run when one of them failed, so what the others measured is kept.
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: test-resources-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/test-resources-committed.json
+          python3 tools/coverage/test_resources.py merge test-resources-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        # As the covering array's: a tool that matches fewer invocations than the committed file
+        # says, or diverges on one it matched, fails here with where the outputs part; one that
+        # matches more passes and asks for a re-freeze.
+        run: |
+          python3 tools/coverage/test_resources.py compare /tmp/test-resources-committed.json \
+            tools/coverage/test_resources/measured.json test-resources-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-test-resources
+          path: |
+            tools/coverage/test_resources/measured.json
+            test-resources-shard-*.json
+          if-no-files-found: error
+
+  picard-tests:
+    name: "Picard's own tests, on both sides (shard ${{ matrix.shard }}/2)"
+    # The same criterion for the Picard tools this port carries: every tool run Picard 3.5.0's
+    # `src/test/java` makes, read into tools/coverage/test_resources/picard.json (statically, and
+    # from a capture of Picard's own test run where a test builds its input in Java), is run as
+    # `gatk <Tool>` against the pinned oracle, whose GATK 4.7.0.0 bundles Picard 3.5.0, and against
+    # the port. Its number goes to measured.json's `picard` section.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Picard sources
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["sha"])')
+          git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/picard.git picard-src
+          test "$(git -C picard-src rev-parse HEAD)" = "$sha"
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: nasm, which gkl-igzip needs to build
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/picard_tests.py run --picard picard-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/2 --jobs 2 --out picard-tests-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: picard-tests-shard-${{ matrix.shard }}
+          path: picard-tests-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  picard-tests-measured:
+    name: Picard's tests' replay, folded into one measurement
+    needs: [changes, picard-tests]
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: picard-tests-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/picard-tests-committed.json
+          python3 tools/coverage/picard_tests.py merge picard-tests-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        run: |
+          python3 tools/coverage/picard_tests.py compare /tmp/picard-tests-committed.json \
+            tools/coverage/test_resources/measured.json picard-tests-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-picard-tests
+          path: |
+            tools/coverage/test_resources/measured.json
+            picard-tests-shard-*.json
+          if-no-files-found: error
+
   limit-proofs:
     name: The known limits, re-proven on native x86-64
     # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
     # that the reference does not reproduce itself there. Some of those proofs were measured under
-    # emulation on an arm64 laptop; this re-measures them on the runner: every suite concerned runs
-    # twice, and must differ with the rules off and agree with them on. On main and on demand only.
+    # emulation on an arm64 laptop; this re-measures them on the runner: every suite and witness
+    # runs twice, and must agree with the rules on and differ with each one off. On main and on demand only.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: oracle-image
     runs-on: ubuntu-latest
@@ -1202,10 +1434,37 @@ jobs:
           sudo rm -rf /usr/local/lib/android
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
 
-      - name: Run each limit's suites twice, and each array limit's witness rows
+      - name: The pinned GATK sources, without their LFS payloads
+        # A witness can be one of GATK's own tests, as `test-resources` replays them.
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 -c 'import json; print(*(w["test"] + "[%d]" % w["index"] for l in json.load(open("tools/reports/limits.json"))["limits"] for w in l.get("witness", []) if "test" in w), sep="\n")' > /tmp/witness-tests
+          python3 tools/coverage/test_resources.py lfs-include --only /tmp/witness-tests > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the witnesses' tests name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - name: h5py, which reads a witness's HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+
+      - name: Run each limit's suites twice, and each array limit's witnesses
         run: |
           lscpu | grep -E 'Model name|Architecture'
-          python3 tools/reports/prove_limits.py --out limit-proofs.json
+          python3 tools/reports/prove_limits.py --gatk gatk-src --out limit-proofs.json
 
       - name: Publish the proofs
         if: always()
@@ -1308,6 +1567,40 @@ jobs:
         # #1467: HaplotypeCaller and Mutect2 prepare assembly regions on that many threads.
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
+
+  hc-m2-threads:
+    name: HaplotypeCaller and Mutect2 at 1, 2, 4 and every core are the same bytes
+    needs: changes
+    # The window's inputs are assets of the draft release `validation-data-v1`, which only a token
+    # with `contents: write` can read (tools/validation/fetch-data.sh); a fork's token cannot.
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The token that can write is for the download below only.
+          persist-credentials: false
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          nasm -v
+
+      - name: Build the port binary, in the shipped profile
+        run: cargo build --profile dist -p gatk-cli
+
+      - name: Fetch the chr20 window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/validation/fetch-data.sh "$RUNNER_TEMP/window"
+
+      - name: The window at each thread count
+        # docs/hc-m2-threads.md: a parallel path has to be proved byte-equal, not concordant.
+        timeout-minutes: 60
+        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --window "$RUNNER_TEMP/window"
 
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
@@ -1500,10 +1793,23 @@ jobs:
         # here, so a freeze that does not regenerate it fails.
         run: python3 tools/reports/generate.py --check
 
+      - name: The integration tests' replay is consistent with what it replays
+        # Without the oracle: every invocation of tools/coverage/test_resources/gatk.json that a
+        # ported tool makes is replayed or excluded in writing, and the committed counts are the
+        # ones the extraction, the exclusions and the manifest give today.
+        run: python3 tools/coverage/test_resources.py check
+
+      - name: Picard's tests' replay is consistent with what it replays
+        # The same for tools/coverage/test_resources/picard.json and measured.json's `picard`.
+        run: python3 tools/coverage/picard_tests.py check
+
       - name: The covering array's masks are the declared ones
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
+
+      - name: The prover of the limits refuses a witness that shows nothing
+        run: python3 tools/reports/check_prove_limits.py
 
       - name: The covering arrays are made from the fixtures
         # An array generated without its fixtures has rows with nothing to read, which match.
@@ -1580,9 +1886,14 @@ jobs:
       - argument-coverage-t3
       - argument-coverage-t3-merge
       - fuzz
+      - test-resources
+      - test-resources-measured
+      - picard-tests
+      - picard-tests-measured
       - limit-proofs
       - nvscorevariants
       - spark-threads
+      - hc-m2-threads
       - oracle-with-r
       - pure-rust
       - inventory

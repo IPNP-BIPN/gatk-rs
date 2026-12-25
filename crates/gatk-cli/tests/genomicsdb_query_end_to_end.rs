@@ -147,21 +147,6 @@ fn replay(text: &str, root: &std::path::Path) {
 fn refusals() {
     let dump = "genomicsdb-query-dump";
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
-    // Two import batches write two fragments to each array.
-    let imported = gatk_cli::run(&to(&[
-        "GenomicsDBImport",
-        "-V",
-        &format!("{dump}/cg_a.g.vcf"),
-        "-V",
-        &format!("{dump}/cg_b.g.vcf"),
-        "-L",
-        "chr1",
-        "--batch-size",
-        "1",
-        "--genomicsdb-workspace-path",
-        &format!("{dump}/ws-batches"),
-    ]));
-    assert_eq!(imported.status, 0, "{}", imported.stderr);
     let reference = format!("{dump}/cgv_ref.fasta");
     let select = |variant: &str, extra: &[&str]| -> Vec<String> {
         let mut argv = to(&[
@@ -176,21 +161,78 @@ fn refusals() {
         argv.extend(to(extra));
         argv
     };
-    let workspace = format!("gendb://{dump}/ws");
-    for (label, argv) in [
-        (
-            "bcf-codec",
-            select(&workspace, &["--genomicsdb-use-bcf-codec"]),
-        ),
-        ("cloud", select("gendb.gs://bucket/ws", &[])),
-        (
-            "two-fragments",
-            select(&format!("gendb://{dump}/ws-batches"), &[]),
-        ),
-    ] {
+    // The BCF codec is read, not refused: its records are the reference's, measured in gatk-tools.
+    let bcf = gatk_cli::run(&select(
+        &format!("gendb://{dump}/ws"),
+        &["--genomicsdb-use-bcf-codec"],
+    ));
+    assert_eq!(bcf.status, 0, "bcf-codec: {}", bcf.stderr);
+    let ran = gatk_cli::run(&select("gendb.gs://bucket/ws", &[]));
+    assert_ne!(ran.status, 0);
+    assert!(ran.stderr.contains(PORT_OWN), "cloud: {}", ran.stderr);
+}
+
+/// The samples read the same however they were laid out: a fragment for each batch, one more by an
+/// update, both contigs in one array. The golden's `select` run is the reference's reading.
+fn layouts(text: &str, root: &std::path::Path) {
+    let prefix = "out\tselect\t";
+    let expected = (text.lines())
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(unescape)
+        .expect("the golden's selection");
+    // The import's own command line is in the header.
+    let content = |vcf: &str| -> Vec<String> {
+        (vcf.lines())
+            .filter(|line| !line.starts_with("##GATKCommandLine"))
+            .map(str::to_string)
+            .collect()
+    };
+    let run = |command: String| {
+        let argv: Vec<String> = command.split(' ').map(str::to_string).collect();
         let ran = gatk_cli::run(&argv);
-        assert_ne!(ran.status, 0, "{label}");
-        assert!(ran.stderr.contains(PORT_OWN), "{label}: {}", ran.stderr);
+        assert_eq!(ran.status, 0, "{command}: {}", ran.stderr);
+    };
+    let dump = "genomicsdb-query-dump";
+    let input = |sample: &str| format!(" -V {dump}/{sample}.g.vcf");
+    let (a, b, c) = (input("cg_a"), input("cg_b"), input("cg_c"));
+    let merge = "--merge-contigs-into-num-partitions";
+    for (name, options, update) in [
+        ("batches", "--batch-size 1".to_string(), false),
+        ("update", String::new(), true),
+        ("merged", format!("{merge} 1"), false),
+        ("merged-update", format!("{merge} 1 --batch-size 1"), true),
+        ("merged-apart", format!("{merge} 2"), true),
+    ] {
+        let workspace = format!("{dump}/ws-{name}");
+        let options = format!("GenomicsDBImport -L chr1 -L chr2 {options}");
+        let options = options.trim_end();
+        let samples = if update {
+            format!("{a}{b}")
+        } else {
+            format!("{a}{b}{c}")
+        };
+        run(format!(
+            "{options}{samples} --genomicsdb-workspace-path {workspace}"
+        ));
+        if name == "merged-apart" {
+            let arrays = ["0", "1"].map(|array| format!("{workspace}/{array}/__array_schema.tdb"));
+            assert!(arrays
+                .iter()
+                .all(|array| std::path::Path::new(array).is_file()));
+        }
+        if update {
+            run(format!(
+                "GenomicsDBImport{c} --genomicsdb-update-workspace-path {workspace}"
+            ));
+        }
+        let output = format!("{dump}/out/{name}.vcf");
+        run(format!(
+            "SelectVariants -R {dump}/cgv_ref.fasta -V gendb://{workspace} -O {output} \
+             --add-output-vcf-command-line false"
+        ));
+        let produced = std::fs::read_to_string(&output).expect("the selection");
+        let produced = masked(&produced, &root.display().to_string());
+        assert_eq!(content(&produced), content(&expected), "{name}");
     }
 }
 
@@ -208,11 +250,161 @@ fn the_callers_read_the_workspace_as_the_reference_does() {
     let text = corpus::read_golden(&golden);
     replay(&text, &root);
     refusals();
+    layouts(&text, &root);
     let (plain, all) = plain_records_are_inert(
         "genomicsdb-query-dump/ws",
         "genomicsdb-query-dump/cgv_ref.fasta",
     );
     assert!(plain > 0 && plain < all, "{plain} plain records of {all}");
+}
+
+/// A query cut into pieces is the query: over reference blocks and SNPs, where each piece starts from
+/// the calls the one before leaves, and over deletions with a SNP inside. The import ends these before
+/// the SNP but for their first cell, so a piece that begins in one finds another end than the query,
+/// and has to be scanned again.
+#[test]
+fn a_query_on_threads_is_the_query() {
+    use gatk_tools::genomicsdb_query::{ExportOptions, Workspace};
+    struct Bases;
+    impl gatk_tools::gvcf_blocks::ReferenceBase for Bases {
+        fn base(&mut self, _: &str, position: i64) -> u8 {
+            b"ACGT"[position as usize % 4]
+        }
+    }
+    let root = std::env::temp_dir().join(format!("gatk-cli-gendb-threads-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("a scratch directory");
+    let root = root.canonicalize().expect("a scratch directory");
+    let workspace = root.join("ws").display().to_string();
+    let mut import = vec!["GenomicsDBImport".to_string()];
+    for sample in 0..3 {
+        let mut text = format!(
+            "##fileformat=VCFv4.2\n\
+             ##ALT=<ID=NON_REF,Description=\"Any\">\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"d\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"d\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"d\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"d\">\n\
+             ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"d\">\n\
+             ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"d\">\n\
+             ##contig=<ID=chr1,length=1000000>\n\
+             ##contig=<ID=chr2,length=1000000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts{sample}\n"
+        );
+        let block = |contig: &str, start: usize, end: usize| {
+            let depth = 10 + start % 23;
+            format!(
+                "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT:DP:GQ:MIN_DP:PL\t\
+                 0/0:{depth}:{depth}:{depth}:0,{depth},{}\n",
+                depth * 9
+            )
+        };
+        let variant = |contig: &str, start: usize, reference: &str, alternate: &str| {
+            let quality = 20 + start % 41;
+            format!(
+                "{contig}\t{start}\t.\t{reference}\t{alternate},<NON_REF>\t{quality}\t.\tDP=9\t\
+                 GT:AD:DP:GQ:PL\t0/1:4,5,0:9:{quality}:{quality},0,90,99,99,200\n"
+            )
+        };
+        let mut start = 1 + sample;
+        while start < 60_000 {
+            let end = start + (start * 7 + sample) % 11;
+            text += &match (start + sample) % 5 {
+                0 => variant("chr1", start, "A", "C"),
+                _ => block("chr1", start, end),
+            };
+            start = if (start + sample) % 5 == 0 {
+                start + 1
+            } else {
+                end + 1
+            };
+        }
+        let long = "A".repeat(80);
+        for period in 0..3_500 {
+            let start = 1 + period * 100 + sample * 33;
+            text += &variant("chr2", start, &long, "A");
+            text += &variant("chr2", start + 40, "A", "G");
+            text += &block("chr2", start + 80, start + 99);
+        }
+        let path = root.join(format!("s{sample}.g.vcf")).display().to_string();
+        std::fs::write(&path, text).expect("a fixture");
+        std::fs::write(format!("{path}.idx"), b"").expect("an index");
+        import.extend(["-V".to_string(), path]);
+    }
+    let rest = ["-L", "chr1", "-L", "chr2", "--genomicsdb-workspace-path"];
+    import.extend(rest.map(str::to_string));
+    import.push(workspace.clone());
+    let imported = gatk_cli::run(&import);
+    assert_eq!(imported.status, 0, "{}", imported.stderr);
+    // The same samples again, a fragment for each: the pieces of every fragment meet in the query.
+    let batched = format!("{workspace}-batched");
+    import.pop();
+    import.extend([batched.clone(), "--batch-size".to_string(), "1".to_string()]);
+    let imported = gatk_cli::run(&import);
+    assert_eq!(imported.status, 0, "{}", imported.stderr);
+
+    let open = |path: &str| Workspace::open(std::path::Path::new(path)).expect("the workspace");
+    let (workspace, batched) = (open(&workspace), open(&batched));
+    let options = ExportOptions {
+        produce_gt: true,
+        max_diploid_alt_alleles: 50,
+        max_genotype_count: 1024,
+        drop_plain_reference_blocks: None,
+    };
+    for array in workspace.arrays() {
+        let whole = (array.start, array.end);
+        for (begin, end) in [
+            whole,
+            (20_011, 290_000),
+            (59_000, 59_500),
+            (900_000, 900_001),
+        ] {
+            let mut expected = String::new();
+            workspace
+                .stream(array, begin, end, &options, &mut Bases, &mut expected)
+                .expect("the query");
+            for (workspace, threads) in [
+                (&workspace, 1),
+                (&workspace, 4),
+                (&batched, 1),
+                (&batched, 4),
+            ] {
+                let array = (workspace.arrays().iter())
+                    .find(|other| other.contig == array.contig)
+                    .expect("the array");
+                let mut text = String::new();
+                let (pieces, again) = workspace
+                    .stream_on(
+                        threads,
+                        array,
+                        begin,
+                        end,
+                        &options,
+                        || Ok(Bases),
+                        &mut |some| {
+                            text += some;
+                            some.clear();
+                            Ok(())
+                        },
+                    )
+                    .expect("the query");
+                assert!(text == expected, "{} {begin}-{end}", array.contig);
+                if (begin, end) == whole {
+                    assert!(!text.is_empty());
+                    let wanted = if threads == 1 { 1..2 } else { 3..20 };
+                    assert!(wanted.contains(&pieces), "{pieces} pieces");
+                    let every = if array.contig == "chr1" {
+                        0
+                    } else {
+                        pieces - 1
+                    };
+                    assert_eq!(again, every, "{} of {pieces} pieces", array.contig);
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&root).expect("the scratch directory");
 }
 
 /// Every record of a whole-workspace query, with GenotypeGVCFs' export options, that the plain

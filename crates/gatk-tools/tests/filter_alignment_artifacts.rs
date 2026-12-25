@@ -3,9 +3,10 @@
 //!
 //! Golden from `tools/readfilter-conformance/FilterAlignmentArtifactsDump.java`.
 //!
-//! The realignment itself is BWA's and the assembly that makes the unitigs is the Mutect2
-//! assembler's; neither is measured or ported. What is compared here is the two rules the tool
-//! owns, and the filter decision they feed.
+//! What is compared here is the rules the tool owns: the reads that support a call, the joint
+//! alignments, the filter decision they feed, and the unitigs, whose expected values are what the
+//! same methods of GATK 4.7.0.0 answered. The alignments are BWA's, and the whole tool is measured
+//! by its covering array.
 //!
 //! # What this suite is for
 //!
@@ -16,13 +17,19 @@
 //!  * **the tolerance loop freezing the sum once one element qualifies**;
 //!  * **two unitigs joining only on the same strand and within the padding**;
 //!  * **the best-scoring alignment of each unitig being the one kept**;
-//!  * **and the filter needing BOTH differences to fall below their thresholds.**
+//!  * **the filter needing BOTH differences to fall below their thresholds**;
+//!  * **and a unitig ending where one read alone, or half of them deleted, covers a locus.**
 
 use gatk_corpus as corpus;
 use gatk_tools::filter_alignment_artifacts::{
-    decide, find_joint_alignments, read_index_for_reference_coordinate, supports_variant,
-    Alignment, Read, Variant, ALIGNMENT_ARTIFACT_FILTER_NAME,
+    decide, find_joint_alignments, supports_variant, unitigs, Alignment, Variant,
+    ALIGNMENT_ARTIFACT_FILTER_NAME,
 };
+use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
+use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::{Tag, TagValue, Tags};
+use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::variant::VariantContext;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -53,39 +60,32 @@ fn joint(text: &str, label: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn parse_cigar(text: &str) -> Vec<(char, i32)> {
-    let mut out = Vec::new();
-    let mut digits = String::new();
-    for character in text.chars() {
-        if character.is_ascii_digit() {
-            digits.push(character);
-        } else {
-            out.push((character, digits.parse().expect("a length")));
-            digits.clear();
-        }
-    }
-    out
-}
-
-fn read(start: i32, cigar: &str, bases: &str) -> Read {
-    Read {
-        name: "r".to_string(),
-        start,
-        cigar: parse_cigar(cigar),
-        bases: bases.as_bytes().to_vec(),
+fn read(start: i32, cigar: &str, bases: &str) -> BamRecord {
+    let mut tags = Tags::new();
+    tags.insert(Tag::new(b"RG"), TagValue::Str("g".to_string()));
+    BamRecord {
+        read_name: "r".to_string(),
+        reference_index: 0,
+        alignment_start: start,
+        mapping_quality: 60,
+        cigar: htsjdk_bam::text_parse::parse_cigar(cigar).expect("a cigar"),
+        read_bases: bases.as_bytes().to_vec(),
+        base_qualities: vec![30; bases.len()],
+        tags,
+        ..Default::default()
     }
 }
 
 fn variant(start: i32, reference: &str, alternate: &str) -> Variant {
-    Variant {
-        start,
-        reference: reference.as_bytes().to_vec(),
-        alternates: vec![alternate.as_bytes().to_vec()],
-    }
+    let alleles = vec![
+        Allele::from_str(reference, true).expect("a reference allele"),
+        Allele::from_str(alternate, false).expect("an alternate allele"),
+    ];
+    Variant::from(&VariantContext::new("chr1", i64::from(start), alleles))
 }
 
 /// The dump's fifteen cases, restated here exactly as it built them.
-fn cases() -> Vec<(&'static str, Read, Variant, i32)> {
+fn cases() -> Vec<(&'static str, BamRecord, Variant, i32)> {
     let twenty = "ACGTACGTACGTACGTACGT";
     let twenty_four = "ACGTACGTACGTACGTACGTACGT";
     vec![
@@ -376,16 +376,9 @@ fn a_snp_is_matched_by_bases_unless_the_position_was_deleted() {
     assert!(!support(&text, "snp-not-covered"));
     assert!(!support(&text, "snp-in-deletion"));
 
-    // The deleted case really does find an offset: the coordinate is bracketed by the deletion,
-    // which consumes no read bases, so the index is the last one BEFORE it and the operator is
-    // `D`. Only that operator refuses it.
+    // The coordinate does have a place in the read, the last base before the deletion. A SNP whose
+    // alternate IS that base is still refused, so it is the operator and nothing else that decides.
     let deleted = read(1000, "3M5D12M", "ACGTACGTACGTACG");
-    let index = read_index_for_reference_coordinate(&deleted, 1005).expect("an index");
-    assert_eq!(index.operator, 'D');
-    assert_eq!(index.offset, 3, "the last base before the deletion");
-    // A SNP whose alternate IS the base at that offset is still refused, so it is the operator and
-    // nothing else that decides.
-    assert_eq!(deleted.bases[index.offset], b'T');
     assert!(!supports_variant(&deleted, &variant(1005, "A", "T"), 0));
     // A read with no deletion at the same offset does support a SNP.
     assert!(supports_variant(
@@ -407,21 +400,38 @@ fn an_insertion_is_never_supported_by_an_insertion_at_tolerance_zero() {
         "but an I cannot be reached"
     );
 
-    // The reason: the coordinate maps PAST the inserted bases, so the offset is 9 while the sum
-    // reaches 5 and then 9 only after adding the insertion's own length.
-    let inserted = read(1000, "5M4I15M", "ACGTACGTACGTACGTACGTACGT");
-    let index = read_index_for_reference_coordinate(&inserted, 1005).expect("an index");
-    assert_eq!(index.offset, 9);
-    // The deletion's coordinate, by contrast, maps to 5, which is where the sum lands.
-    let deleted = read(1000, "5M4D15M", "ACGTACGTACGTACGTACGT");
-    assert_eq!(
-        read_index_for_reference_coordinate(&deleted, 1005)
-            .expect("an index")
-            .offset,
-        5
-    );
+    // The coordinate maps PAST the inserted bases, so the offset is 9 while the sum reaches 5 and
+    // then 9 only after adding the insertion's own length. The deletion's coordinate maps to 5.
     // Widening the tolerance is what reaches the I, and it does so by freezing the sum at 0.
     assert!(support(&text, "ins-tolerant-insertion"));
+}
+
+/// A soft clip after a hard one is counted from the read's first base, a symbolic allele is a
+/// deletion for having no bases, and `*` is a base no read has.
+#[test]
+fn clips_and_alleles_the_golden_has_none_of() {
+    let bases = "ACGTACGTACGTACGTACGT";
+    let clipped = read(1010, "5H10S10M", bases);
+    assert!(supports_variant(&clipped, &variant(1005, "A", "C"), 0));
+    assert!(!supports_variant(&clipped, &variant(1005, "A", "G"), 0));
+
+    let symbolic = variant(1005, "A", "<DEL>");
+    assert!(supports_variant(
+        &read(1000, "5M4D15M", bases),
+        &symbolic,
+        0
+    ));
+    let inserted = read(1000, "5M4I11M", bases);
+    assert!(!supports_variant(&inserted, &symbolic, 100));
+    // It is no SNP, so its place inside a deletion does not refuse it.
+    let deleted = read(1000, "3M5D12M", &bases[..15]);
+    assert!(supports_variant(&deleted, &symbolic, 100));
+
+    assert!(!supports_variant(
+        &read(1000, "20M", bases),
+        &variant(1005, "A", "*"),
+        0
+    ));
 }
 
 /// A sum that steps over the offset never lands on it, and the loop stops advancing once one
@@ -475,6 +485,32 @@ fn two_unitigs_join_only_on_the_same_strand() {
     assert_eq!(joint(&text, "two-loci").len(), 2);
 }
 
+/// Both intervals are padded by half the length, rounded down, and must then share a base.
+#[test]
+fn two_unitigs_join_when_the_length_spans_the_gap() {
+    let joined = |gap: i32, length: i32| {
+        let unitigs = [1000, 1100 + gap].map(|at| vec![alignment(0, at, at + 100, 90, 0, false)]);
+        !find_joint_alignments(&unitigs, length).is_empty()
+    };
+    assert!(joined(900, 1000));
+    assert!(joined(999, 1000));
+    assert!(!joined(1000, 1000));
+    assert!(joined(997, 999));
+    assert!(!joined(998, 999));
+    // A negative length narrows them, here to nothing.
+    assert!(!joined(-100, -200));
+}
+
+/// Of several alignments of one score the leftmost is kept, as in broadinstitute/gatk#9618.
+#[test]
+fn the_leftmost_of_equal_alignments_is_kept() {
+    let near = alignment(0, 1050, 1150, 95, 1, false);
+    let far = alignment(0, 1200, 1300, 95, 4, false);
+    let first = vec![alignment(0, 1000, 1100, 100, 0, false)];
+    let groups = find_joint_alignments(&[first, vec![far, near.clone()]], 1000);
+    assert_eq!(groups[0][1], near);
+}
+
 /// Another contig filters outright; otherwise BOTH differences must fall below their thresholds.
 #[test]
 fn the_filter_needs_both_differences() {
@@ -517,5 +553,78 @@ fn the_filter_needs_both_differences() {
     assert!(!by_mismatches.filtered);
     assert_eq!(by_mismatches.score_difference, Some(1), "still reported");
 
-    assert_eq!(ALIGNMENT_ARTIFACT_FILTER_NAME, "alignment_artifact");
+    assert_eq!(ALIGNMENT_ARTIFACT_FILTER_NAME, "alignment");
+}
+
+/// The consensus of pileups: a base for each locus, but where deletions make up half of it; the
+/// commonest insertion where more than half of the reads have one; and nothing of a locus only one
+/// read covers, or of a unitig of 30 bases. Each expectation is what `getUnitigs` answered.
+#[test]
+fn unitigs_are_the_consensus_of_contiguous_pileups() {
+    let mut header = SamHeader::new();
+    header.sequences.push(SequenceRecord::new("chr1", 100_000));
+    let mut group = ReadGroup::new("g");
+    group.attributes.set("SM", "s");
+    header.read_groups.push(group);
+    let samples = ["s".to_string()];
+    let of = |reads: &[(i32, &str, &str)]| -> Vec<String> {
+        let reads: Vec<BamRecord> = (reads.iter())
+            .map(|(start, cigar, bases)| read(*start, cigar, bases))
+            .collect();
+        (unitigs(&reads, &header, &samples)
+            .expect("the unitigs")
+            .iter())
+        .map(|unitig| String::from_utf8_lossy(unitig).into_owned())
+        .collect()
+    };
+    let bases = "ACGGTCATTGCAGGCTTAACCGTTAGGCATCCGATTACAGGCTTTAGACCATGCAAGTCC";
+    let whole = (100, "60M", bases);
+    let with = |at: usize, removed: usize, added: &str| {
+        format!("{}{added}{}", &bases[..at], &bases[at + removed..])
+    };
+
+    // The first locus has one read, and the one other base is outvoted.
+    let other = with(20, 1, "T");
+    let staggered = [whole, (101, "59M", &other[1..]), (102, "58M", &bases[2..])];
+    assert_eq!(of(&staggered), [&bases[1..]]);
+    assert!(of(&[whole]).is_empty());
+
+    // Two reads side by side are one unitig; past a locus without reads is another; 30 are too few.
+    let short = &bases[..30];
+    let gap = [whole, whole, (160, "30M", short), (160, "30M", short)];
+    let after = [(191, "60M", bases), (191, "60M", bases)];
+    let few = [(300, "30M", short), (300, "30M", short)];
+    let joined = format!("{bases}{short}");
+    assert_eq!(
+        of(&[&gap[..], &after, &few].concat()),
+        [joined.as_str(), bases]
+    );
+
+    // Two of five reads are half of them, an integer division.
+    let less = with(25, 2, "");
+    let deleted = (100, "25M2D33M", less.as_str());
+    assert_eq!(
+        of(&[deleted, deleted, whole, whole, whole]),
+        [less.as_str()]
+    );
+    assert_eq!(of(&[deleted, whole, whole, whole, whole]), [bases]);
+
+    // Of two insertions as common the one a `HashMap` gives first, whichever read comes first.
+    let (ca, gt) = (with(25, 0, "CA"), with(25, 0, "GT"));
+    let [ca_read, gt_read] = [&ca, &gt].map(|bases| (100, "25M2I35M", bases.as_str()));
+    assert_eq!(
+        of(&[ca_read, ca_read, gt_read, gt_read, whole]),
+        [gt.as_str()]
+    );
+    assert_eq!(
+        of(&[gt_read, ca_read, ca_read, whole, whole]),
+        [ca.as_str()]
+    );
+    assert_eq!(of(&[ca_read, ca_read, whole, whole]), [bases]);
+
+    // A base no read calls, and one two reads call differently.
+    let (uncalled, called) = (with(30, 1, "N"), with(30, 1, "A"));
+    let uncalled = (100, "60M", uncalled.as_str());
+    assert_eq!(of(&[uncalled, uncalled]), [called.as_str()]);
+    assert_eq!(of(&[whole, (100, "60M", &called)]), [called.as_str()]);
 }

@@ -29,6 +29,7 @@
 
 use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::AlleleError;
 
 use crate::alignment_utils::AlignmentError;
@@ -43,10 +44,11 @@ use crate::haplotype::Haplotype;
 use crate::haplotype_alignment::HaplotypeCigarError;
 use crate::interval::SimpleInterval;
 use crate::kbest_haplotype::find_best_haplotypes;
-use crate::read_pileup::sample_name;
+use crate::read_group;
 use crate::read_threading_graph::junction_trees::{self, JunctionTreeError};
 use crate::read_threading_graph::{
-    prune_adaptive, prune_low_weight_chains, AdaptivePruning, GraphError, ReadThreadingGraph,
+    has_non_unique_kmers, prune_adaptive, prune_low_weight_chains, AdaptivePruning, GraphError,
+    ReadThreadingGraph,
 };
 use crate::seq_graph::{SeqGraph, SeqGraphError};
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
@@ -475,45 +477,42 @@ impl ReadThreadingAssembler {
 
     /// `ReadClipper.hardClipSoftClippedBases` over the region's reads, each with its sample: what
     /// `runLocalAssembly` hands to `assemble`.
-    pub fn hard_clipped_reads(
+    pub fn hard_clipped_reads<'a>(
         &self,
-        region: &AssemblyRegion,
-        header: &SamHeader,
-    ) -> Result<Vec<SampleRead>, AssemblerError> {
+        region: &'a AssemblyRegion,
+        header: &'a SamHeader,
+    ) -> Result<Vec<SampleRead<'a>>, AssemblerError> {
+        let sample =
+            |read: &BamRecord| read_group::attribute(read, header, "SM").unwrap_or(NULL_SAMPLE);
+        let clip_header = region.clip_header(header);
         // `readErrorCorrector.correctReads(assemblyRegion.getReads())`. The k-mer corrector of
         // `--error-correct-reads` is never given any k-mers, so it corrects nothing.
-        let corrected;
-        let reads = if self.pileup_error_correction_log_odds == f64::NEG_INFINITY {
-            region.reads()
-        } else {
-            corrected = crate::pileup_read_error_corrector::correct_reads(
-                region.reads(),
-                header,
-                self.pileup_error_correction_log_odds,
-            )
-            .map_err(AssemblerError::IllegalState)?;
-            &corrected[..]
-        };
-        reads
-            .iter()
-            .map(|read| {
-                // Only the bases and qualities are kept: a read with no soft clip is not copied.
-                let (bases, qualities) =
-                    match hard_clip_soft_clipped_bases_cow(read, region.clip_header(header), 0)
-                        .map_err(AssemblerError::Clip)?
-                    {
-                        Cow::Borrowed(read) => {
-                            (read.read_bases.clone(), read.base_qualities.clone())
-                        }
-                        Cow::Owned(clipped) => (clipped.read_bases, clipped.base_qualities),
-                    };
+        if self.pileup_error_correction_log_odds == f64::NEG_INFINITY {
+            let reads = region.reads().iter().map(|read| {
+                let (bases, qualities) = hard_clipped(read, clip_header)?;
                 Ok(SampleRead {
-                    sample: sample_name(read, header).unwrap_or_else(|| NULL_SAMPLE.to_string()),
+                    sample: sample(read),
                     bases,
                     qualities,
                 })
+            });
+            return reads.collect();
+        }
+        let corrected = crate::pileup_read_error_corrector::correct_reads(
+            region.reads(),
+            header,
+            self.pileup_error_correction_log_odds,
+        )
+        .map_err(AssemblerError::IllegalState)?;
+        let reads = corrected.iter().map(|read| {
+            let (bases, qualities) = hard_clipped(read, clip_header)?;
+            Ok(SampleRead {
+                sample: sample(read),
+                bases: bases.into_owned().into(),
+                qualities: qualities.into_owned().into(),
             })
-            .collect()
+        });
+        reads.collect()
     }
 
     /// `findBestPaths`, writing into the result set.
@@ -673,7 +672,7 @@ impl ReadThreadingAssembler {
         graph.set_threading_start_only_at_existing_vertex(!self.recover_dangling_branches);
         graph.add_sequence(&ref_bases, true)?;
         for read in reads {
-            graph.add_read(&read.sample, &read.bases, &read.qualities)?;
+            graph.add_read(read.sample, &read.bases, &read.qualities)?;
         }
         graph.build_graph_if_necessary()?;
         let mut dot = self.dot_file_printer(ref_haplotype, kmer_size);
@@ -833,7 +832,7 @@ impl ReadThreadingAssembler {
         graph.set_threading_start_only_at_existing_vertex(!self.recover_dangling_branches);
         graph.add_sequence(&ref_bases, true)?;
         for read in reads {
-            graph.add_read(&read.sample, &read.bases, &read.qualities)?;
+            graph.add_read(read.sample, &read.bases, &read.qualities)?;
         }
         graph.build_graph_if_necessary()?;
         let mut dot = self.dot_file_printer(ref_haplotype, kmer_size);
@@ -1064,10 +1063,27 @@ fn aligned_haplotype(
 /// A read as the graph takes it: its sample, and its bases and qualities once soft clips are hard
 /// clipped.
 #[derive(Debug, Clone)]
-pub struct SampleRead {
-    pub sample: String,
-    pub bases: Vec<u8>,
-    pub qualities: Vec<u8>,
+pub struct SampleRead<'a> {
+    pub sample: &'a str,
+    pub bases: Cow<'a, [u8]>,
+    pub qualities: Cow<'a, [u8]>,
+}
+
+/// `ReadClipper.hardClipSoftClippedBases`, of which only the bases and qualities are kept: a read
+/// with no soft clip is not copied.
+#[allow(clippy::type_complexity)]
+fn hard_clipped<'a>(
+    read: &'a BamRecord,
+    clip_header: Option<&'a SamHeader>,
+) -> Result<(Cow<'a, [u8]>, Cow<'a, [u8]>), AssemblerError> {
+    let clipped = hard_clip_soft_clipped_bases_cow(read, clip_header, 0);
+    Ok(match clipped.map_err(AssemblerError::Clip)? {
+        Cow::Borrowed(read) => (
+            Cow::Borrowed(&read.read_bases),
+            Cow::Borrowed(&read.base_qualities),
+        ),
+        Cow::Owned(clipped) => (clipped.read_bases.into(), clipped.base_qualities.into()),
+    })
 }
 
 /// `cleanupSeqGraph`.
@@ -1096,12 +1112,6 @@ fn cleanup_seq_graph(
     }
     dot.save_seq(graph, "final")?;
     Ok(AssemblyStatus::AssembledSomeVariation)
-}
-
-/// `ReadThreadingGraph.determineNonUniqueKmers` over the reference is not empty.
-fn has_non_unique_kmers(sequence: &[u8], kmer_size: usize) -> bool {
-    let mut kmers = crate::read_threading_graph::RepeatedKmers::default();
-    !kmers.find(sequence, kmer_size).is_empty()
 }
 
 /// `pathIsTooDivergentFromReference`: the CIGAR has an N.
