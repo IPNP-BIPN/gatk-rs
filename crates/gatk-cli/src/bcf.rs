@@ -125,7 +125,7 @@ pub(crate) fn read_as_text(path: &str) -> Result<String, Thrown> {
     for record in file.records {
         let line = encoder
             .encode(&record)
-            .map_err(|error| thrown("java.lang.IllegalStateException", format!("{error:?}")))?;
+            .map_err(crate::runners::encode_refusal)?;
         text.push_str(&line);
         text.push('\n');
         kept.entry(line).or_default().push(Kept {

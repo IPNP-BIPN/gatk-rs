@@ -391,9 +391,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let reference =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let reference = open_reference(&reference_path)?;
     let samples = gatk_tools::haplotype_caller::samples_from_header(&header);
     let normal_samples = arguments(parser, "normal-sample");
     for normal in &normal_samples {
@@ -439,7 +437,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         }
         let sequence =
             (usize::try_from(read.reference_index).ok()).and_then(|i| header.sequences.get(i));
-        let contig = || reference.contig(&sequence?.name);
+        let contig = || Some(reference.contig(&sequence?.name));
         m2::palindrome_artifact_clip(read, &header, contig)
             .map(Some)
             .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
@@ -489,6 +487,8 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     let emit_reference_confidence = emit_mode != "NONE";
     let min_af = double_or(parser, "minimum-allele-fraction", 0.0);
     super::haplotype_caller::artificial_haplotype_recovery_refusal(parser)?;
+    let illegal_argument =
+        |message| Thrown::non_user("java.lang.IllegalArgumentException", message);
     // `createLikelihoodCalculationEngine`: DRAGstr's gap penalties in the PairHMM and the flow
     // HMM unless `--dont-use-dragstr-pair-hmm-scores`; Mutect2 reads DRAGstr nowhere else, so
     // `--dragstr-het-hom-ratio` changes nothing.
@@ -507,6 +507,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
                     .and_then(|name| gatk_tools::haplotype_bam_writer::WriterType::parse(&name))
                     .unwrap_or(gatk_tools::haplotype_bam_writer::WriterType::CalledHaplotypes),
                 path: std::path::PathBuf::from(path),
+                closes: true,
                 create_index: flag(parser, "create-output-bam-index"),
                 create_md5: flag(parser, "create-output-bam-md5"),
                 level,
@@ -644,7 +645,10 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             "max-suspicious-reads-per-alignment-start",
             0,
         ),
-        downsampling_stride: number_or(parser, "downsampling-stride", 1),
+        downsampling_stride: match number_or(parser, "downsampling-stride", 1) {
+            ..=0 => return Err(illegal_argument("stride must be > 0")),
+            stride => stride,
+        },
         assembler: {
             let mut assembler = super::haplotype_caller::assembler_arguments(
                 parser,
@@ -656,7 +660,8 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         independent_mates: flag(parser, "independent-mates"),
         emit_reference_confidence,
         somatic_ref_confidence:
-            gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af),
+            gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af)
+                .map_err(illegal_argument)?,
     };
     let feature_input = |name: &str| match argument(parser, name) {
         Some(path) => resource(parser, &path),
@@ -905,7 +910,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             f1r2_files = output.f1r2_files;
             (output.callable_sites, None)
         }
-        Err(error) if error.class == "PortLimitation" => return Err(limitation(&error.message)),
+        Err(error) if error.class == PORT_LIMITATION => return Err(limitation(&error.message)),
         Err(error) => (
             0,
             Some(super::walk_failure(
@@ -986,8 +991,7 @@ impl CallWriter<'_> {
         };
         for call in calls {
             if self.stopped.is_none() {
-                self.stopped = (combiner.submit(call).err())
-                    .map(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+                self.stopped = (combiner.submit(call).err()).map(|error| engine_refused(&error));
             }
         }
         let ready = combiner.drain();
@@ -1111,7 +1115,7 @@ fn resource(parser: &Parser, path: &str) -> Result<m2::Resource, Thrown> {
         Ok(std::cell::RefCell::new(Box::new(
             move |contig, start, end| {
                 (lookup.query(contig, start, end)).map_err(|thrown| match thrown.exception {
-                    STREAMED_RUN_RESTART => ("PortLimitation", super::misindexed(&path)),
+                    STREAMED_RUN_RESTART => (PORT_LIMITATION, super::misindexed(&path)),
                     class => (class, thrown.message.unwrap_or_default()),
                 })?;
                 let found = lookup.over(contig, start.into(), end.into());

@@ -142,11 +142,14 @@ pub struct SomaticRefConfidence {
 
 impl SomaticRefConfidence {
     /// The constructor's prior, from `--minimum-allele-fraction`.
-    pub fn from_min_af(min_af: f64) -> SomaticRefConfidence {
-        SomaticRefConfidence {
+    pub fn from_min_af(min_af: f64) -> Result<SomaticRefConfidence, &'static str> {
+        if !(0.0..1.0).contains(&min_af) {
+            return Err("minAF must be < 1 and >= 0");
+        }
+        Ok(SomaticRefConfidence {
             af_prior: (min_af != 0.0)
                 .then(|| (1.0 - jmath::math::log(2.0) / jmath::math::log(min_af), 1.0)),
-        }
+        })
     }
 }
 
@@ -725,6 +728,14 @@ impl<'a> RefVsAny<'_, 'a> {
                 Ok((start, end)) if *start <= position && position <= *end => {}
                 _ => return,
             }
+        }
+        if element.is_deletion() && qual == u8::MAX {
+            // `QualityUtils.qualToProbLog10` has no row for the byte -1.
+            *soft_clips = Some(Err(EngineError::Runtime {
+                class: "java.lang.ArrayIndexOutOfBoundsException".to_string(),
+                message: "Index 255 out of bounds for length 255".to_string(),
+            }));
+            return;
         }
         // `isAltAfterAssembly`.
         let is_alt = element.base() != ref_base || element.is_deletion();
@@ -1458,7 +1469,8 @@ pub(crate) mod tests {
             let bases = Bases::new(ref_bases, &span, 21, reads.iter().collect(), &calls);
             let (depths, likelihoods) = ref_vs_any(&bases, ploidy, &arguments).unwrap();
 
-            let somatic = SomaticRefConfidence::from_min_af(0.01 * f64::from(round as u8 % 2));
+            let somatic = SomaticRefConfidence::from_min_af(0.01 * f64::from(round as u8 % 2))
+                .expect("a fraction");
             let evidence = reads.iter().collect();
             let records = calculate_somatic_ref_confidence(
                 ref_bases, &span, 21, evidence, "s", &calls, &somatic,

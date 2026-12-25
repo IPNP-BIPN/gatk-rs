@@ -36,6 +36,7 @@
 //! on a read holding a Phred 0, whose quality string ends at the NUL. Neither gives an answer to be
 //! the same as, so each stops at a refusal of the port's own.
 
+use gatk_engine::caller_errors::AsException;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::time::Instant;
@@ -110,7 +111,7 @@ impl From<HopscotchFailed> for Failure {
 
 fn hash_order_limit(error: gatk_engine::java_hash::HashOrderError) -> Failure {
     Failure::Limitation(format!(
-        "a Java HashSet grew past what this port has measured ({error:?})."
+        "a Java HashSet grew past what this port has measured ({error})."
     ))
 }
 
@@ -2336,7 +2337,7 @@ fn partition_reads<T>(
     partition: usize,
     stage: impl FnOnce(&mut dyn Iterator<Item = BamRecord>) -> T,
 ) -> Result<T, Failure> {
-    fold_partition(reads, partition, stage).map_err(|error| Failure::User(format!("{error:?}")))
+    fold_partition(reads, partition, stage).map_err(|error| Failure::Task(error.exception()))
 }
 
 /// `getIntervalsAndEvidenceTargetLinks`.
@@ -2743,7 +2744,7 @@ fn apply_alignment(
             bases.reverse();
         }
         let mut elements = crate::pathseq_score::text_cigar(&line.cigar)
-            .map_err(|error| Failure::Port(format!("{}: {error:?}", line.cigar)))?;
+            .map_err(|_| Failure::Port(format!("the CIGAR {} does not read", line.cigar)))?;
         if line.supplementary {
             record.flags |= 0x800;
             let clip = |element: Option<&CigarElement>| {
@@ -2899,9 +2900,9 @@ pub fn annotate_with_links(
             .bases(contig, start, start)
             .map_err(Failure::Task)?;
         let reference_allele =
-            Allele::create(&bases, true).map_err(|error| Failure::Port(format!("{error:?}")))?;
-        let alternate = Allele::from_str("<DEL>", false)
-            .map_err(|error| Failure::Port(format!("{error:?}")))?;
+            Allele::create(&bases, true).map_err(|error| Failure::Port(error.exception()))?;
+        let alternate =
+            Allele::from_str("<DEL>", false).map_err(|error| Failure::Port(error.exception()))?;
         let mut variant =
             VariantContext::new(contig, i64::from(start), vec![reference_allele, alternate]);
         variant.stop = i64::from(end);

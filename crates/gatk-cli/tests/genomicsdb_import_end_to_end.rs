@@ -344,10 +344,9 @@ fn replay(text: &str, root: &std::path::Path) {
             ["input", name, encoded] => {
                 let path = format!("genomicsdb-dump/{name}");
                 std::fs::write(&path, corpus::decode_base64(encoded)).expect("a fixture");
-                // The runner reads the whole input and asks only that its index be there.
-                let index = if name.ends_with(".gz") { "tbi" } else { "idx" };
                 if name != "noindex.g.vcf" {
-                    std::fs::write(format!("{path}.{index}"), b"").expect("an index");
+                    // An input that does not index is refused before its index is looked at.
+                    gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(String::from));
                 }
             }
             ["argv", label, _] => labels.push(label.to_string()),
@@ -502,7 +501,8 @@ fn refusals(root: &std::path::Path) {
         ),
     ] {
         std::fs::write(name, text).expect("a fixture");
-        std::fs::write(format!("{name}.idx"), b"").expect("an index");
+        let ran = gatk_cli::run(&["IndexFeatureFile", "-I", name].map(String::from));
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
     }
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
     for (label, rest) in [(

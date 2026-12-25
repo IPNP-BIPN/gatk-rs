@@ -30,6 +30,7 @@ use crate::allele_filter::{
     alt_data_by_allele, sum_ads_over_samples, AlleleDepthTooShort, GenotypeData,
 };
 use crate::apply_filters::{FilterAnswer as AppliedAnswer, FilterKind};
+use crate::caller_errors::parts;
 use crate::contamination_filter::contamination_error_probabilities;
 use crate::error_probabilities::{ErrorType, FilterAnswer};
 use crate::germline_filter::germline_error_probabilities;
@@ -303,12 +304,8 @@ impl From<hard::HardFilterError> for EngineError {
 
 impl From<strand::StrandArtifactError> for EngineError {
     fn from(error: strand::StrandArtifactError) -> Self {
-        thrown(
-            error
-                .class()
-                .unwrap_or("java.lang.IllegalArgumentException"),
-            error.message().unwrap_or_else(|| format!("{error:?}")),
-        )
+        let (class, message) = parts(&error);
+        thrown(class, message)
     }
 }
 
@@ -337,7 +334,8 @@ impl From<NormalArtifactError> for EngineError {
                 ),
             ),
             NormalArtifactError::Binomial(error) => {
-                thrown("java.lang.IllegalArgumentException", format!("{error:?}"))
+                let (class, message) = parts(&error);
+                thrown(class, message)
             }
         }
     }
@@ -510,12 +508,7 @@ fn answer_for(
                     &alternates,
                     record.reference_length,
                 )
-                .map_err(|error| EngineError::Filter {
-                    class: error
-                        .class()
-                        .unwrap_or("java.lang.ArrayIndexOutOfBoundsException"),
-                    message: error.message().unwrap_or_else(|| format!("{error:?}")),
-                })?;
+                .map_err(|error| thrown(error.class(), error.message()))?;
                 if probabilities.is_empty() {
                     FilterOutcome::Nothing
                 } else {
@@ -646,9 +639,9 @@ fn answer_for(
                 arguments.min_slippage_length,
                 arguments.slippage_rate,
             )
-            .map_err(|error| EngineError::Filter {
-                class: error.class().unwrap_or("java.lang.NumberFormatException"),
-                message: error.message().unwrap_or_else(|| format!("{error:?}")),
+            .map_err(|error| {
+                let (class, message) = parts(&error);
+                thrown(class, message)
             })?;
             FilterOutcome::PerSite(*probabilities.first().unwrap_or(&0.0))
         }

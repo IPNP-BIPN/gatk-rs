@@ -57,7 +57,7 @@
 //! - `x as f64` converts an integer to `double`, exactly here, as Java's promotion does.
 
 use crate::genotype_index::{allele_counts_of, canonical_genotypes};
-use crate::math_utils::pow10;
+use crate::math_utils::{java_max, java_min, pow10};
 use crate::pair_hmm::approximate_log10_sum_log10;
 
 /// `GenotypeLikelihoods.MAX_PL` (`public static final int MAX_PL = Integer.MAX_VALUE;`), held as a
@@ -203,12 +203,14 @@ pub fn gls_to_pls(log10_likelihoods: &[f64]) -> Vec<i32> {
 }
 
 /// [`gls_to_pls`], for a caller with a place for them.
+///
+/// A NaN goes through both comparisons, as in Java, and every PL is then 0.
 pub fn each_pl(log10_likelihoods: &[f64]) -> impl Iterator<Item = i32> + '_ {
     let adjust = log10_likelihoods
         .iter()
         .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
+        .fold(f64::NEG_INFINITY, java_max);
     log10_likelihoods
         .iter()
-        .map(move |value| jmath::math::round((-10.0 * (value - adjust)).min(MAX_PL)) as i32)
+        .map(move |value| jmath::math::round(java_min(-10.0 * (value - adjust), MAX_PL)) as i32)
 }

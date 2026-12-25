@@ -23,7 +23,7 @@
 //! IUPAC flattening documented in [`crate::reference`].
 
 use crate::interval::SimpleInterval;
-use crate::reference::{ReferenceError, ReferenceFileSource};
+use crate::reference::ReferenceFileSource;
 
 /// What a context refuses to answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,13 +34,25 @@ pub enum ContextError {
     ContigNotInReference(String),
     /// The window does not contain the interval, or a padding is negative.
     InvalidArgument,
-    /// The query itself failed; see [`ReferenceError`].
-    Reference(ReferenceError),
 }
 
-impl From<ReferenceError> for ContextError {
-    fn from(error: ReferenceError) -> Self {
-        ContextError::Reference(error)
+impl ContextError {
+    /// What GATK throws: its class and its message, or none where no tool gets there.
+    pub fn thrown(self) -> crate::java_exception::JavaException {
+        let (class, message) = match self {
+            ContextError::ContigNotInReference(contig) => (
+                "org.broadinstitute.hellbender.exceptions.UserException",
+                Some(format!(
+                    "Given reference file does not have data at the requested contig({contig})!"
+                )),
+            ),
+            ContextError::NegativeWindow => (
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                None,
+            ),
+            ContextError::InvalidArgument => ("java.lang.IllegalArgumentException", None),
+        };
+        crate::java_exception::JavaException { class, message }
     }
 }
 
@@ -236,20 +248,9 @@ impl ReferenceContext {
             return Ok(Vec::new());
         };
         if self.cached.is_none() {
-            self.cached = Some(source.query(&window.contig, window.start, window.end)?);
+            self.cached = Some(source.query(&window.contig, window.start, window.end));
         }
         Ok(self.cached.clone().unwrap_or_default())
-    }
-
-    /// [`Self::bases`] for a walk whose contexts mostly move forward: a slice of the reference
-    /// read ahead, see [`ReferenceFileSource::query_windowed`].
-    pub fn bases_ahead(&self, source: &mut ReferenceFileSource) -> Result<Vec<u8>, ContextError> {
-        match &self.window {
-            Some(window) if self.backed => {
-                Ok(source.query_windowed(&window.contig, window.start, window.end)?)
-            }
-            _ => Ok(Vec::new()),
-        }
     }
 
     /// `getBases(window)`: an arbitrary window, trimmed, and **not** cached.
@@ -260,7 +261,7 @@ impl ReferenceContext {
     ) -> Result<Vec<u8>, ContextError> {
         let start = trim_to_contig_start(window.start);
         let end = trim_to_contig_length(source, &window.contig, window.end)?;
-        Ok(source.query(&window.contig, start, end)?)
+        Ok(source.query(&window.contig, start, end))
     }
 
     /// `getBases(leading, trailing)`: expands the **window**, not the interval.
@@ -279,7 +280,7 @@ impl ReferenceContext {
         };
         let start = trim_to_contig_start(window.start - leading);
         let end = trim_to_contig_length(source, &window.contig, window.end + trailing)?;
-        Ok(source.query(&window.contig, start, end)?)
+        Ok(source.query(&window.contig, start, end))
     }
 
     /// `getForwardBases()`: from the interval's start to the end of the window.
@@ -339,7 +340,7 @@ impl ReferenceContext {
         if end - start < 2 * bases_each_side {
             return Ok(None);
         }
-        Ok(Some(source.query(&window.contig, start, end)?))
+        Ok(Some(source.query(&window.contig, start, end)))
     }
 }
 

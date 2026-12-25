@@ -105,22 +105,25 @@ pub fn cannot_read(path: &str, is_directory: bool) -> String {
 /// The BAM magic, which is what a reader looks at first once the stream is decompressed.
 pub const BAM_MAGIC: [u8; 4] = *b"BAM\x01";
 
-/// Whether the bytes are a BGZF member, which the reader decompresses before deciding anything.
+/// `IOUtil.isGZIPInputStream`: whether a file starts with the header of a gzip member, given its
+/// first bytes. A block of a BGZF file is one.
 pub fn is_block_compressed(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && bytes[0] == 0x1f && bytes[1] == 0x8b && bytes[2] == 0x08
+    flate2::bufread::GzDecoder::new(bytes).header().is_some()
 }
 
 /// What a read walker makes of a file, given its bytes and whether an interval was asked for.
 ///
 /// `decompressed` is what the reader would be looking at: the file's own bytes for a plain file,
 /// and the inflated stream for a block-compressed one. `None` where the caller could not inflate
-/// it, which is a file that claims to be BGZF and is not.
+/// it, which is a file that claims to be BGZF and is not. `is_bam` is whether the reader took it for
+/// a BAM, which the magic alone does not tell: only blocks hold one.
 pub fn refusal(
     path: &str,
     exists: bool,
     is_directory: bool,
     decompressed: Option<&[u8]>,
     was_compressed: bool,
+    is_bam: bool,
     has_intervals: bool,
 ) -> Option<Refusal> {
     if !exists || is_directory {
@@ -130,7 +133,7 @@ pub fn refusal(
         });
     }
     let bytes = decompressed?;
-    if bytes.starts_with(&BAM_MAGIC) {
+    if is_bam {
         return None;
     }
     if has_intervals {

@@ -14,7 +14,8 @@ use gatk_tools::read_walker_refusal::RUNTIME_EOF;
 use super::{absolute, assert_readable, assert_writable, thrown};
 use crate::runners::reads_input::{open_reads_against, stringency};
 use crate::runners::{
-    argument, arguments, flag, is_coordinate_sorted, output_compression, reads_traversal_error,
+    argument, arguments, damaged_reads, flag, is_coordinate_sorted, output_compression,
+    reads_traversal_error,
 };
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -29,7 +30,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     }
     // `getFileHeader`, which validates the header. What is no BAM is refused further down.
     let path = std::path::Path::new(&input);
-    let start = gatk_engine::reads::inflated_start(path).unwrap_or_default();
+    let start = match gatk_engine::reads::inflated_start(path) {
+        Ok(start) => start,
+        Err(_) => damaged_reads(&input).map_or(Ok(Vec::new()), Err)?,
+    };
     if start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
         open_reads_against(path, None, stringency(parser))?;
     }
@@ -110,10 +114,10 @@ fn reheader(
         head.header.add_comment(comment);
     }
     let block =
-        htsjdk_bam::writer::write_bam_header_block(&head.header).map_err(|e| format!("{e:?}"))?;
-    let header_plain = gatk_engine::bgzf::decompress_all(&block).map_err(|e| format!("{e:?}"))?;
+        htsjdk_bam::writer::write_bam_header_block(&head.header).map_err(|e| format!("{e}"))?;
+    let header_plain = gatk_engine::bgzf::decompress_all(&block).map_err(|e| format!("{e}"))?;
     out.write_all(&compress(&header_plain, compression)?)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| format!("{e}"))?;
     head.copy_records(bam, end, compression, out)
 }
 
@@ -123,10 +127,10 @@ pub(super) fn compress(
     (level, _): (u32, htsjdk_bgzf::Deflater),
 ) -> Result<Vec<u8>, String> {
     let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-    writer.write_all(data).map_err(|e| format!("{e:?}"))?;
+    writer.write_all(data).map_err(|e| format!("{e}"))?;
     writer
         .into_inner_without_terminator()
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| format!("{e}"))
 }
 
 /// The start of a BAM: its header, and what the block its first record starts in holds past it.
@@ -159,7 +163,7 @@ impl Head {
         let (mut inflated, mut records, mut next_block) = (0, Vec::new(), 0);
         // A header that fills its block leaves the first record to the next one.
         while inflated <= first_record {
-            let Some(block) = blocks.next_block().map_err(|e| failed(format!("{e:?}")))? else {
+            let Some(block) = blocks.next_block().map_err(|e| failed(format!("{e}")))? else {
                 break;
             };
             // The terminator, which is still to be copied.
@@ -189,7 +193,7 @@ impl Head {
         compression: (u32, htsjdk_bgzf::Deflater),
         out: &mut impl Write,
     ) -> Result<(), String> {
-        let failed = |error: std::io::Error| format!("{error:?}");
+        let failed = |error: std::io::Error| format!("{error}");
         if !self.records.is_empty() {
             out.write_all(&compress(&self.records, compression)?)
                 .map_err(failed)?;

@@ -551,9 +551,9 @@ impl Arguments {
 pub trait ReferenceBases {
     fn bases(&mut self, contig: &str, start: i64, end: i64) -> Vec<u8>;
 
-    /// Whether the reference's dictionary names the contig.
-    fn has_contig(&mut self, _contig: &str) -> bool {
-        true
+    /// The contig's length, `None` when the reference's dictionary does not name it.
+    fn length(&mut self, _contig: &str) -> Option<i64> {
+        Some(i64::MAX)
     }
 }
 
@@ -3079,12 +3079,43 @@ impl Engine {
         // `makeSpanningReferenceContext` widens the group's window, and `trimToContigLength`
         // refuses a contig the reference does not have. With no padding there is nothing to trim
         // until `CpG` or `TandemRepeat` asks for an eval record's own bases.
-        if (self.arguments.reference_window_padding > 0 || any_eval && reads_reference)
-            && !reference.has_contig(&contig)
-        {
-            return Err(EvalError::user(format!(
-                "Given reference file does not have data at the requested contig({contig})!"
-            )));
+        let padding = i64::from(self.arguments.reference_window_padding);
+        // `ReferenceContext.setWindow`.
+        if padding < 0 {
+            return Err(EvalError {
+                class: "org.broadinstitute.hellbender.exceptions.GATKException",
+                message: "Reference window starts after the current interval".to_string(),
+                user: false,
+            });
+        }
+        if padding > 0 || any_eval && reads_reference {
+            let Some(length) = reference.length(&contig) else {
+                return Err(EvalError::user(format!(
+                    "Given reference file does not have data at the requested contig({contig})!"
+                )));
+            };
+            let stop = (group.iter().map(|driving| driving.record.stop).max()).unwrap_or(start);
+            let (first, last) = ((start - padding).max(1), stop.saturating_add(padding));
+            if padding > 0 && first > last.min(length) {
+                return Err(EvalError {
+                    class: "java.lang.IllegalArgumentException",
+                    message: format!(
+                        "Invalid interval. Contig:{contig} start:{first} end:{length}"
+                    ),
+                    user: false,
+                });
+            }
+            // `CpG` asks for the group's own bases, whatever it reads of them.
+            if padding == 0 && last > length {
+                return Err(EvalError {
+                    class: "htsjdk.samtools.SAMException",
+                    message: format!(
+                        "Query asks for data past end of contig. Query contig {contig} \
+                         start:{start} stop:{stop} contigLength:{length}"
+                    ),
+                    user: false,
+                });
+            }
         }
         let mut bases = |end| match reads_reference {
             true => reference.bases(&contig, start, end),

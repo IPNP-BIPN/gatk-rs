@@ -274,7 +274,7 @@ fn fetch(
     };
     let fetched = reads
         .query(std::slice::from_ref(&interval))
-        .map_err(|e| Stop::Python(format!("OSError: {e:?}")))?;
+        .map_err(|e| Stop::Python(format!("OSError: {e}")))?;
     Ok(fetched
         .into_iter()
         .filter(|read| encode::overlaps(read, begin, end))
@@ -389,7 +389,7 @@ pub fn run(arguments: &Arguments) -> Result<(), Stop> {
         let reads = match find_index(&input) {
             Some(index) => Some(Box::new(
                 ReadsDataSource::open(Path::new(&input), Path::new(&index))
-                    .map_err(|e| Stop::Python(format!("OSError: {input}: {e:?}")))?,
+                    .map_err(|e| Stop::Python(format!("OSError: {input}: {e}")))?,
             )),
             None => None,
         };
@@ -569,7 +569,7 @@ pub fn encode_for_comparison(arguments: &Arguments) -> Result<Vec<(Vec<Record>, 
             Encoder::Reads {
                 reads: Some(Box::new(
                     ReadsDataSource::open(Path::new(input), Path::new(&index))
-                        .map_err(|e| Stop::Python(format!("{e:?}")))?,
+                        .map_err(|e| Stop::Python(format!("{e}")))?,
                 )),
                 encoder: Box::new(ReadTensorEncoder::new()),
             }

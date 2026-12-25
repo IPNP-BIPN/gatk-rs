@@ -11,6 +11,7 @@
 use crate::assembly_region::AssemblyRegion;
 use crate::event_map::{build_event_maps_for_haplotypes, Event};
 use crate::haplotype::Haplotype;
+use crate::haplotype_alignment::HaplotypeTrimError;
 use crate::interval::SimpleInterval;
 use crate::seq_graph::SeqGraph;
 
@@ -54,8 +55,12 @@ pub struct AssemblyResult {
 pub enum ResultSetError {
     /// `IllegalStateException`: no reference haplotype to trim, or none left after trimming.
     IllegalState(&'static str),
-    /// A haplotype the trim or the event maps refuse.
-    Haplotype(String),
+    /// The event maps' refusal of a haplotype.
+    Event(crate::event_map::EventError),
+    /// The trim's refusal of a haplotype.
+    Trim(HaplotypeTrimError),
+    /// What the assembler never leaves unset.
+    Unmet(&'static str),
     /// `Utils.nonNull(h.getGenomeLocation(), "haplotype genomeLocation cannot be null")`.
     NoGenomeLocation,
     /// `IllegalStateException("the assembly-result-set already have a reference haplotype that is
@@ -227,14 +232,16 @@ impl AssemblyResultSet {
         let ref_loc = self
             .padded_reference_loc
             .clone()
-            .ok_or(ResultSetError::IllegalState("no padded reference location"))?;
+            .ok_or(ResultSetError::Unmet(
+                "an assembly has no reference location",
+            ))?;
         build_event_maps_for_haplotypes(
             &mut self.haplotypes,
             &self.full_reference_with_padding,
             &ref_loc,
             max_mnp_distance,
         )
-        .map_err(|e| ResultSetError::Haplotype(e.message()))?;
+        .map_err(ResultSetError::Event)?;
         let mut events: Vec<Event> = Vec::new();
         for haplotype in &self.haplotypes {
             for event in haplotype.event_map().expect("just built").events() {
@@ -273,9 +280,7 @@ impl AssemblyResultSet {
         // `trimDownHaplotypes`: a map from trimmed to original, keyed by `Haplotype.equals`.
         let mut by_trimmed: Vec<(Haplotype, usize)> = Vec::new();
         for (index, haplotype) in self.haplotypes.iter().enumerate() {
-            let trimmed = haplotype
-                .trim(&span, true)
-                .map_err(|e| ResultSetError::Haplotype(format!("{e:?}")))?;
+            let trimmed = haplotype.trim(&span, true).map_err(ResultSetError::Trim)?;
             match trimmed {
                 Some(trimmed) => match by_trimmed.iter().position(|(t, _)| *t == trimmed) {
                     Some(position) => {
@@ -300,11 +305,11 @@ impl AssemblyResultSet {
                 if self.haplotypes[original].is_reference() {
                     // A new reference haplotype, which does not carry the k-mer size over.
                     let mut reference = Haplotype::new(&trimmed.bases(), true)
-                        .map_err(|e| ResultSetError::Haplotype(e.to_string()))?;
+                        .map_err(|e| ResultSetError::Trim(HaplotypeTrimError::Allele(e)))?;
                     if let Some(cigar) = trimmed.cigar() {
                         reference
                             .set_cigar(cigar)
-                            .map_err(|e| ResultSetError::Haplotype(format!("{e:?}")))?;
+                            .map_err(|e| ResultSetError::Trim(HaplotypeTrimError::Cigar(e)))?;
                     }
                     if let Some(location) = trimmed.genome_location() {
                         reference.set_genome_location(location.clone());

@@ -61,10 +61,13 @@ impl Default for Arguments {
 /// A record with a 300-base deletion and a one-base insertion is tested as 300, and a record with
 /// no length change at all is tested as 0.
 pub fn largest_indel_length(variant: &Variant) -> i32 {
-    let reference = variant.alleles[0].len() as i32;
-    variant.alleles[1..]
-        .iter()
-        .map(|allele| (allele.len() as i32 - reference).abs())
+    let (reference, alternates) = variant.alleles.split_first().expect("a reference");
+    // A record of symbolic alleles alone is no indel.
+    if alternates.iter().all(|allele| allele.is_symbolic()) {
+        return 0;
+    }
+    (alternates.iter())
+        .map(|allele| allele.indel_length(reference).abs())
         .max()
         .unwrap_or(0)
 }

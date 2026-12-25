@@ -93,6 +93,10 @@ fn the_refusals_are_the_goldens() {
                 path.is_dir(),
                 bytes.as_deref(),
                 compressed,
+                compressed
+                    && (bytes.as_deref()).is_some_and(|bytes| {
+                        bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
+                    }),
                 intervals,
             );
             match field(&text, "class", case)
@@ -151,6 +155,7 @@ fn the_refusals_are_the_goldens() {
         false,
         Some(vcf().as_bytes()),
         true,
+        false,
         false,
     )
     .expect("the refusal");

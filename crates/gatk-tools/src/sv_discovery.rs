@@ -21,6 +21,7 @@
 //! Everything thrown between the reads and the collected variants is thrown inside a Spark task.
 //! The runner reports those, so a failure here is its message.
 
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::java_hash::{byte_array_hash_code, string_hash_code};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
@@ -1760,8 +1761,8 @@ fn annotated_variant(
         extra.push((name, Value::Bool(true)));
     }
     let bases = reference.bases(contig, position, position)?;
-    let reference_allele = Allele::create(&bases, true).map_err(|error| format!("{error:?}"))?;
-    let alternate = Allele::from_str(symbol, false).map_err(|error| format!("{error:?}"))?;
+    let reference_allele = Allele::create(&bases, true).map_err(|error| error.exception())?;
+    let alternate = Allele::from_str(symbol, false).map_err(|error| error.exception())?;
     let mut variant = VariantContext::new(
         contig,
         i64::from(position),

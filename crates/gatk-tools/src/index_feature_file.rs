@@ -561,7 +561,7 @@ fn block_map(compressed: &[u8], path: &str) -> Result<(String, BlockMap), Refusa
     // A terminator block carries no data, and it is where the file's end pointer lands rather
     // than a block any offset falls inside: noodles hands out only the blocks that carry data.
     let (found, end_address) =
-        gatk_engine::bgzf::blocks(compressed).map_err(|error| refused(format!("{error:?}")))?;
+        gatk_engine::bgzf::blocks(compressed).map_err(|error| refused(format!("{error}")))?;
     let mut text = Vec::new();
     let mut blocks = Vec::new();
     for block in found {
@@ -582,6 +582,29 @@ fn block_map(compressed: &[u8], path: &str) -> Result<(String, BlockMap), Refusa
     ))
 }
 
+/// Ends the lines of `text` where `BlockCompressedInputStream.readLine` does: at an empty block too,
+/// which it takes for the end of the file. Whether there is one before the end.
+fn split_lines(compressed: &[u8], text: &mut String) -> bool {
+    let (mut at, mut offset, mut added, mut found) = (0, 0, 0, false);
+    while let Some(header) = compressed.get(at..at + 18) {
+        at += usize::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+        let size =
+            (compressed.get(at - 4..at)).map_or([0; 4], |size| size.try_into().expect("four"));
+        let size = u32::from_le_bytes(size) as usize;
+        if size == 0 && offset + added < text.len() {
+            found = true;
+            if !text.as_bytes()[..offset + added].ends_with(b"\n")
+                && text.is_char_boundary(offset + added)
+            {
+                text.insert(offset + added, '\n');
+                added += 1;
+            }
+        }
+        offset += size;
+    }
+    found
+}
+
 /// `IndexFactory.createTabixIndex`, then `index.write(path)`: the `.tbi` a block compressed input
 /// gets where a plain one gets a `.idx`.
 ///
@@ -596,7 +619,8 @@ pub fn build_tabix(
     let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
-    let (text, map) = block_map(compressed, &source.path)?;
+    let (mut text, map) = block_map(compressed, &source.path)?;
+    let ends_early = split_lines(compressed, &mut text);
     let indexed = |found: &[(Feature, i64)]| {
         let mut tabix = TabixStream::with_format(codec.tabix_format(), &source.path);
         for (feature, offset) in found {
@@ -605,6 +629,17 @@ pub fn build_tabix(
         tabix
     };
     let found = read_features(codec, &text, &source.path, |found| indexed(found).refusal())?;
+    if ends_early {
+        return Err(Refusal::Unread {
+            class: gatk_engine::java_exception::PORT_LIMITATION,
+            message: format!(
+                "{} has the block that marks the end of a file before its end, as files put end to \
+                 end have. GATK stops there and leaves out the rest without a message. This message \
+                 is the port's own and not GATK's.",
+                source.path
+            ),
+        });
+    }
     indexed(&found).finish(map.virtual_offset(map.text_length), level)
 }
 
@@ -899,6 +934,10 @@ pub fn build_tabix_streamed(
     let (mut end_address, mut any_data) = (0u64, false);
     while let Some(block) = reader.next_block().ok()? {
         end_address = block.block_address + block.block_compressed_size as u64;
+        // One before the end is left to the whole file's reading, which refuses it.
+        if block.data.is_empty() && (end_address as usize) < compressed.len() {
+            return None;
+        }
         any_data |= !block.data.is_empty();
         let mut from = 0;
         while from < block.data.len() {
@@ -1047,9 +1086,9 @@ pub fn build_from(
         contigs,
         interval_contigs,
     };
-    index.write().map_err(|error| Refusal::CouldNotIndexFile {
-        path: source.path.clone(),
-        detail: format!("{error:?}"),
+    index.write().map_err(|_| Refusal::Unread {
+        class: gatk_engine::java_exception::PORT_FAILURE,
+        message: format!("the index of {} does not write", source.path),
     })
 }
 

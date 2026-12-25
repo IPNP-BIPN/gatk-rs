@@ -20,6 +20,8 @@
 //! wants flanking bases widens it, exactly as `IntervalWalker` does.
 
 use gatk_engine::alignment_state::MalformedRead;
+use gatk_engine::assembly_region_walker::WalkerError;
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::context::ReferenceContext;
 use gatk_engine::context_iterator::{self, Route};
 use gatk_engine::interval::SimpleInterval;
@@ -79,6 +81,33 @@ pub enum LocusWalkerError {
     ContigNotInDictionary,
     /// The state layer refused, including the downsampling this port does not reproduce.
     States(ReadStateError),
+}
+
+impl AsException for LocusWalkerError {
+    fn exception(&self) -> String {
+        let illegal = |message| format!("java.lang.IllegalArgumentException: {message}");
+        match self {
+            // `Utils.nonEmpty` in `IntervalOverlappingIterator`. Only `-L unmapped` alone gives a
+            // walker an empty list.
+            Self::EmptyIntervalList => {
+                illegal("The collection is empty: collection must not be null or empty.")
+            }
+            Self::NoLoci => illegal("BUG: GenomeLoc in Alignment context is null"),
+            Self::NoSamples => illegal("samples list must not be empty"),
+            Self::NegativeMaxDepth(depth) => format!(
+                "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue: \
+                 Argument max-depth-per-sample has a bad value: {depth}. should be a positive \
+                 number"
+            ),
+            Self::ContigNotInDictionary => illegal(
+                "Can't do comparison because Locatables' contigs not found in sequence dictionary",
+            ),
+            Self::States(error) => {
+                let error = WalkerError::from(error.clone());
+                format!("{}: {}", error.class(), error.message())
+            }
+        }
+    }
 }
 
 impl Options {

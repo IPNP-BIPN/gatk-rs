@@ -74,15 +74,18 @@ pub enum GraphError {
     MoreThanOneSource,
     /// `Utils.validateArg` in dangling-end recovery: a negative prune factor or branch length, or a
     /// CIGAR whose first or last element is not the M the merge expects.
-    IllegalArgument(&'static str),
+    IllegalArgument(String),
     /// `IllegalStateException`: recovery before the graph is built, or a dangling end that is no
     /// longer dangling when its turn comes.
-    IllegalState(&'static str),
+    IllegalState(String),
     /// `IndexOutOfBoundsException` or `ArrayIndexOutOfBoundsException`: an index the reference
     /// computes and then reads without a check.
     IndexOutOfBounds,
     /// `NoSuchElementException`: the heaviest edge of a vertex that has none.
     NoSuchElement,
+    /// A check of GATK's that the port's own graph meets by the way it is walked. GATK names the
+    /// vertex by its identity hash there, so its text is no two runs' the same.
+    Unmet(&'static str),
     /// The Smith-Waterman aligner's own refusal.
     Alignment(crate::alignment_utils::AlignmentError),
 }
@@ -675,7 +678,7 @@ impl ReadThreadingGraph {
     /// `baseIsUsableForAssembly`: not an `N` (upper case only, as `BaseUtils.Base.N.base` is), and
     /// at the minimum quality.
     fn base_is_usable_for_assembly(&self, base: u8, quality: u8) -> bool {
-        (base != b'N') & (quality >= self.min_base_quality)
+        (base != b'N') & (quality as i8 >= self.min_base_quality as i8)
     }
 
     /// `buildGraphIfNecessary`.
@@ -1499,9 +1502,13 @@ pub fn adaptive_chains_to_remove(
     if chains.is_empty() {
         return Ok(Vec::new());
     }
-    let refused = || GraphError::InvalidSequence("errorRate must be good probability".to_string());
-    let probable = likely_error_chains(graph, chains, params.initial_error_probability, params)
-        .ok_or_else(refused)?;
+    let refused = |rate: f64| {
+        let rate = crate::tsv_table::java_double_to_string(rate);
+        GraphError::InvalidSequence(format!("errorRate must be good probability but got {rate}"))
+    };
+    let initial = params.initial_error_probability;
+    let probable =
+        likely_error_chains(graph, chains, initial, params).ok_or_else(|| refused(initial))?;
     let error_count: i32 = probable
         .iter()
         .map(|&c| {
@@ -1521,7 +1528,8 @@ pub fn adaptive_chains_to_remove(
         })
         .sum();
     let error_rate = f64::from(error_count) / f64::from(total_bases);
-    let likely = likely_error_chains(graph, chains, error_rate, params).ok_or_else(refused)?;
+    let likely = likely_error_chains(graph, chains, error_rate, params)
+        .ok_or_else(|| refused(error_rate))?;
     Ok(likely
         .into_iter()
         .filter(|&c| !chains[c].edges.iter().any(|&e| graph.edge(e).is_ref))

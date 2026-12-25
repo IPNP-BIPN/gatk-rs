@@ -95,7 +95,8 @@ fn a_kept_site_under_the_floor_keeps_its_genotypes_text() {
 fn the_database_keeps_the_genotypes_of_a_site_under_the_floor() {
     let dir = Dir::new("floor-db");
     let input = under_the_floor(&dir);
-    dir.write("floor.g.vcf.idx", "");
+    let indexed = gatk_cli::run(&["IndexFeatureFile", "-I", &input].map(String::from));
+    assert_eq!(indexed.status, 0, "{}", indexed.stderr);
     let workspace = dir.0.join("ws").to_string_lossy().into_owned();
     let import = [
         "GenomicsDBImport",

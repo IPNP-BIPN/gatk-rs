@@ -70,7 +70,7 @@ impl Code {
 const WINDOW: usize = 1 << 16;
 
 /// How many bytes igzip makes of `deflated`, up to its end or the stream's, or its words for a refusal.
-pub(crate) fn walk(deflated: &[u8]) -> Result<usize, &'static str> {
+pub fn walk(deflated: &[u8]) -> Result<usize, &'static str> {
     let mut bits = Bits {
         bytes: deflated,
         at: 0,

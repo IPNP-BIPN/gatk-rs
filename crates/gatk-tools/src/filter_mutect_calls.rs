@@ -269,7 +269,8 @@ pub fn run(records: &[Record], arguments: &ToolArguments) -> Result<Output, RunE
                 strand_learned = strand::learn_parameters(&strand_steps);
                 strand_steps.clear();
                 model.learn_and_clear_accumulated_data().map_err(|error| {
-                    RunError::new("java.lang.IllegalArgumentException", format!("{error:?}"))
+                    let (class, message) = gatk_engine::caller_errors::parts(&error);
+                    RunError { class, message }
                 })?;
                 threshold
                     .relearn()

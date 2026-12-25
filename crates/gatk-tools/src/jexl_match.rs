@@ -525,8 +525,7 @@ impl<'a> Names<'a> {
         let is = |wanted: VcType| Value::Bool(vc_type(vc) == wanted);
         // What a method throws becomes the engine's own exception.
         let threw = |error: GenotypeError| JexlError::Invocation(error.message);
-        let converted =
-            |error: attributes::AttributeError| JexlError::Invocation(format!("{error:?}"));
+        let converted = |error: attributes::AttributeError| JexlError::Invocation(error.message());
         let alternates = vc.alleles.get(1..).unwrap_or_default();
         let simple = || {
             let [reference, alternate] = vc.alleles.as_slice() else {

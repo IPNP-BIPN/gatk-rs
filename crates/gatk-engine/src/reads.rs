@@ -28,7 +28,7 @@
 //!
 //! # What is a dependency and what is a port
 //!
-//! The `.bai` bytes are parsed by [`htsjdk_bam::index::read_bai`], under the rule in
+//! The index is [`crate::bam_index`]'s, under the rule in
 //! `docs/a-library-first-and-gatks-rules-on-top.md`: a bin's chunk list is what the format
 //! says it is. Everything that decides *which records come back* is ported here: `regionToBins`,
 //! the linear-index minimum offset, `optimizeChunkList`, the interval optimisation and the
@@ -38,10 +38,10 @@
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -52,8 +52,9 @@ use htsjdk_bam::text_parse::ValidationStringency;
 use htsjdk_bgzf::read::{BgzfError, BgzfReader};
 use htsjdk_bgzf::vfp;
 
+use crate::bam_index::BamIndex;
 use crate::interval::SimpleInterval;
-use crate::java_exception::{throw, JavaException};
+use crate::java_exception::JavaException;
 use crate::lean_record::{self, AsRead, Lean};
 use crate::read_validation::{decode_header, report, sequence_name, HeaderError, Validation};
 
@@ -401,6 +402,24 @@ struct CompressedFile {
     len: u64,
     /// What `BlockCompressedInputStream` calls it in its refusals.
     name: Arc<str>,
+    /// Whether it is Disq that opens it, as a stream, whose name `BinaryCodec` does not know.
+    streamed: bool,
+}
+
+/// What Hadoop's `Path` makes of a local file as the command line has it.
+pub fn hadoop_path(input: &str) -> String {
+    let local = input.strip_prefix("file://").unwrap_or(input);
+    let absolute = std::path::absolute(local).unwrap_or_else(|_| local.into());
+    let mut path = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            part => path.push(part),
+        }
+    }
+    format!("file:{}", path.display())
 }
 
 /// What `BufReader` sits on: the file from a position, read forward.
@@ -450,6 +469,7 @@ impl CompressedFile {
             file: Arc::new(file),
             len,
             name: named_path(path).into(),
+            streamed: false,
         })
     }
 
@@ -487,14 +507,35 @@ impl CompressedFile {
     }
 }
 
-fn malformed(error: impl std::fmt::Debug) -> ReadsError {
-    ReadsError::Malformed(format!("{error:?}"))
+fn malformed(error: impl std::fmt::Display) -> ReadsError {
+    ReadsError::Malformed(format!("{error}"))
 }
 
 impl CompressedFile {
+    /// Whether a block that holds something comes at `address`, past the empty ones.
+    fn data_follows(&self, mut address: u64) -> Result<bool, ReadsError> {
+        while let Some(head) = self.get(address, 18)? {
+            if !htsjdk_bgzf::read::is_valid_block_header(&head) {
+                return Ok(false);
+            }
+            let length = u64::from(u16::from_le_bytes([head[16], head[17]])) + 1;
+            address += length;
+            // `ISIZE`, which ends a block.
+            let size = self.get(address.saturating_sub(4), 4)?;
+            if size.is_none_or(|size| size != [0; 4]) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// What `BinaryCodec` lets out of the block at `at`, which `BlockCompressedInputStream` refuses.
     fn refused(&self, error: BgzfError, at: u64) -> ReadsError {
-        let file = &self.name;
+        // The first block is read through a stream without a name, to see whether this is a BAM.
+        let file: &str = match at == 0 && !self.streamed {
+            true => "data stream",
+            false => &self.name,
+        };
         let (class, message) = match error {
             BgzfError::PrematureEnd => (
                 "htsjdk.samtools.FileTruncatedException",
@@ -505,7 +546,12 @@ impl CompressedFile {
             | BgzfError::InvalidFilePointer(_)
             | BgzfError::Io(_) => (
                 "htsjdk.samtools.util.RuntimeIOException",
-                format!("Read error; BinaryCodec in readmode; file: {file}"),
+                match self.streamed {
+                    true => "Read error; BinaryCodec in readmode; streamed file (filename not \
+                             available)"
+                        .to_string(),
+                    false => format!("Read error; BinaryCodec in readmode; file: {file}"),
+                },
             ),
             // `inflateBlock` looks at the size before `unzipBlock` looks at the header.
             BgzfError::InvalidGzipHeader => match self.declared_size(at) {
@@ -663,6 +709,22 @@ fn cut_record(length: usize, received: usize) -> ReadsError {
     unreachable!("the record is cut")
 }
 
+/// As long as a block with nothing in it is, at the most.
+const EMPTY_BLOCK: u64 = 31;
+
+/// The refusal of a BAM, `file`, with an empty block between two of its records. That is the mark of
+/// a file's end, and htsjdk takes it for one.
+pub fn ends_early(file: &str) -> ReadsError {
+    ReadsError::Thrown {
+        class: crate::java_exception::PORT_LIMITATION,
+        message: format!(
+            "{file} has the block that marks the end of a file between two of its reads, as files \
+             put end to end have. GATK stops there and leaves out the rest without a message. This \
+             message is the port's own and not GATK's."
+        ),
+    }
+}
+
 /// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
 /// would accept: `address` itself where it cannot vouch for the first.
 fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
@@ -675,7 +737,8 @@ fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64
             break;
         }
         let length = u64::from(u16::from_le_bytes([head[16], head[17]])) + 1;
-        if length < 18 || end + length > compressed.len() {
+        // An empty block has its say, which the inflated bytes of a batch would not show.
+        if length <= EMPTY_BLOCK || end + length > compressed.len() {
             break;
         }
         end += length;
@@ -764,7 +827,15 @@ impl Prefetch {
 
 /// [`read_header`] of the BAM at `path`, for a tool that copies its blocks and opens no source.
 pub fn bam_header(path: &Path) -> Result<(SamHeader, Vec<HeaderError>, usize), ReadsError> {
-    read_header(&CompressedFile::open(path)?)
+    let file = CompressedFile::open(path)?;
+    // Its stream has the file's name.
+    read_header(&file).map_err(|error| match error {
+        ReadsError::Thrown { class, message } => ReadsError::Thrown {
+            class,
+            message: message.replace("data stream", &file.name),
+        },
+        error => error,
+    })
 }
 
 /// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, what is wrong
@@ -1018,8 +1089,9 @@ struct Bam {
     compressed: CompressedFile,
     /// Where the records start in the inflated stream, which is the header's length.
     records_start: usize,
-    /// One entry per reference sequence: its bins' chunks and its linear index.
-    index: Vec<ReferenceIndex>,
+    index: Option<BamIndex>,
+    /// The answer of [`ReadsDataSource::disq_index`].
+    asked_by_disq: OnceLock<Result<(), ReadsError>>,
 }
 
 /// A file's records, decoded as they are asked for.
@@ -1090,11 +1162,6 @@ struct Merge {
     tables: MergeTables,
 }
 
-struct ReferenceIndex {
-    bins: Vec<(usize, Vec<Chunk>)>,
-    linear: Vec<u64>,
-}
-
 /// `SAMFileHeader.setAttribute`, which the header's parsing calls: an `SO` that names no order becomes
 /// `unknown`, and is written so.
 fn with_known_order(mut header: SamHeader) -> SamHeader {
@@ -1125,7 +1192,8 @@ impl ReadsDataSource {
         let bam = Bam {
             compressed,
             records_start,
-            index: Vec::new(),
+            index: None,
+            asked_by_disq: OnceLock::new(),
         };
         Ok(ReadsDataSource {
             bam: bam.into(),
@@ -1238,12 +1306,22 @@ impl ReadsDataSource {
         ReadsDataSource { validation, ..self }
     }
 
-    /// The reads come through Disq's iterators, which hold one read fewer under a query, and the file
-    /// is called `input` in the refusals of its blocks, as the command line has it.
+    /// [`Self::open_unindexed`] by Disq's driver, whose reader calls the file `input`, as the
+    /// command line has it.
+    pub fn open_as_disq(path: &Path, input: &str) -> Result<ReadsDataSource, ReadsError> {
+        let mut file = CompressedFile::open(path)?;
+        file.name = input.into();
+        file.streamed = true;
+        Self::from_bam(file, path)
+    }
+
+    /// The reads come through Disq's iterators, which hold one read fewer under a query, and whose
+    /// readers call the file what Hadoop makes of `input`.
     pub fn read_by_disq(&mut self, input: &str) {
         self.by_disq = true;
         if let Some(bam) = self.bam.get_mut() {
-            bam.compressed.name = input.into();
+            bam.compressed.name = hadoop_path(input).into();
+            bam.compressed.streamed = true;
         }
     }
 
@@ -1275,45 +1353,6 @@ impl ReadsDataSource {
         self.traverse_unmapped
     }
 
-    fn read_reference_indexes(bai: &Path) -> Result<Vec<ReferenceIndex>, ReadsError> {
-        let bai_bytes = read_path(bai).map_err(|e| ReadsError::Io(e.to_string()))?;
-        Self::parse_reference_indexes(&bai_bytes)
-    }
-
-    fn parse_reference_indexes(bai_bytes: &[u8]) -> Result<Vec<ReferenceIndex>, ReadsError> {
-        // The `.bai` is parsed by the port's own reader rather than by a dependency. It is the
-        // same file either way; what differs is who answers for it, and htsjdk-bam's `read_bai`
-        // is measured by the `textual-index` suite, which parses six `.bai` files and reprints
-        // each through `TextualBAMIndexWriter`'s format.
-        let parsed = htsjdk_bam::index::read_bai(bai_bytes)
-            .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?;
-        Ok(parsed
-            .references
-            .iter()
-            .map(|reference| ReferenceIndex {
-                // The pseudo-bin is not a bin: `read_bai` keeps it as `metadata`, so the map here
-                // carries exactly the bins a query walks.
-                bins: reference
-                    .bins
-                    .iter()
-                    .map(|bin| {
-                        (
-                            bin.bin_number as usize,
-                            bin.chunks
-                                .iter()
-                                .map(|c| Chunk {
-                                    start: c.start,
-                                    end: c.end,
-                                })
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-                linear: reference.linear_index.clone(),
-            })
-            .collect())
-    }
-
     /// Open a BAM with no index, which is what `new ReadsPathDataSource(path)` does.
     ///
     /// The index is not a property of the file for the reference either: `ReadsPathDataSource`
@@ -1329,19 +1368,47 @@ impl ReadsDataSource {
         Self::from_bam(CompressedFile::open(path)?, path)
     }
 
-    /// The `.bai` [`Self::open`] reads. On a refusal the source stays unindexed.
-    pub fn load_index(&mut self, bai: &Path) -> Result<(), ReadsError> {
-        self.set_index(Self::read_reference_indexes(bai)?)
+    /// The index [`Self::open`] reads, or the source stays unindexed. What is wrong inside it is
+    /// refused by a query, as htsjdk opens it then.
+    pub fn load_index(&mut self, index: &Path) -> Result<(), ReadsError> {
+        let bytes = read_path(index).map_err(|e| ReadsError::Io(e.to_string()))?;
+        self.set_index(BamIndex::new(bytes, index))
+    }
+
+    /// `SamReaderFactory.Option.CACHE_FILE_BASED_INDEXES`, for a source whose index is loaded.
+    pub fn cache_index(&mut self) {
+        let index = self.bam.get_mut().and_then(|bam| bam.index.as_mut());
+        index.into_iter().for_each(BamIndex::cache);
+    }
+
+    /// [`Self::load_index`] for Disq, whose driver opens the index before any task.
+    pub fn load_index_as_disq(&mut self, index: &Path) -> Result<(), ReadsError> {
+        let bytes = read_path(index).map_err(|e| ReadsError::Io(e.to_string()))?;
+        self.set_index(BamIndex::of_stream(bytes, index)?)
+    }
+
+    /// What Disq asks of the index at the start of each task that has intervals: where the last
+    /// linear bin starts, and how many reads have no place, which has to be there.
+    fn disq_index(&self) -> Result<(), ReadsError> {
+        let bam = self.bam()?;
+        let Some(index) = bam.index.as_ref().filter(|_| self.by_disq) else {
+            return Ok(());
+        };
+        let asked = bam.asked_by_disq.get_or_init(|| {
+            index.start_of_last_linear_bin()?;
+            index.no_coordinate().map(|_| ())
+        });
+        asked.clone()
     }
 
     /// [`Self::load_index`] from `.bai` bytes already in memory.
     pub fn load_index_bytes(&mut self, bai: &[u8]) -> Result<(), ReadsError> {
-        self.set_index(Self::parse_reference_indexes(bai)?)
+        self.set_index(BamIndex::new(bai.to_vec(), Path::new("")))
     }
 
-    fn set_index(&mut self, index: Vec<ReferenceIndex>) -> Result<(), ReadsError> {
+    fn set_index(&mut self, index: BamIndex) -> Result<(), ReadsError> {
         self.bam()?;
-        self.bam.get_mut().expect("just made").index = index;
+        self.bam.get_mut().expect("just made").index = Some(index);
         Ok(())
     }
 
@@ -1350,7 +1417,7 @@ impl ReadsDataSource {
     pub fn has_index(&self) -> bool {
         let indexed = match (self.bam.get(), &self.decoded) {
             (None, Some(decoded)) => decoded.indexed,
-            (bam, _) => bam.is_some_and(|bam| !bam.index.is_empty()),
+            (bam, _) => bam.is_some_and(|bam| bam.index.is_some()),
         };
         let mut others = self.merge.iter().flat_map(|merge| &merge.others);
         indexed && others.all(Self::has_index)
@@ -1434,30 +1501,6 @@ impl ReadsDataSource {
             }
         }
         Ok(record)
-    }
-
-    /// `BinningIndexContent.getChunksOverlapping` then `Chunk.optimizeChunkList`.
-    fn chunks_overlapping(bam: &Bam, interval: &QueryInterval) -> Vec<Chunk> {
-        let Some(reference) = bam.index.get(interval.reference_index as usize) else {
-            return Vec::new();
-        };
-        let Some(wanted) = region_to_bins(interval.start, interval.end) else {
-            return Vec::new();
-        };
-        let mut chunks = Vec::new();
-        // htsjdk walks the bit set in ascending bin order, so the pre-sort order is that and not
-        // the index's own bin order. optimizeChunkList sorts anyway, but the two differ before it.
-        let mut wanted = wanted;
-        wanted.sort_unstable();
-        for bin_id in wanted {
-            if let Some((_, bin)) = reference.bins.iter().find(|(id, _)| *id == bin_id) {
-                chunks.extend(bin.iter().copied());
-            }
-        }
-        if chunks.is_empty() {
-            return Vec::new();
-        }
-        optimize_chunk_list(&chunks, minimum_offset(&reference.linear, interval.start))
     }
 
     /// `ReadsPathDataSource.query`: the records overlapping the intervals, in file order.
@@ -1579,11 +1622,17 @@ impl ReadsDataSource {
             }
         }
 
+        self.disq_index()?;
         // BAMFileReader.getFileSpan: one span per interval, merged with minimumOffset 0.
         let bam = self.bam()?;
         let mut spans = Vec::new();
         for interval in &optimized {
-            spans.extend(Self::chunks_overlapping(bam, interval));
+            let Some(index) = &bam.index else { break };
+            let contig = interval.reference_index;
+            let length = usize::try_from(contig).ok();
+            let length = length.and_then(|contig| self.own_header().sequences.get(contig));
+            let bounds = (interval.start, interval.end);
+            spans.extend(index.span(contig, length.map(|one| one.length), bounds)?);
         }
         let span = optimize_chunk_list(&spans, 0);
         Ok(self.records(Kind::Chunks {
@@ -1609,8 +1658,9 @@ impl ReadsDataSource {
     }
 
     fn query_unmapped_one(&self) -> Result<Records<'_>, ReadsError> {
+        self.disq_index()?;
         let bam = self.bam()?;
-        let start = match self.start_of_last_linear_bin() {
+        let start = match self.start_of_last_linear_bin()? {
             Some(pointer) => pointer,
             // Disq (a source with a split start is one Disq cut) asks the index for the last
             // linear bin and, when there is none, reads no unplaced reads at all.
@@ -1635,20 +1685,12 @@ impl ReadsDataSource {
         }))
     }
 
-    /// `AbstractBAMFileIndex.getStartOfLastLinearBin`: the **last** entry of the last reference
-    /// that has a linear index at all, which is not the same as the largest entry.
-    ///
-    /// The loop overwrites rather than maximising, so a reference whose linear index is shorter
-    /// than an earlier one's still wins by being later. htsjdk's own comment explains the shape:
-    /// no read may align to the last sequences in the dictionary.
-    pub fn start_of_last_linear_bin(&self) -> Option<u64> {
-        let mut last = None;
-        for reference in &self.bam().ok()?.index {
-            if let Some(&offset) = reference.linear.last() {
-                last = Some(offset);
-            }
+    /// `BAMIndex.getStartOfLastLinearBin`.
+    pub fn start_of_last_linear_bin(&self) -> Result<Option<u64>, ReadsError> {
+        match &self.bam()?.index {
+            Some(index) => index.start_of_last_linear_bin(),
+            None => Ok(None),
         }
-        last
     }
 
     /// The virtual pointer of the first record, which htsjdk keeps as `mFirstRecordPointer`.
@@ -2397,9 +2439,14 @@ impl<'a> Kind<'a> {
 
 /// The inflated stream from the first record.
 struct Stream {
+    file: CompressedFile,
     blocks: Prefetch,
+    /// Where the next block is in the file.
+    address: u64,
     buffer: Vec<u8>,
     at: usize,
+    /// Where in `buffer` an empty block came, and the address after it.
+    empty: VecDeque<(usize, u64)>,
     ended: bool,
 }
 
@@ -2409,9 +2456,12 @@ const STREAM_KEPT: usize = 4 << 20;
 impl Stream {
     fn new(compressed: &CompressedFile, records_start: usize) -> Result<Stream, ReadsError> {
         let mut stream = Stream {
+            file: compressed.clone(),
             blocks: Prefetch::new(compressed.clone(), 0, u64::MAX),
+            address: 0,
             buffer: Vec::new(),
             at: 0,
+            empty: VecDeque::new(),
             ended: false,
         };
         stream.fill(records_start)?;
@@ -2423,12 +2473,20 @@ impl Stream {
     fn fill(&mut self, wanted: usize) -> Result<(), ReadsError> {
         if self.at > STREAM_KEPT {
             self.buffer.drain(..self.at);
+            self.empty.retain(|(at, _)| *at >= self.at);
+            for (at, _) in &mut self.empty {
+                *at -= self.at;
+            }
             self.at = 0;
         }
         while !self.ended && self.buffer.len() - self.at < wanted {
             let blocks = self.blocks.next()?;
             self.ended = blocks.is_empty();
-            for (_, data) in blocks {
+            for (length, data) in blocks {
+                self.address += length;
+                if data.is_empty() {
+                    self.empty.push_back((self.buffer.len(), self.address));
+                }
                 self.buffer.extend_from_slice(&data);
             }
         }
@@ -2439,7 +2497,19 @@ impl Stream {
         &mut self,
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Result<Option<T>, ReadsError> {
-        self.fill(4)?;
+        let filled = self.fill(4);
+        // An empty block where a record would start ends the reading, whatever comes after it.
+        // shortcut: htsjdk refuses one inside a record too, where one of its fields starts.
+        while self.empty.front().is_some_and(|(at, _)| *at < self.at) {
+            self.empty.pop_front();
+        }
+        if let Some((_, address)) = self.empty.front().filter(|(at, _)| *at == self.at) {
+            return match self.file.data_follows(*address)? {
+                true => Err(ends_early(&self.file.name)),
+                false => Ok(None),
+            };
+        }
+        filled?;
         let have = &self.buffer[self.at..];
         if have.is_empty() {
             return Ok(None);
@@ -2957,7 +3027,7 @@ impl GuessedStream for InflatedStream<'_> {
             let mut reader = self.data.blocks_from(block.address);
             let inflated = reader
                 .next_block()
-                .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?
+                .map_err(|e| ReadsError::Malformed(format!("{e}")))?
                 .ok_or_else(|| ReadsError::Malformed("a block that is not there".to_string()))?;
             self.window.extend_from_slice(&inflated.data);
             self.next_block += 1;
@@ -3125,7 +3195,7 @@ fn first_read_in_split(
             ) {
                 let pointer = |address: i64, offset: u32| {
                     vfp::make_file_pointer(address as u64, offset)
-                        .map_err(|e| ReadsError::Malformed(format!("{e:?}")))
+                        .map_err(|e| ReadsError::Malformed(format!("{e}")))
                 };
                 return Ok(Some(Chunk {
                     start: pointer(position, up as u32)?,
@@ -3414,6 +3484,17 @@ impl<'a> BlockCursor<'a> {
     /// The record's length word and body into `bytes`, read as `BAMRecordCodec.decode` reads
     /// them: false where the length itself ends short.
     fn gather_record(&mut self, bytes: &mut Vec<u8>) -> Result<bool, ReadsError> {
+        while self.offset >= self.block.len() {
+            if !self.load_block(self.next_address)? {
+                return Ok(false);
+            }
+            if self.block.is_empty() {
+                return match self.data.data_follows(self.next_address)? {
+                    true => Err(ends_early(&self.data.name)),
+                    false => Ok(false),
+                };
+            }
+        }
         if self.read_up_to(4, bytes)? < 4 {
             // `BAMRecordCodec.decode` catches the EOF on the LENGTH and answers null, which is
             // how a traversal ends rather than how it fails.
@@ -3541,7 +3622,7 @@ fn cigar_in_tag(record: &BamRecord) -> Result<Option<Cigar>, JavaException> {
         let element = Op::from_binary(op).map(|op| CigarElement { length, op });
         element.ok_or_else(|| JavaException {
             class: "java.lang.IllegalArgumentException",
-            message: format!("Unrecognized CigarOperator: {op}"),
+            message: Some(format!("Unrecognized CigarOperator: {op}")),
         })
     });
     let long = Cigar::new(operators.collect::<Result<_, _>>()?);
@@ -3570,14 +3651,14 @@ fn cigar_in_tag(record: &BamRecord) -> Result<Option<Cigar>, JavaException> {
     };
     Err(JavaException {
         class: "java.lang.IllegalStateException",
-        message: format!("{refusal}\n Here's the Cigar:\n{}", long.to_text()),
+        message: Some(format!("{refusal}\n Here's the Cigar:\n{}", long.to_text())),
     })
 }
 
 /// `BAMRecord.getCigar` for the first time, which throws where the `CG` tag belies the CIGAR.
 pub fn ask_for_cigar(record: &BamRecord) {
-    if let Err(JavaException { class, message }) = cigar_in_tag(record) {
-        throw(class, message);
+    if let Err(thrown) = cigar_in_tag(record) {
+        thrown.throw();
     }
 }
 
@@ -3733,7 +3814,7 @@ mod tests {
             lying.tags.insert(cg_tag(), tag);
             let back = decode_record(&lying.encode().unwrap()).unwrap().unwrap().0;
             assert_eq!(back, lying);
-            let message = cigar_in_tag(&back).err().unwrap().message;
+            let message = cigar_in_tag(&back).err().unwrap().message.unwrap();
             assert!(message.starts_with(refusal), "{message:.200}");
         }
     }

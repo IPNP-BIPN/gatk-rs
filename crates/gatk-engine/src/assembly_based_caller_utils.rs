@@ -63,7 +63,11 @@ pub enum FinalizeError {
     /// `NullPointerException`: a read whose sample is not in the sample list.
     UnknownSample(Option<String>),
     /// `IllegalArgumentException` from `FragmentCollection.create`: reads out of start order.
-    OutOfOrder(String),
+    OutOfOrder {
+        read: String,
+        start: i32,
+        previous: i32,
+    },
     /// `ArrayIndexOutOfBoundsException` in the overlap adjustment.
     IndexOutOfBounds,
 }
@@ -290,7 +294,11 @@ fn overlapping_pairs(
         let read = &reads[i];
         let start = read_utils::start(read);
         if start < last_start {
-            return Err(FinalizeError::OutOfOrder(read.read_name.clone()));
+            return Err(FinalizeError::OutOfOrder {
+                read: read.read_name.clone(),
+                start,
+                previous: last_start,
+            });
         }
         last_start = start;
         let singleton = !read::is_paired(read)

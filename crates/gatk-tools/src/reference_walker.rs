@@ -26,7 +26,7 @@
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::{self, IntervalArgumentError, IntervalArguments};
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
 
 /// One `apply` call: the window it was given, and the bases under it.
@@ -43,8 +43,6 @@ pub struct Applied {
 pub enum TraversalError {
     /// The interval arguments did not resolve.
     Intervals(IntervalArgumentError),
-    /// The reference could not answer.
-    Reference(ReferenceError),
 }
 
 /// `getReferenceDictionary()` for a tool whose only data source is the reference.
@@ -118,9 +116,7 @@ pub fn traverse_intervals(
             let locus = SimpleInterval::new(&interval.contig, position, position)
                 .expect("a base of a valid interval is a valid interval");
             let window = window(&locus);
-            let bases = reference
-                .query(&window.contig, window.start, window.end)
-                .map_err(TraversalError::Reference)?;
+            let bases = reference.query(&window.contig, window.start, window.end);
             applied.push(Applied { window, bases });
         }
     }
@@ -128,15 +124,13 @@ pub fn traverse_intervals(
 }
 
 /// The same traversal at the default window, a run of loci at a time: `each` is given the contig,
-/// the first position and `getBase()` from there on. `lift` turns a reference failure into the
-/// caller's error, so `each` can fail with its own.
+/// the first position and `getBase()` from there on.
 pub fn for_each_run<E>(
     reference: &mut ReferenceFileSource,
     intervals: &[SimpleInterval],
-    lift: impl Fn(ReferenceError) -> E,
     each: impl FnMut(&str, i32, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    for_each_run_of(RUN, reference, intervals, lift, each)
+    for_each_run_of(RUN, reference, intervals, each)
 }
 
 /// The most bases read in one query.
@@ -146,20 +140,16 @@ fn for_each_run_of<E>(
     longest: i32,
     reference: &mut ReferenceFileSource,
     intervals: &[SimpleInterval],
-    lift: impl Fn(ReferenceError) -> E,
     mut each: impl FnMut(&str, i32, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     for interval in intervals {
         let mut start = interval.start;
+        let length = reference.sequence_length(&interval.contig).unwrap_or(0) as i32;
         while start <= interval.end {
             let end = interval.end.min(start.saturating_add(longest - 1));
-            let bases = match reference.query(&interval.contig, start, end) {
-                Ok(bases) => bases,
-                // The loci before the one refused are walked.
-                Err(_) => reference
-                    .query(&interval.contig, start, start)
-                    .map_err(&lift)?,
-            };
+            // The loci before one past the contig's end are walked.
+            let end = end.min(length).max(start);
+            let bases = reference.query(&interval.contig, start, end);
             each(&interval.contig, start, &bases)?;
             start += bases.len() as i32;
         }
@@ -170,6 +160,7 @@ fn for_each_run_of<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::main_entry::Thrown;
 
     /// Runs of any length hold the bases one query a locus answers, up to a locus past the
     /// contig's end, which is refused.
@@ -191,7 +182,11 @@ mod tests {
                 SimpleInterval::new("c1", 1, 97).unwrap(),
                 SimpleInterval::new("c2", 3, last).unwrap(),
             ];
-            let refused = traverse_intervals(&mut reference, &intervals, |locus| locus.clone());
+            let refused = Thrown::catch(|| {
+                Ok(traverse_intervals(&mut reference, &intervals, |locus| {
+                    locus.clone()
+                }))
+            });
             let loci = [
                 SimpleInterval::new("c1", 1, 97).unwrap(),
                 SimpleInterval::new("c2", 3, 17).unwrap(),
@@ -203,18 +198,20 @@ mod tests {
                 .collect();
             for longest in [1, 3, 7, 16, 1000] {
                 let mut got = Vec::new();
-                let answer = for_each_run_of(
-                    longest,
-                    &mut reference,
-                    &intervals,
-                    TraversalError::Reference,
-                    |contig, start, bases| {
-                        let at = (start..).zip(bases);
-                        got.extend(at.map(|(at, base)| (contig.to_string(), at, *base)));
-                        Ok(())
-                    },
-                );
+                let answer = Thrown::catch(|| {
+                    for_each_run_of(
+                        longest,
+                        &mut reference,
+                        &intervals,
+                        |contig, start, bases| {
+                            let at = (start..).zip(bases);
+                            got.extend(at.map(|(at, base)| (contig.to_string(), at, *base)));
+                            Ok(())
+                        },
+                    )
+                });
                 assert_eq!(got, expected, "{longest}");
+                assert_eq!(answer.is_err(), last > 17);
                 assert_eq!(answer.err(), refused.as_ref().err().cloned(), "{longest}");
             }
         }

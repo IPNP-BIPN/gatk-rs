@@ -35,7 +35,7 @@ pub fn align(
             &parameters,
             strategy(strategy_ordinal)?,
         )
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| error.message())?;
     Ok((alignment.cigar.to_text(), alignment.alignment_offset))
 }
 

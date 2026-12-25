@@ -17,9 +17,11 @@
 //! The order reaches the read names only, since the output is sorted.
 
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_hash::{JavaHashCode, JavaHashMap};
+use gatk_engine::read_utils::tag_text_or_refuse;
 use gatk_engine::reads::ReadsError;
 use htsjdk_bam::header::{ProgramRecord, ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
@@ -120,7 +122,8 @@ impl HaplotypeBamWriter {
     /// `writeReadsAlignedToHaplotypes(haplotypes, paddedReferenceLoc, haplotypes,
     /// calledHaplotypes, readLikelihoods, callableRegion)`: `called` are the genotyping engine's
     /// called haplotypes in the order its set was filled, `extra_called` one added to the copy (the
-    /// reference, under `--disable-optimizations`), `supported` what the `XA` of the read at a
+    /// reference, under `--disable-optimizations`, a `Some(None)` where the assembly has none),
+    /// `supported` what the `XA` of the read at a
     /// sample and evidence index of `likelihoods` gains.
     #[allow(clippy::too_many_arguments)]
     pub fn write_region(
@@ -128,7 +131,7 @@ impl HaplotypeBamWriter {
         haplotypes: &[Haplotype],
         padded_reference_loc: &SimpleInterval,
         called: &[Haplotype],
-        extra_called: Option<&Haplotype>,
+        extra_called: Option<Option<&Haplotype>>,
         likelihoods: &AlleleLikelihoods<BamRecord, Haplotype>,
         callable: &SimpleInterval,
         supported: &dyn Fn(usize, usize) -> Option<String>,
@@ -140,6 +143,12 @@ impl HaplotypeBamWriter {
                 }
                 // `new HashSet<>(calledHaplotypes.getCalledHaplotypes())`: the engine's set,
                 // then its copy.
+                if let Some(None) = extra_called {
+                    // `writeHaplotype(null, ..)`.
+                    return Err(
+                        "java.lang.IllegalArgumentException: haplotype cannot be null".to_string(),
+                    );
+                }
                 let mut engine: JavaHashMap<HaplotypeKey, ()> = JavaHashMap::new();
                 for haplotype in called {
                     engine.insert(HaplotypeKey(haplotype.clone()), ());
@@ -151,7 +160,7 @@ impl HaplotypeBamWriter {
                     copy.insert(key.clone(), ());
                 }
                 // `calledHaplotypeSet.add(refHaplotype)` under `--disable-optimizations`.
-                if let Some(reference) = extra_called {
+                if let Some(Some(reference)) = extra_called {
                     copy.insert(HaplotypeKey(reference.clone()), ());
                 }
                 let ordered: Vec<Haplotype> = copy.keys().map(|k| k.0.clone()).collect();
@@ -195,8 +204,8 @@ impl HaplotypeBamWriter {
                 set_tag(&mut read, b"CR", TagValue::Str(render(callable)));
                 // Appended to the read's own `XA`, such as BWA's alternative hits.
                 if let Some(text) = supported(sample, index) {
-                    let xa = match crate::transfer_read_tags::attribute_as_string(&read, "XA") {
-                        Some(own) => format!("{own}, {text}"),
+                    let xa = match read.tags.find(Tag::new(b"XA")) {
+                        Some(own) => format!("{}, {text}", tag_text_or_refuse("XA", &own)),
                         None => text,
                     };
                     set_tag(&mut read, b"XA", TagValue::Str(xa));
@@ -280,7 +289,7 @@ impl HaplotypeBamWriter {
             arguments.deflater,
             arguments.create_md5,
         )
-        .map_err(|e| format!("{e:?}"))?
+        .map_err(|e| e.exception())?
         .map_err(|e| e.to_string())?;
         if let Some(bai) = written.index {
             std::fs::write(arguments.path.with_extension("bai"), bai).map_err(|e| e.to_string())?;

@@ -67,6 +67,7 @@
 //! `Utils.nonEmpty(readTags, ...)` written for it in `onTraversalStart` is unreachable.
 //! [`TransferError::NoReadTags`] is that unreachable check, kept because the reference keeps it.
 
+use gatk_engine::read_utils::{legal_tag, tag_text, tag_text_or_refuse};
 use std::cmp::Ordering;
 
 use htsjdk_bam::header::SamHeader;
@@ -132,35 +133,13 @@ fn is_query_name_sorted(header: &SamHeader) -> bool {
     header.attributes.get("SO") == Some("queryname")
 }
 
-/// `GATKRead.getAttributeAsString`: the value's `toString`, except a `byte[]`, which is decoded.
-///
-/// The reference's own branch order, including the empty-array case that returns `""` rather than
-/// decoding nothing.
+/// `GATKRead.getAttributeAsString`: `None` for a tag that is not there, and for an array other than
+/// a `byte[]` ([`tag_text`]).
 pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
-    let bytes = name.as_bytes();
-    if bytes.len() != 2 {
+    let &[first, second] = name.as_bytes() else {
         return None;
-    }
-    let value = read.tags.find(Tag::new(&[bytes[0], bytes[1]]))?;
-    match value.into_owned() {
-        TagValue::Str(text) => Some(text),
-        TagValue::Char(c) => Some((c as char).to_string()),
-        // Every integral Java box type reaches `toString` as a decimal, and htsjdk narrows them all
-        // to one variant.
-        TagValue::Int(value) => Some(value.to_string()),
-        TagValue::Float(value) => Some(jmath::to_string::float_to_string(value)),
-        // `instanceof byte[]`: decoded as UTF-8, and `""` when empty.
-        TagValue::ByteArray { values, .. } => Some(if values.is_empty() {
-            String::new()
-        } else {
-            String::from_utf8_lossy(&values.iter().map(|v| *v as u8).collect::<Vec<u8>>())
-                .into_owned()
-        }),
-        // A `short[]`, `int[]` or `float[]` is not a `byte[]`, so the adapter falls through to
-        // `Object.toString`, which is `[S@1b6d3586`: an identity hash, not reproducible and not
-        // meaningful. The reference produces it; this port refuses to invent one.
-        _ => None,
-    }
+    };
+    tag_text(&*read.tags.find(Tag::new(&[first, second]))?)
 }
 
 /// `updateReadTags`: the aligned read, with each named tag taken from the unmapped one as a string.
@@ -170,14 +149,12 @@ pub fn update_read_tags(
     read_tags: &[String],
 ) -> Result<BamRecord, TransferError> {
     for name in read_tags {
-        let value =
-            attribute_as_string(origin, name).ok_or_else(|| TransferError::AttributeEmpty {
-                unmapped: origin.read_name.clone(),
-            })?;
-        let bytes = name.as_bytes();
-        updated
-            .tags
-            .insert(Tag::new(&[bytes[0], bytes[1]]), TagValue::Str(value));
+        let tag = legal_tag(name);
+        let value = (origin.tags.find(tag)).ok_or_else(|| TransferError::AttributeEmpty {
+            unmapped: origin.read_name.clone(),
+        })?;
+        let value = tag_text_or_refuse(name, &value);
+        updated.tags.insert(tag, TagValue::Str(value));
     }
     Ok(updated)
 }

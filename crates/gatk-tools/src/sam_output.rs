@@ -475,16 +475,21 @@ pub fn not_written(
     indexing: bool,
     error: WriteError,
 ) -> ReadsError {
-    use htsjdk_bam::{bases::BadBase, record::EncodeError, tag::TagError};
-    const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
-    const ILLEGAL_STATE: &str = "java.lang.IllegalStateException";
     let error = match error {
         WriteError::Io(error) => return ReadsError::Io(error.to_string()),
         WriteError::Encode(error) if !indexing => error,
         _ => return not_indexed(header, read),
     };
-    let name = &read.read_name;
-    let (class, message) = match error {
+    let (class, message) = not_encoded(&read.read_name, error);
+    ReadsError::Thrown { class, message }
+}
+
+/// What `BAMRecordCodec.encode` throws at the read `name`.
+pub fn not_encoded(name: &str, error: htsjdk_bam::record::EncodeError) -> (&'static str, String) {
+    use htsjdk_bam::{bases::BadBase, record::EncodeError, tag::TagError};
+    const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
+    const ILLEGAL_STATE: &str = "java.lang.IllegalStateException";
+    match error {
         EncodeError::QualityLengthMismatch { read_length, quals } => (
             "java.lang.RuntimeException",
             format!(
@@ -531,8 +536,7 @@ pub fn not_written(
             ILLEGAL_STATE,
             "Read position too high for BAI bin indexing.".into(),
         ),
-    };
-    ReadsError::Thrown { class, message }
+    }
 }
 
 /// Whether `BAMIndexer` has no bin for a read: it has a start and no contig, which is refused as an

@@ -273,3 +273,33 @@ fn the_codec_is_chosen_by_content_for_a_vcf() {
         refused.stderr
     );
 }
+
+/// GATK indexes these, so its "no suitable codecs found" would be a lie.
+#[test]
+fn a_format_the_port_does_not_index_is_refused_in_the_ports_name() {
+    let dir = std::env::temp_dir().join(format!("gatk-rs-unindexed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, claimed) in [
+        ("a.interval_list", true),
+        ("a.table", true),
+        ("a.seg", true),
+        ("a.refseq", true),
+        ("a.txt", false),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, "chr1\t1\t2\n").unwrap();
+        let ran = gatk_cli::run(&args(&["IndexFeatureFile", "-I", path.to_str().unwrap()]));
+        assert_eq!(
+            ran.status,
+            if claimed { 3 } else { 2 },
+            "{name}: {}",
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stderr.contains("gatk_rs::PortLimitation"),
+            claimed,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

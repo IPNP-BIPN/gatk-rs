@@ -8,10 +8,11 @@
 //! what it cannot vouch for is asked again query by query.
 
 use crate::vcf_stream::LineReader;
+use gatk_engine::feature_index::{self, TabixContig};
 use gatk_engine::interval::SimpleInterval;
 use gatk_tools::feature_codec::Codec;
 use htsjdk_bgzf::read::BgzfReader;
-use htsjdk_tribble::index::{Block, ChrIndex, IntervalChrIndex, TribbleIndex};
+use htsjdk_tribble::index::{Block, ChrIndex, IntervalChrIndex};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -25,14 +26,14 @@ const LAST_WINDOW: i64 = (1 << 15) - 1;
 /// The first bin of each level, and how many of its bins' bits the level's bin covers.
 const LEVELS: [(i64, i64); 6] = [(0, 15), (1, 12), (9, 9), (73, 6), (585, 3), (4681, 0)];
 
-/// A contig of a `.tbi`: each bin's chunks, from a virtual offset to another, and the offset of the
-/// first line over each window, 0 for an empty one.
-pub(crate) struct TabixContig {
-    bins: HashMap<i64, Vec<(u64, u64)>>,
-    pub(crate) windows: Vec<u64>,
+/// What the queries of a contig of a `.tbi` read.
+trait TabixQueries {
+    fn floor(&self, window: i64) -> u64;
+    fn chunks(&self, windows: (i64, i64)) -> impl Iterator<Item = (u64, u64)> + '_;
+    fn names(&self, windows: (i64, i64), offset: u64) -> Option<(u64, u64)>;
 }
 
-impl TabixContig {
+impl TabixQueries for TabixContig {
     /// What a query that starts in `window` leaves out: the chunks that end there or before.
     fn floor(&self, window: i64) -> u64 {
         let last = self.windows.len().checked_sub(1);
@@ -70,57 +71,6 @@ fn window(base: i64) -> i64 {
     ((base - 1).max(0) >> WINDOW).min(LAST_WINDOW)
 }
 
-/// The contigs of the `.tbi` at `index`, in the order its file holds them.
-///
-/// shortcut: a hand parse of the `.tbi`, since the htsjdk-rs pin's reader keeps the chunks and the
-/// offsets to itself; htsjdk-rs #327 (perf/sprint-io) hands them over, and the pin bump replaces
-/// this.
-pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<(String, TabixContig)>> {
-    let mut bytes = Vec::new();
-    BgzfReader::new(File::open(index).ok()?)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let mut at = 0usize;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let slice = bytes.get(at..at.checked_add(n)?)?;
-        at += n;
-        Some(slice)
-    };
-    let int = |slice: &[u8]| i32::from_le_bytes(slice.try_into().expect("four bytes"));
-    let long = |slice: &[u8]| u64::from_le_bytes(slice.try_into().expect("eight bytes"));
-    if take(4)? != b"TBI\x01" {
-        return None;
-    }
-    let references = int(take(4)?);
-    // format, col_seq, col_beg, col_end, meta, skip
-    take(24)?;
-    let names_length = usize::try_from(int(take(4)?)).ok()?;
-    let names: Vec<&str> = std::str::from_utf8(take(names_length)?)
-        .ok()?
-        .split('\0')
-        .filter(|name| !name.is_empty())
-        .collect();
-    if usize::try_from(references).ok()? != names.len() {
-        return None;
-    }
-    let mut contigs = Vec::with_capacity(names.len());
-    for name in names {
-        let mut bins = HashMap::new();
-        for _ in 0..int(take(4)?) {
-            let bin = int(take(4)?).into();
-            let chunks = usize::try_from(int(take(4)?)).ok()?;
-            let (chunks, _) = take(chunks.checked_mul(16)?)?.as_chunks::<16>();
-            let chunks = (chunks.iter()).map(|chunk| (long(&chunk[..8]), long(&chunk[8..])));
-            bins.insert(bin, chunks.collect());
-        }
-        let windows = usize::try_from(int(take(4)?)).ok()?;
-        let (windows, _) = take(windows.checked_mul(8)?)?.as_chunks::<8>();
-        let windows = windows.iter().map(|window| long(window)).collect();
-        contigs.push((name.to_string(), TabixContig { bins, windows }));
-    }
-    Some(contigs)
-}
-
 enum Contig {
     Tabix(TabixContig),
     Linear(ChrIndex),
@@ -137,14 +87,14 @@ impl Places {
     /// The index at `index`, `None` for one that cannot be read.
     pub(crate) fn read(index: &str) -> Option<Self> {
         if index.ends_with(".tbi") {
-            let contigs = tabix_contigs(index)?.into_iter();
+            let contigs = feature_index::tabix(index).ok()??.into_iter();
             let contigs = contigs.map(|(name, contig)| (name, Contig::Tabix(contig)));
             return Some(Places {
                 contigs: contigs.collect(),
                 tabix: true,
             });
         }
-        let index = TribbleIndex::read(&std::fs::read(index).ok()?).ok()?;
+        let index = feature_index::tribble(&std::fs::read(index).ok()?).ok()?;
         let linear = index.contigs.into_iter();
         let linear = linear.map(|contig| (contig.name.clone(), Contig::Linear(contig)));
         let trees = index.interval_contigs.into_iter();
@@ -322,7 +272,7 @@ impl LongReader {
                 for block in place.blocks((start, end)) {
                     let mut offset = block.start as u64;
                     file.seek(SeekFrom::Start(offset)).ok()?;
-                    let mut text = BufReader::new(Read::take(&mut *file, block.size as u64));
+                    let mut text = BufReader::new(Read::take(&mut *file, block.size.max(0) as u64));
                     loop {
                         line.clear();
                         let read = gatk_engine::vcf_text::read_line(&mut text, &mut line).ok()?;

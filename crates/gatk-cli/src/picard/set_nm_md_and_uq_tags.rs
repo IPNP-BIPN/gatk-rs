@@ -36,6 +36,27 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     Ok(0)
 }
 
+/// What a FASTA read whole throws.
+fn fasta_refused(reference: &str, error: htsjdk_bam::fasta::FastaError) -> Thrown {
+    use htsjdk_bam::fasta::FastaError;
+    let path = super::absolute(reference);
+    let message = match error {
+        FastaError::Io(error) => {
+            return Thrown::non_user(
+                gatk_engine::java_exception::PORT_FAILURE,
+                format!("{path}: {error}"),
+            )
+        }
+        FastaError::ExpectedHeader(byte) => format!(
+            "Format exception reading FASTA {path}.  Expected > but saw chr({}) at start of \
+             sequence with index 0",
+            byte as i8
+        ),
+        FastaError::MissingName => format!("Missing sequence name in FASTA {path}"),
+    };
+    thrown("htsjdk.samtools.SAMException", message)
+}
+
 /// `ReferenceSequenceFileWalker`, which hands contigs over by INDEX and holds the last one.
 enum Contigs {
     /// A FASTA with its `.fai`, and the contig held.
@@ -50,12 +71,7 @@ impl Contigs {
         }
         htsjdk_bam::fasta::read_fasta_file(reference)
             .map(Contigs::Whole)
-            .map_err(|error| {
-                thrown(
-                    "htsjdk.samtools.SAMException",
-                    format!("{reference}: {error:?}"),
-                )
-            })
+            .map_err(|error| fasta_refused(reference, error))
     }
 
     fn fix(&mut self, record: &mut BamRecord, arguments: &Arguments) -> Result<(), Thrown> {

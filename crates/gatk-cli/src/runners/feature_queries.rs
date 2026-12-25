@@ -5,11 +5,12 @@
 use super::*;
 use crate::index_places::{span_of, Line, LongReader};
 use crate::vcf_stream::{Body, Failure, LineReader, Met, Records};
+use gatk_engine::feature_index;
 use gatk_tools::base_recalibrator::KnownSites;
 use gatk_tools::convert_counts_to_depth_file as counts;
 use gatk_tools::sv_evidence_text::{self, Kind};
 use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
-use htsjdk_tribble::index::{self, TribbleIndex};
+use htsjdk_tribble::index::{Block, TribbleIndex};
 use htsjdk_tribble::tabix_reader::{TabixReadError, TabixReader};
 use htsjdk_tribble::{bed, interval_list};
 use htsjdk_vcf::reader::VcfFile;
@@ -77,8 +78,6 @@ pub(super) enum Index {
     /// A BCF's features are all in [`FeatureQueries::found`].
     // shortcut: a BCF is read whole; read it by its index's blocks when one is too large for that.
     Bcf,
-    /// An empty `.tbi`, which htsjdk reads as an index of no contig.
-    Unnamed,
 }
 
 impl Index {
@@ -91,20 +90,19 @@ impl Index {
         };
         let file = File::open(path).map_err(|_| refused())?;
         if !has_block_compressed_extension(path) {
-            let index = TribbleIndex::read(&bytes).map_err(|_| unread_index(&bytes))?;
+            let index = feature_index::tribble(&bytes)?;
             return Ok(Some(Index::Text(index, file)));
         }
-        if bytes.is_empty() {
-            return Ok(Some(Index::Unnamed));
+        if feature_index::tabix(&index_path)?.is_none() {
+            return Err(feature_index::cut(&index_path).into());
         }
         let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(file));
-        let reader = TabixReader::new(text, &bytes).map_err(|error| match error {
-            // The one refusal GATK does not wrap: no `TribbleException`.
-            TabixReadError::Io(error) if breaks_off(&error) => Thrown::non_user(
-                "htsjdk.samtools.FileTruncatedException",
-                format!("Premature end of file: {}", java_absolute_path(&index_path)),
-            ),
-            _ => refused(),
+        let reader = TabixReader::new(text, &bytes).map_err(|error| {
+            let refused = format!(
+                "the port does not read the tabix index {index_path}: {}",
+                error.message()
+            );
+            Thrown::non_user(PORT_LIMITATION, refused)
         })?;
         Ok(Some(Index::BlockCompressed(Box::new(reader))))
     }
@@ -206,11 +204,9 @@ fn walk(
                 let mut line = String::new();
                 for block in blocks {
                     let broken = |error| broken_input(path, error);
-                    let mut file = File::open(path).map_err(broken)?;
-                    file.seek(SeekFrom::Start(block.start as u64))
-                        .map_err(broken)?;
-                    let text = BufReader::new(file.take(block.size as u64));
-                    let mut lines = LineReader::new(Box::new(text), false);
+                    let file = File::open(path).map_err(broken)?;
+                    let mut lines = lines_of_block(file, block)
+                        .map_err(|_| unqueried(path, (contig, start, end)))?;
                     while lines.next_line(&mut line).map_err(broken)? {
                         match read(&line)? {
                             (_, false) => return Ok(()),
@@ -236,7 +232,6 @@ fn walk(
                     }
                 }
             }
-            Index::Unnamed => {}
             Index::Bcf => unreachable!("no text"),
         }
         if !held.map_or(Ok(true), &mut novel)? {
@@ -246,40 +241,51 @@ fn walk(
     Ok(())
 }
 
+/// What GATK throws where the index sends the reader of `source` out of its file: that of
+/// `FeatureIntervalIterator` gives the path as the command line has it.
+pub(super) fn unqueried(source: &str, (contig, start, end): (&str, i32, i32)) -> Thrown {
+    Thrown::non_user(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        format!("Error querying {source} over interval {contig}:{start}-{end}"),
+    )
+}
+
+/// [`unqueried`] of `FeatureDataSource`, for the interval it was asked for and not for what it reads.
+fn unprefetched(path: &str, asked: (&str, i32, i32)) -> Thrown {
+    unqueried(&format!("file {}", absolute_path(path)), asked)
+}
+
+/// The lines of `block`: none in one that ends before it starts.
+fn lines_of_block(mut file: File, block: Block) -> std::io::Result<LineReader> {
+    file.seek(SeekFrom::Start(block.start as u64))?;
+    let text = BufReader::new(file.take(block.size.max(0) as u64));
+    Ok(LineReader::new(Box::new(text), false))
+}
+
 impl Index {
     /// The lines a query of `contig:start-end` decodes, each with its block's number, until `take`
-    /// answers `false`, which ends that block.
+    /// answers `false`, which ends that block; `unread` is what GATK throws where it cannot.
     pub(super) fn read(
         &mut self,
         path: &str,
         (contig, start, end): (&str, i32, i32),
+        unread: &dyn Fn() -> Thrown,
         take: &mut dyn FnMut(usize, &str) -> Result<bool, Thrown>,
     ) -> Result<(), Thrown> {
-        let unread = |error: String| {
-            Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                format!(
-                    "Error querying file {} over interval {contig}:{start}-{end}: {error}",
-                    absolute_path(path)
-                ),
-            )
-        };
         // Both readers take `start - 1`.
         match self {
-            Index::Bcf | Index::Unnamed => {}
+            Index::Bcf => {}
             Index::Text(index, file) => {
                 let mut line = String::new();
                 // A contig the index does not name has no feature.
                 let blocks = index.blocks(contig, start - 1, end).unwrap_or_default();
                 for (number, block) in blocks.iter().enumerate() {
-                    let mut lines = (file.seek(SeekFrom::Start(block.start as u64)))
-                        .and_then(|_| file.try_clone())
-                        .map(|file| BufReader::new(file.take(block.size as u64)))
-                        .map(|block| LineReader::new(Box::new(block), false))
-                        .map_err(|error| unread(error.to_string()))?;
-                    while (lines.next_line(&mut line)).map_err(|error| unread(error.to_string()))?
-                        && take(number, &line)?
-                    {}
+                    let mut lines = (file.try_clone())
+                        .and_then(|file| lines_of_block(file, *block))
+                        .map_err(|_| unread())?;
+                    while lines.next_line(&mut line).map_err(|_| unread())? && take(number, &line)?
+                    {
+                    }
                 }
             }
             Index::BlockCompressed(reader) => {
@@ -289,7 +295,16 @@ impl Index {
                         TabixReadError::NumberFormat(_) => {
                             Thrown::non_user("java.lang.NumberFormatException", error.message())
                         }
-                        _ => unread(error.message()),
+                        // The index sends the reader to where no block is.
+                        _ if error.message().contains("Invalid file pointer") => Thrown::non_user(
+                            "htsjdk.samtools.util.RuntimeIOException",
+                            format!(
+                                "java.io.IOException: {} for {}",
+                                error.message(),
+                                java_absolute_path(path)
+                            ),
+                        ),
+                        _ => unread(),
                     })?;
                     if !take(0, &gatk_engine::vcf_text::latin1(&line))? {
                         break;
@@ -564,10 +579,11 @@ impl FeatureQueries {
         }
         let path = &self.path;
         let index = self.index.as_mut().ok_or_else(|| unindexed(path))?;
+        let unread = || unprefetched(path, (contig, start, end));
         let end = add_exact(end, self.lookahead)?;
         // The lines the codec decodes for the query, and what stopped it.
         let mut texts: Vec<String> = Vec::new();
-        let read = index.read(path, (contig, start, end), &mut |block, line| {
+        let read = index.read(path, (contig, start, end), &unread, &mut |block, line| {
             texts.resize(block + 1, String::new());
             texts[block].push_str(line);
             texts[block].push('\n');
@@ -824,6 +840,7 @@ impl VariantInput {
             cached: None,
             cut: None,
             lookahead: LOOKAHEAD,
+            iterates: false,
             stretch: None,
             ahead: None,
             vouched: None,
@@ -841,7 +858,7 @@ pub(super) fn queried_vcf(
 ) -> Result<htsjdk_vcf::reader::VcfFile, BadRecord> {
     let mut input = VariantInput::open(path).map_err(BadRecord::Line)?;
     let mut queries = input.queries(Calls::Copied);
-    (queries.lookahead, queries.most) = (0, usize::MAX);
+    (queries.lookahead, queries.most, queries.iterates) = (0, usize::MAX, true);
     let mut records: Vec<VariantContext> = Vec::new();
     let mut before: Option<&gatk_engine::interval::SimpleInterval> = None;
     for interval in intervals {
@@ -881,6 +898,8 @@ pub(super) struct VariantQueries<'a> {
     /// The start of the first record of it that is not held, past `most` bytes of the others.
     cut: Option<i64>,
     lookahead: i32,
+    /// Whether it stands for `FeatureIntervalIterator`.
+    iterates: bool,
     stretch: Option<Stretch>,
     /// What reads ahead of the calls.
     ahead: Option<LongReader>,
@@ -918,6 +937,7 @@ impl Stretch {
         index: &mut Index,
         path: &str,
         (contig, start, end): (&str, i32, i32),
+        unread: &dyn Fn() -> Thrown,
         most: usize,
         take: &mut dyn FnMut(usize, &str) -> Result<bool, Thrown>,
     ) -> Result<(), Thrown> {
@@ -953,7 +973,7 @@ impl Stretch {
                 return Err(streamed_run_restart());
             }
             // What cannot be read, or is out of place, may be past the query.
-            return index.read(path, (contig, start, end), take);
+            return index.read(path, (contig, start, end), unread, take);
         }
         let (start, end) = (i64::from(start), i64::from(end));
         let first = (self.lines).partition_point(|&(_, _, reach, _)| reach < start);
@@ -1046,6 +1066,7 @@ impl VariantQueries<'_> {
             records,
             cut,
             lookahead,
+            iterates,
             stretch,
             ahead,
             vouched,
@@ -1115,6 +1136,10 @@ impl VariantQueries<'_> {
             Ok(true)
         };
         let place = (contig, start, to);
+        let unread = || match iterates {
+            true => unqueried(path, (contig, start, end)),
+            false => unprefetched(path, (contig, start, end)),
+        };
         match (ahead, stretch) {
             (Some(ahead), _) => {
                 let place = (contig, start.into(), to.into());
@@ -1128,7 +1153,7 @@ impl VariantQueries<'_> {
                 });
                 read.ok_or_else(streamed_run_restart)?;
             }
-            (None, Some(stretch)) => stretch.read(index, path, place, *most, &mut take)?,
+            (None, Some(stretch)) => stretch.read(index, path, place, &unread, *most, &mut take)?,
             (None, None) => {
                 if let Some(long) = vouched {
                     long.read((contig, start.into(), to.into()), &mut |_, line| {
@@ -1138,7 +1163,7 @@ impl VariantQueries<'_> {
                         return Err(streamed_run_restart());
                     }
                 }
-                index.read(path, place, &mut take)?
+                index.read(path, place, &unread, &mut take)?
             }
         }
         self.cached = Some((contig.to_string(), start, to));
@@ -1161,30 +1186,6 @@ fn refused_line(path: &str, line: &str, failure: Failure, place: &str) -> Thrown
         }
         Failure::Read(error) => broken_input(path, error),
     }
-}
-
-/// Whether a block compressed file ends inside a block.
-fn breaks_off(error: &std::io::Error) -> bool {
-    let inner = error.get_ref().and_then(|inner| inner.downcast_ref());
-    matches!(inner, Some(htsjdk_bgzf::read::BgzfError::PrematureEnd))
-}
-
-/// What `IndexFactory.loadIndex` throws at an index file of these `bytes`, which are none.
-fn unread_index(bytes: &[u8]) -> Thrown {
-    let word = |at: usize| Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    let message = match (word(0), word(4)) {
-        (Some(index::MAGIC_NUMBER), Some(index::LINEAR | index::INTERVAL_TREE)) => {
-            "Failed to create index from stream."
-        }
-        (Some(magic), Some(kind)) => {
-            return Thrown::non_user(
-                "htsjdk.tribble.TribbleException$UnableToCreateCorrectIndexType",
-                format!("Unknown index type.  magic number: 0x{magic:x}; type {kind}"),
-            )
-        }
-        _ => "Problem detecting index type",
-    };
-    Thrown::non_user("htsjdk.tribble.TribbleException", message)
 }
 
 /// `TableCodec.readActualHeader`, `false` where it refuses: the first line that is no comment must
@@ -1262,7 +1263,7 @@ pub(super) fn lines_of(path: &str) -> std::io::Result<LineReader> {
     if !has_block_compressed_extension(path) {
         return Ok(LineReader::new(Box::new(file), false));
     }
-    let text = htsjdk_bgzf::read::BgzfReader::new(file);
+    let text = gatk_tools::damaged_input::reader(path, file);
     Ok(LineReader::new(Box::new(BufReader::new(text)), true))
 }
 

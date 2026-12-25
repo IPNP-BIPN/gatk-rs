@@ -1822,7 +1822,8 @@ def writable_copies(tool, row_args):
     The corpus is mounted read-only on both sides, and `AddCommentsToBam` asserts its INPUT is
     writable before it reads it (`BamFileIoUtils.reheaderBamFile`), so every row would measure that
     refusal. Each such value is copied into the container's own `/work/tmp` first, which is not an
-    output, and the row names the copy. Returns the shell prefix and the rewritten assignments.
+    output, and the row names the copy. A GenomicsDB workspace, which the tool updates, is copied
+    into `/work/out` and compared. Returns the shell prefix and the rewritten assignments.
     """
     path = REPO / "tools" / "coverage" / "fixtures.json"
     names = (
@@ -1833,8 +1834,9 @@ def writable_copies(tool, row_args):
     for pair in row_args:
         name, _, value = pair.partition("=")
         if name in names and value.startswith("/work/fixtures/"):
-            copy = f"/work/tmp/inputs/{Path(value).name}"
-            prefix += f"mkdir -p /work/tmp/inputs && cp {value} {copy} && chmod u+w {copy} && "
+            folder = "/work/out" if name == "--genomicsdb-update-workspace-path" else "/work/tmp/inputs"
+            copy = f"{folder}/{Path(value).name}"
+            prefix += f"mkdir -p {folder} && cp -r {value} {copy} && chmod -R u+w {copy} && "
             pair = f"{name}={copy}"
         rewritten.append(pair)
     return prefix, rewritten

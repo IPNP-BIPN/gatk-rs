@@ -88,8 +88,7 @@ pub fn original_alignment_value(read: &BamRecord, header: &SamHeader) -> String 
         "+"
     };
     let edit_distance = match read.tags.get(Tag::new(b"NM")) {
-        Some(TagValue::Int(value)) => value.to_string(),
-        Some(other) => format!("{other:?}"),
+        Some(value) => gatk_engine::read_utils::tag_text_or_refuse("NM", value),
         // The reference formats a null into the string rather than leaving the field out.
         None => "null".to_string(),
     };

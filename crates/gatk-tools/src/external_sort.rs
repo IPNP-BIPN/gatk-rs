@@ -641,7 +641,9 @@ impl Spill for SortedRead {
                 out.extend_from_slice(&(qualities.len() as u32).to_le_bytes());
                 out.extend_from_slice(&qualities);
                 record.encode_into(out).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+                    let (class, message) = crate::sam_output::not_encoded(&record.read_name, error);
+                    let refusal = format!("{class}: {message}");
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, refusal)
                 })
             }
         }

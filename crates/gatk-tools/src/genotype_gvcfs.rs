@@ -992,6 +992,14 @@ impl Engine<'_> {
             .chain((1..sums.len()).filter(|&i| sums[i] > min_threshold))
             .collect();
         let max_alternates = self.genotyping.configuration.max_alternate_alleles;
+        if max_alternates < 0 && alternates > 0 {
+            // `Stream.limit`.
+            return Err(EngineError::Runtime {
+                class: "java.lang.IllegalArgumentException".to_string(),
+                message: max_alternates.to_string(),
+            });
+        }
+        let max_alternates = max_alternates as usize;
         if alternates > max_alternates {
             // `filterToMaxNumberOfAltAllelesBasedOnScores(max, allelesToKeep, sums)` indexes the
             // sums, which follow the record's alleles, by position in the kept list, as GATK 4.7.0.0

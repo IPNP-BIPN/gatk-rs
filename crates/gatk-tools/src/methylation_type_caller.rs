@@ -30,12 +30,11 @@
 //! the contig gets one.
 
 use gatk_engine::base_utils;
-use gatk_engine::context::{ContextError, ReferenceContext};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
@@ -70,8 +69,6 @@ pub enum MethylationError {
     Reads(ReadsError),
     /// The loci could not be traversed.
     Loci(LocusWalkerError),
-    /// The bases at a locus could not be had.
-    Bases(ContextError),
 }
 
 impl MethylationError {
@@ -82,9 +79,8 @@ impl MethylationError {
                 "Error writing header, getHeaderForReads() returns null".to_string()
             }
             MethylationError::Reference(text) => text.clone(),
-            MethylationError::Reads(error) => format!("{error:?}"),
-            MethylationError::Loci(error) => format!("{error:?}"),
-            MethylationError::Bases(error) => format!("{error:?}"),
+            MethylationError::Reads(error) => format!("{error}"),
+            MethylationError::Loci(error) => gatk_engine::caller_errors::parts(error).1,
         }
     }
 }
@@ -193,12 +189,12 @@ pub fn methylation_type_caller(
         )
         .map_err(MethylationError::Loci)?;
         for one in &applied {
-            records.extend(apply(&one.context, reference, &one.reference)?);
+            records.extend(apply(&one.context, reference)?);
         }
     }
 
     htsjdk_vcf::vcf_file::write_vcf(&vcf_header, &records)
-        .map_err(|error| MethylationError::Reference(format!("{error:?}")))
+        .map_err(|error| MethylationError::Reference(crate::main_entry::encode_refusal(error).1))
 }
 
 /// [`methylation_type_caller`]'s records, each handed to `write` when its locus is reached, until
@@ -225,20 +221,13 @@ pub fn each_record<E>(
         intervals,
         options,
         filter,
-        |one| {
-            // The context `traverse` builds for a locus: the locus itself, backed by the FASTA.
-            let locus = site(&one.context);
-            let Ok(context) = ReferenceContext::new(reference, Some(locus), 0, 0) else {
-                return false;
-            };
-            match apply(&one.context, reference, &context) {
-                Ok(None) => true,
-                Ok(Some(record)) => {
-                    refused = write(record).err();
-                    refused.is_none()
-                }
-                Err(_) => false,
+        |one| match apply(&one.context, reference) {
+            Ok(None) => true,
+            Ok(Some(record)) => {
+                refused = write(record).err();
+                refused.is_none()
             }
+            Err(_) => false,
         },
     );
     match refused {
@@ -255,14 +244,8 @@ pub fn each_record<E>(
 pub fn apply(
     context: &AlignmentContext<'_>,
     reference: &mut ReferenceFileSource,
-    reference_context: &ReferenceContext,
 ) -> Result<Option<VariantContext>, MethylationError> {
-    let bases = reference_context
-        .bases_of(reference, &site(context))
-        .map_err(MethylationError::Bases)?;
-    let Some(&reference_base) = bases.first() else {
-        return Ok(None);
-    };
+    let reference_base = reference.base(&context.contig, context.position);
 
     let (alt, unconverted, converted, context_bases) = match reference_base {
         b'C' => {
@@ -367,9 +350,7 @@ fn window(
         as i32;
     let start = (site.start - leading).max(1);
     let end = (site.end + trailing).min(length);
-    reference
-        .query(&site.contig, start, end)
-        .map_err(|error: ReferenceError| MethylationError::Reference(format!("{error:?}")))
+    Ok(reference.query(&site.contig, start, end))
 }
 
 /// `BaseUtils.simpleBaseToBaseIndex`, as an index into the four counts.

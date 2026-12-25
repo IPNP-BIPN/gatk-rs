@@ -49,7 +49,9 @@ use crate::covariates::{
 };
 use crate::java_exception;
 use crate::math_utils::{fast_round, qual_to_prob};
-use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
+use crate::qual_quantizer::{
+    bound_qual, QuantizationInfo, QuantizerError, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE,
+};
 use crate::read::set_base_qualities;
 use crate::read_group;
 use crate::recal_datum::{EventType, MAX_RECALIBRATED_Q_SCORE};
@@ -119,6 +121,8 @@ pub enum BqsrError {
     /// `UserException.MalformedRead`: `--emit-original-quals` on a quality that FASTQ text cannot
     /// say, with the read as `GATKRead.toString` prints it.
     IllegalQuality { read: String, quality: u8 },
+    /// The report's counts, quantized again to `--quantize-quals` levels.
+    Quantizer(QuantizerError),
 }
 
 impl BqsrError {
@@ -133,6 +137,7 @@ impl BqsrError {
                 "org.broadinstitute.hellbender.exceptions.GATKException"
             }
             BqsrError::Covariate(error) => error.java_class(),
+            BqsrError::Quantizer(error) => error.java_class(),
             BqsrError::OriginalQualities(_) => crate::read_utils::InvalidFastqCharacter::JAVA_CLASS,
             BqsrError::IllegalQuality { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
@@ -151,6 +156,7 @@ impl BqsrError {
                 format!("readGroupDatum for {identifier} is null")
             }
             BqsrError::Covariate(error) => error.message(),
+            BqsrError::Quantizer(error) => error.message(),
             BqsrError::OriginalQualities(error) => error.message(),
             BqsrError::IllegalQuality { read, quality } => format!(
                 "Read {read} is malformed: illegal base quality encountered; Cannot encode phred \
@@ -361,9 +367,10 @@ impl<'a> BqsrReadTransformer<'a> {
         } else if arguments.quantization_levels > 0
             && arguments.quantization_levels != quantization_info.quantization_levels
         {
-            // The reference lets this failure propagate; the histogram always has 94 bins here, so
-            // only a level count of zero could fail, and that took the branch above.
-            let _ = quantization_info.quantize_quality_scores(arguments.quantization_levels);
+            // A report edited by hand can count fewer than none.
+            quantization_info
+                .quantize_quality_scores(arguments.quantization_levels)
+                .map_err(BqsrError::Quantizer)?;
         }
 
         let static_quantized_mapping = if arguments.static_quantization_quals.is_empty() {

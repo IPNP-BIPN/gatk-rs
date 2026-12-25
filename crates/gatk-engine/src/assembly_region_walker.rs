@@ -40,6 +40,7 @@ use crate::assembly_region_iterator::{
     assembly_regions, group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, ReadShard,
     RegionCutter, RegionFiller, TraversedRegion,
 };
+use crate::caller_errors::parts;
 use crate::interval::SimpleInterval;
 use crate::java_random::JavaRandom;
 use crate::locus_iterator::AlignmentContext;
@@ -127,6 +128,7 @@ impl WalkerError {
             }
             WalkerError::ReadState(ReadStateError::Malformed(_)) => MALFORMED_READ,
             WalkerError::ReadState(ReadStateError::NoContig) => "java.lang.NullPointerException",
+            WalkerError::ReadState(other) => parts(other).0,
             WalkerError::Region(error) => error.class(),
             WalkerError::Reads(_) => "UserException",
             _ => "java.lang.IllegalStateException",
@@ -147,7 +149,7 @@ impl WalkerError {
                  \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null"
                     .to_string()
             }
-            WalkerError::ReadState(other) => format!("{other:?}"),
+            WalkerError::ReadState(other) => parts(other).1,
             WalkerError::Reads(message) => message.clone(),
             WalkerError::Unsorted => "reads out of coordinate order under a window".to_string(),
         }

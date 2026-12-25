@@ -103,7 +103,7 @@ pub enum AlignmentError {
     Builder(CigarError),
     /// `trimCigar`'s own preconditions: a negative start, an end before the start, or a cigar that
     /// stops short of the end.
-    BadTrim(&'static str),
+    BadTrim(String),
     /// `SmithWatermanJavaAligner.align`: "Non-null, non-empty sequences are required".
     EmptySequence,
     /// What Java, htsjdk or an interval refuses around the alignment: its class and its message.
@@ -122,7 +122,7 @@ impl AlignmentError {
                 "Given cigar does not account for all bases of the read".to_string()
             }
             AlignmentError::BadAlleleRanges(message) => (*message).to_string(),
-            AlignmentError::BadTrim(message) => (*message).to_string(),
+            AlignmentError::BadTrim(message) => message.clone(),
             AlignmentError::EmptySequence => {
                 "Non-null, non-empty sequences are required for the Smith-Waterman calculation"
                     .to_string()
@@ -354,10 +354,14 @@ fn trim_cigar(
     by_reference: bool,
 ) -> Result<LeftAlignment, AlignmentError> {
     if start < 0 {
-        return Err(AlignmentError::BadTrim("start position can't be negative"));
+        return Err(AlignmentError::BadTrim(
+            "start position can't be negative".to_string(),
+        ));
     }
     if end < start {
-        return Err(AlignmentError::BadTrim("end is before start"));
+        return Err(AlignmentError::BadTrim(format!(
+            "end {end} is before start {start}"
+        )));
     }
     let mut builder = CigarBuilder::default();
     let mut element_end = 0;
@@ -386,9 +390,9 @@ fn trim_cigar(
             .map_err(AlignmentError::Builder)?;
     }
     if element_end <= end {
-        return Err(AlignmentError::BadTrim(
-            "cigar elements don't reach end position (inclusive)",
-        ));
+        return Err(AlignmentError::BadTrim(format!(
+            "cigar elements don't reach end position (inclusive) {end}"
+        )));
     }
     let cigar = builder.make(false).map_err(AlignmentError::Builder)?;
     Ok(LeftAlignment {
@@ -409,15 +413,21 @@ pub fn bases_covering_ref_interval(
     cigar: &Cigar,
 ) -> Result<Option<Vec<u8>>, AlignmentError> {
     if ref_start < 0 || ref_end < ref_start {
-        return Err(AlignmentError::BadTrim("bad start and/or stop"));
+        return Err(AlignmentError::BadTrim(format!(
+            "Bad start {ref_start} and/or stop {ref_end}"
+        )));
     }
     if bases_start_on_ref < 0 {
-        return Err(AlignmentError::BadTrim("basesStartOnRef must be >= 0"));
+        return Err(AlignmentError::BadTrim(format!(
+            "BasesStartOnRef must be >= 0 but got {bases_start_on_ref}"
+        )));
     }
     if bases.len() != cigar.read_length() as usize {
-        return Err(AlignmentError::BadTrim(
-            "mismatch in length between reference bases and cigar length",
-        ));
+        return Err(AlignmentError::BadTrim(format!(
+            "Mismatch in length between reference bases {} and cigar length {}",
+            bases.len(),
+            cigar.to_text()
+        )));
     }
     let mut ref_pos = bases_start_on_ref;
     let mut bases_pos = 0i32;
@@ -448,11 +458,28 @@ pub fn bases_covering_ref_interval(
                     ref_pos += 1;
                 }
             }
-            _ => return Err(AlignmentError::BadTrim("unsupported operator")),
+            _ => {
+                return Err(AlignmentError::Java(
+                    "java.lang.IllegalStateException",
+                    format!(
+                        "Unsupported operator {}",
+                        Cigar {
+                            elements: vec![*element]
+                        }
+                        .to_text()
+                    ),
+                ))
+            }
         }
     }
     if bases_start == -1 || bases_stop == -1 {
-        return Err(AlignmentError::BadTrim("never found start or stop"));
+        return Err(AlignmentError::Java(
+            "java.lang.IllegalStateException",
+            format!(
+                "Never found start {bases_start} or stop {bases_stop} given cigar {}",
+                cigar.to_text()
+            ),
+        ));
     }
     Ok(Some(
         bases[bases_start as usize..=bases_stop as usize].to_vec(),

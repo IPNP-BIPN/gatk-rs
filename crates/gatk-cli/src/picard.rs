@@ -14,7 +14,7 @@
 //! `picard.cmdline.CommandLineProgram.instanceMain`.
 
 use gatk_barclay::Parser;
-use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
+use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
 use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::tool_declarations::Declaration;
 use htsjdk_bgzf::read::is_valid_block_header;
@@ -537,6 +537,17 @@ fn whole_text(path: &str) -> Result<String, Thrown> {
     crate::bcf::note_vcf(path);
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+    if crate::runners::has_block_compressed_extension(path) {
+        if is_valid_block_header(&bytes) {
+            if let Ok(inflated) = gatk_tools::damaged_input::inflated(path, &bytes) {
+                return Ok(String::from_utf8_lossy(&inflated).into_owned());
+            }
+        }
+        return match gatk_tools::damaged_input::feature_text(path, &bytes) {
+            Ok(text) => Ok(String::from_utf8_lossy(&text).into_owned()),
+            Err(refusal) => Err(unread_feature_file(path, refusal)),
+        };
+    }
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let refused = |error: String| {
             Thrown::non_user(
@@ -548,22 +559,54 @@ fn whole_text(path: &str) -> Result<String, Thrown> {
             return crate::runners::gunzip(&bytes).map_err(|error| refused(error.to_string()));
         }
         let inflated = gatk_engine::bgzf::decompress_all(&bytes)
-            .map_err(|error| refused(format!("{error:?}")))?;
+            .map_err(|error| refused(format!("{error}")))?;
         return Ok(String::from_utf8_lossy(&inflated).into_owned());
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The bytes of `file`, inflated when they start with the gzip magic: a block at a time, or, when
-/// they are not in blocks, as the `GZIPInputStream` of a file without a tabix index does.
-fn inflating(
-    mut file: std::io::BufReader<std::fs::File>,
-) -> std::io::Result<Box<dyn BufRead + Send>> {
+/// The exception of `VCFFileReader` for a block compressed file it cannot read.
+pub(crate) fn unread_feature_file(
+    path: &str,
+    refusal: gatk_tools::damaged_input::Refusal,
+) -> Thrown {
+    use gatk_tools::damaged_input::Refusal;
+    match refusal {
+        Refusal::Opening(cause) => Thrown::non_user(
+            "htsjdk.tribble.TribbleException$MalformedFeatureFile",
+            format!(
+                "Unable to parse header with error: {cause}, for input source: {}",
+                java_path_uri(path)
+            ),
+        ),
+        Refusal::Reading { class, message } => Thrown::non_user(class, message),
+        Refusal::Lost(at) => Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "{path} is damaged at byte {at}, where GATK takes a file without a tabix index to \
+                 end and leaves out the rest without a message. This message is the port's own \
+                 and not GATK's."
+            ),
+        ),
+    }
+}
+
+/// The bytes of the file at `path`, inflated when they start with the gzip magic: a block at a time,
+/// or, when they are not in blocks, as the `GZIPInputStream` of a file without a tabix index does.
+pub(crate) fn inflating(path: &str) -> std::io::Result<Box<dyn BufRead + Send>> {
+    let mut file = BufReader::new(std::fs::File::open(path)?);
     let first = file.fill_buf()?;
+    let named = crate::runners::has_block_compressed_extension(path);
+    if named && !is_valid_block_header(first) {
+        // Left to the whole file's reading, which knows what to say.
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     Ok(if !first.starts_with(&[0x1f, 0x8b]) {
         Box::new(file)
     } else if is_valid_block_header(first) {
-        Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
+        Box::new(BufReader::new(gatk_tools::damaged_input::reader(
+            path, file,
+        )))
     } else {
         Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
     })
@@ -622,8 +665,7 @@ pub(crate) fn read_refusal(inputs: &[String], refusal: Thrown) -> Thrown {
 /// first record has decoded its first two and never sees the rest. A record line is one that does
 /// not start with `#`; an empty one counts, as the codec's line counter does.
 pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
-    let bytes = (std::fs::File::open(path).map(BufReader::new))
-        .and_then(inflating)
+    let bytes = inflating(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
     let mut reader = crate::vcf_stream::LineReader::new(bytes, false);
     let (mut text, mut line, mut seen) = (String::new(), String::new(), 0);
@@ -631,8 +673,8 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
         && reader.next_line(&mut line).map_err(|error| {
             // `decompress_all`'s own error, which the reader carries inside an `io::Error`.
             let error = match error.get_ref() {
-                Some(inner) => format!("{inner:?}"),
-                None => format!("{error:?}"),
+                Some(inner) => format!("{inner}"),
+                None => format!("{error}"),
             };
             Thrown::non_user(
                 "htsjdk.tribble.TribbleException",
@@ -656,7 +698,7 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 /// the same files, and both are decoded lossily, line by line here, which is the same text because
 /// a newline is never part of a multi-byte sequence.
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
-    let bytes = inflating(BufReader::new(std::fs::File::open(path).ok()?)).ok()?;
+    let bytes = inflating(path).ok()?;
     Some(crate::vcf_stream::LineReader::new(bytes, false))
 }
 

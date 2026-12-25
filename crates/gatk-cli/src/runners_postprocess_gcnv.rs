@@ -492,10 +492,7 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
     };
     // `ReferenceUtils.createReferenceReader`: with a reference each segment's REF is its first base.
     let mut fasta = match argument(parser, "reference") {
-        Some(path) => Some(
-            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        ),
+        Some(path) => Some(open_reference(&path)?),
         None => None,
     };
 
@@ -546,28 +543,9 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
             // `getRefBaseAtPosition`: `getSubsequenceAt(contig, start, start)`.
             Some(fasta) => {
                 let start_base = segment.start as i32;
-                let base = match fasta.query(&segment.contig, start_base, start_base) {
-                    Ok(base) => base,
-                    // `MissingContigInSequenceDictionary` (row 18 of this tool's t=2 array).
-                    Err(error) => {
-                        let sequences = reference_dictionary(parser)?
-                            .map(|dictionary| dictionary.sequences)
-                            .unwrap_or_default();
-                        let message = if sequences.iter().any(|q| q.name == segment.contig) {
-                            format!("{error:?}")
-                        } else {
-                            format!(
-                                "Contig {} not present in the sequence dictionary {}\n",
-                                segment.contig,
-                                gatk_tools::sequence_dictionary::pretty_print(&sequences)
-                            )
-                        };
-                        return Err(Thrown::user(message));
-                    }
-                };
-                Allele::from_str(&String::from_utf8_lossy(&base), true).map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("REF base: {error:?}"))
-                })?
+                let base = fasta.query(&segment.contig, start_base, start_base);
+                Allele::from_str(&String::from_utf8_lossy(&base), true)
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("REF base: {error}")))?
             }
             None => ref_allele(),
         };
@@ -619,9 +597,16 @@ struct Thresholds {
 
 /// The `--clustered-breakpoints` VCF's records, in file order.
 ///
-/// shortcut: read whole rather than queried through its index, so a cohort VCF without one is
-/// accepted where GATK's `query` would refuse it; upgrade when a row gives one.
+/// Read whole rather than queried through its index. `segment_gcnv_calls.py`, which has read it
+/// before, fails on one without an index; pysam takes a `.csi` too, where htsjdk asks for the
+/// `.tbi`.
 fn clustered_cohort(path: &str) -> Result<Vec<VariantContext>, Thrown> {
+    if !std::path::Path::new(&format!("{path}.tbi")).exists() {
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            format!("GATK reads {path} through its .tbi index, which is not there"),
+        ));
+    }
     let bytes = std::fs::read(path).map_err(|error| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
@@ -640,9 +625,7 @@ fn clustered_cohort(path: &str) -> Result<Vec<VariantContext>, Thrown> {
     };
     gatk_engine::feature_reader::read_vcf(&String::from_utf8_lossy(&text))
         .map(|file| file.records)
-        .map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not read {path}: {error:?}"))
-        })
+        .map_err(|failure| Thrown::non_user(failure.error.class(), failure.error.message()))
 }
 
 /// The cohort part of `composeVariantContext`: the first cohort record with the segment's exact

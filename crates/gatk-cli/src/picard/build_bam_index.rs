@@ -4,7 +4,7 @@
 //! working directory, not beside the input.
 
 use gatk_barclay::Parser;
-use gatk_tools::build_bam_index::{build, default_output};
+use gatk_tools::build_bam_index::{build, default_output, IndexError};
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 
 use super::{assert_writable, thrown};
@@ -31,9 +31,15 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         )
     })?;
     let stringency = crate::runners::reads_input::stringency(parser);
-    let bai = build(file, &super::absolute(&input), stringency).map_err(|error| Thrown {
-        message: Some(error.message()).filter(|message| !message.is_empty()),
-        ..thrown(error.java_class(), String::new())
+    let bai = build(file, &super::absolute(&input), stringency).map_err(|error| {
+        let damaged = match error {
+            IndexError::NotBam | IndexError::Unreadable(_) => crate::runners::damaged_reads(&input),
+            _ => None,
+        };
+        damaged.unwrap_or_else(|| Thrown {
+            message: Some(error.message()).filter(|message| !message.is_empty()),
+            ..thrown(error.java_class(), String::new())
+        })
     })?;
     std::fs::write(&output, bai)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;

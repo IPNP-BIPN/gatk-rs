@@ -704,7 +704,7 @@ fn indel_lengths(alleles: &[Allele]) -> Option<Vec<i32>> {
         VariantType::Indel | VariantType::Mixed => Some(
             alleles[1..]
                 .iter()
-                .map(|alternate| alternate.len() as i32 - alleles[0].len() as i32)
+                .map(|alternate| alternate.indel_length(&alleles[0]))
                 .collect(),
         ),
         _ => None,

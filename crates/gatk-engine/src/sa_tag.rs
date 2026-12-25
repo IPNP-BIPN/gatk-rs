@@ -31,6 +31,7 @@
 //! that already claimed a piece keeps that claim ahead of its new siblings. And the primary is
 //! never un-marked: a read that arrives already carrying 0x800 keeps it.
 
+use crate::read_utils::tag_text_or_refuse;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -101,7 +102,7 @@ impl SaRead {
             cigar: record.cigar.to_text(),
             mapq: record.mapping_quality.to_string(),
             nm: match record.tags.get(Tag::new(b"NM")) {
-                Some(value) => attribute_as_string(value),
+                Some(value) => tag_text_or_refuse("NM", value),
                 None => "*".to_string(),
             },
         }
@@ -165,7 +166,7 @@ impl SaTagBuilder {
     /// The builder for a read, with its existing SA tag already parsed.
     pub fn new(record: &BamRecord, header: &SamHeader) -> Result<SaTagBuilder, SaTagError> {
         let units = match record.tags.get(SA_TAG) {
-            Some(value) => parse_tag(&attribute_as_string(value))?,
+            Some(value) => parse_tag(&tag_text_or_refuse("SA", value))?,
             None => Vec::new(),
         };
         Ok(SaTagBuilder {
@@ -238,6 +239,10 @@ pub fn parse_tag(tag: &str) -> Result<Vec<SaRead>, SaTagError> {
     // Java's `split(";")` drops trailing empty strings, so the `;` every unit ends with does not
     // produce a seventh, empty unit.
     let mut units = Vec::new();
+    // `"".split(";")` is one empty string, which is no unit.
+    if tag.is_empty() {
+        return Err(SaTagError::Unit(String::new()));
+    }
     for piece in split_dropping_trailing(tag, ';') {
         units.push(SaRead::parse(piece)?);
     }
@@ -264,7 +269,7 @@ pub fn set_reads_as_supplemental(
     for record in std::iter::once(&*primary).chain(&*supplemental) {
         let claims: String = match record.tags.find(SA_TAG) {
             Some(value) => {
-                let claimed = parse_tag(&attribute_as_string(&value))?;
+                let claimed = parse_tag(&tag_text_or_refuse("SA", &value))?;
                 claimed.iter().map(SaRead::to_text).collect()
             }
             None => String::new(),
@@ -311,7 +316,7 @@ fn push_unit(text: &mut String, record: &BamRecord, header: &SamHeader) {
     push_number(text, record.mapping_quality.into());
     text.push(',');
     match record.tags.find(Tag::new(b"NM")) {
-        Some(value) => text.push_str(&attribute_as_string(&value)),
+        Some(value) => text.push_str(&tag_text_or_refuse("NM", &value)),
         None => text.push('*'),
     }
     text.push(';');
@@ -327,23 +332,6 @@ fn push_number(text: &mut String, number: i64) {
         push_number(text, number / 10);
     }
     text.push(char::from(b'0' + (number % 10) as u8));
-}
-
-/// `GATKRead.getAttributeAsString`, for the two value kinds an SA or NM tag can hold.
-fn attribute_as_string(value: &TagValue) -> String {
-    match value {
-        TagValue::Str(text) => text.clone(),
-        TagValue::Int(number) => number.to_string(),
-        TagValue::Char(byte) => (*byte as char).to_string(),
-        TagValue::Float(number) => number.to_string(),
-        // A byte array is decoded as text rather than printed as an object, which is the one case
-        // the adapter special-cases.
-        TagValue::ByteArray { values, .. } => {
-            String::from_utf8_lossy(&values.iter().map(|&v| v as u8).collect::<Vec<_>>())
-                .into_owned()
-        }
-        other => format!("{other:?}"),
-    }
 }
 
 /// The contig `read.getContig()` resolves to, or none.

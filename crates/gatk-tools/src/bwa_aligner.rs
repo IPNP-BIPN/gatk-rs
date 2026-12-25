@@ -292,7 +292,7 @@ fn next_record(from: &mut impl BufRead) -> Result<Option<(usize, BamRecord)>, St
     let mut packed = (body.len() as u32).to_le_bytes().to_vec();
     packed.extend_from_slice(&body);
     let (record, _) = BamRecord::decode(&packed)
-        .map_err(|error| format!("{error:?}"))?
+        .map_err(|_| "bwa-mem3 answered with a record that does not decode")?
         .ok_or("bwa-mem3 answered with a truncated record")?;
     Ok(Some((u64::from_le_bytes(read) as usize, record)))
 }

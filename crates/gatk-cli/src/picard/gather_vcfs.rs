@@ -49,16 +49,25 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
     }
     // Block copying reads each file's first record, which `VCFFileReader` decodes with the one
     // after it; the records past those are copied as bytes and never decoded.
-    let texts: Vec<String> = paths
-        .iter()
-        .map(|path| {
-            if block_copy {
-                vcf_prefix(path, 2)
-            } else {
-                vcf_text(path)
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    let texts = paths.iter().map(|path| match block_copy {
+        true => vcf_prefix(path, 2),
+        false => vcf_text(path),
+    });
+    let texts: Vec<String> = match texts.collect::<Result<_, _>>() {
+        Ok(texts) => texts,
+        // Read inside the `try`, unless it is a header, or the port's own refusal.
+        Err(error)
+            if error.exception == gatk_engine::java_exception::PORT_LIMITATION
+                || (error.message.as_deref())
+                    .is_some_and(|message| message.starts_with("Unable to parse header")) =>
+        {
+            return Err(error)
+        }
+        Err(error) => {
+            stderr.push_str(&problem(error));
+            return Ok(1);
+        }
+    };
     let inputs: Vec<Input> = paths
         .iter()
         .zip(&texts)
@@ -122,18 +131,23 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
         }
         Err(Failure::Exit { class, message }) => {
             let refusal = read_refusal(&paths, thrown(&class, message));
-            stderr.push_str(&log(
-                "ERROR",
-                &format!(
-                    "There was a problem with gathering the INPUT.{}: {}",
-                    refusal.exception,
-                    refusal.message.unwrap_or_default()
-                ),
-            ));
+            stderr.push_str(&problem(refusal));
             let _ = std::fs::remove_file(&output);
             Ok(1)
         }
     }
+}
+
+/// What the tool logs of an exception before it ends with a code of its own.
+fn problem(refusal: Thrown) -> String {
+    let message = refusal.message.unwrap_or_default();
+    log(
+        "ERROR",
+        &format!(
+            "There was a problem with gathering the INPUT.{}: {message}",
+            refusal.exception
+        ),
+    )
 }
 
 /// The conventional gathering, a record at a time. `None` on any refusal, having written nothing, so
@@ -231,9 +245,8 @@ fn gather_blocks(
             while let Some(size) = next_block(&mut file, position, length, &mut block)
                 .map_err(|error| unreadable(path, error))?
             {
-                let block = gatk_engine::bgzf::decompress_all(&block).map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("{path}: {error:?}"))
-                })?;
+                let block = gatk_engine::bgzf::decompress_all(&block)
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
                 position += size;
                 if block.is_empty() {
                     break;

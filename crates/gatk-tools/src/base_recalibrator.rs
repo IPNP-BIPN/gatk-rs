@@ -80,7 +80,7 @@ impl BaseRecalibratorError {
     pub fn message(&self) -> String {
         match self {
             BaseRecalibratorError::Engine(error) => error.message(),
-            BaseRecalibratorError::Reads(error) => format!("{error:?}"),
+            BaseRecalibratorError::Reads(error) => format!("{error}"),
             BaseRecalibratorError::Sites(refusal) => refusal.message.clone().unwrap_or_default(),
         }
     }

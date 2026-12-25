@@ -29,6 +29,7 @@ use gatk_engine::assembly_region_walker::{
     make_read_shards, needs_downsampler, Downsampler, RegionWalk, WalkerError, WalkerReads, Window,
     WINDOW,
 };
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::downsampling::positional_downsample_with;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
@@ -125,7 +126,7 @@ pub struct HaplotypeCallerArguments {
     /// `--ramps-debug-post-assembler-on`.
     pub ramps_debug_post_assembler_on: bool,
     /// `--mapping-quality-threshold-for-genotyping`.
-    pub mapping_quality_threshold: u8,
+    pub mapping_quality_threshold: i32,
     /// `--use-posteriors-to-calculate-qual`.
     pub use_posteriors_to_calculate_qual: bool,
     /// `nonRandomDownsamplingMode()`, which `RampedHaplotypeCaller` turns on.
@@ -227,6 +228,9 @@ pub fn samples_from_header(header: &SamHeader) -> Vec<String> {
 pub struct BamoutArguments {
     pub kind: crate::haplotype_bam_writer::WriterType,
     pub path: std::path::PathBuf,
+    /// False on Spark, where nothing closes the writer: it is written to, which can fail, and its
+    /// file stays empty.
+    pub closes: bool,
     pub create_index: bool,
     pub create_md5: bool,
     pub level: u32,
@@ -250,12 +254,11 @@ pub struct PdhmmArguments {
     pub native: Option<gatk_engine::pd_pair_hmm::GklPdPairHmm>,
 }
 
-/// The fully qualified class a `class: message` names, `java.lang.`, GATK's or htsjdk's.
-fn thrown_class(message: &str) -> Option<&str> {
-    let (class, _) = message.split_once(": ")?;
-    let packages = ["java.lang.", "org.broadinstitute.", "htsjdk.", "gatk_rs::"];
-    let qualified = packages.iter().any(|package| class.starts_with(package));
-    (qualified && !class.contains(' ')).then_some(class)
+/// An engine's refusal, under the class and message it names.
+fn refused(error: impl AsException) -> HaplotypeCallerError {
+    let text = error.exception();
+    let (class, message) = class_and_message(&text).expect("class: message");
+    HaplotypeCallerError::new(class, message.to_string())
 }
 
 /// The genotyping engine, and the one of each `--ploidy-regions` ploidy.
@@ -282,7 +285,7 @@ pub fn call_variants_to<T: Send>(
     random: &mut JavaRandom,
     engines: &mut Option<Engines>,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-    digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
+    digest: &(dyn Fn(&SimpleInterval, Vec<RefRecord>) -> T + Sync),
     sink: &mut dyn FnMut(T),
 ) -> Result<(), HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
@@ -306,7 +309,7 @@ pub fn call_variants_to<T: Send>(
             )
         })
         .transpose()
-        .map_err(|e| HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")))?;
+        .map_err(refused)?;
     let results_file = arguments
         .pdhmm
         .as_ref()
@@ -381,7 +384,8 @@ pub fn call_variants_to<T: Send>(
             .map_err(|e| HaplotypeCallerError::closing(e.to_string()))?;
     }
     // The writer closes with the engine, after a failure too.
-    if let (Some(writer), Some(settings)) = (bamout, &arguments.bamout) {
+    if let (Some(writer), Some(settings)) = (bamout, arguments.bamout.as_ref().filter(|b| b.closes))
+    {
         writer
             .into_inner()
             .expect("a sink")
@@ -415,7 +419,7 @@ fn call_variants_into<T: Send>(
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     alm: Option<&std::sync::Mutex<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::sync::Mutex<String>>,
-    digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
+    digest: &(dyn Fn(&SimpleInterval, Vec<RefRecord>) -> T + Sync),
     sink: &mut dyn FnMut(T),
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
@@ -432,7 +436,7 @@ fn call_variants_into<T: Send>(
         arguments.use_posteriors_to_calculate_qual,
         arguments.calling.annotate_all_sites_with_pls,
     );
-    let mut engine = genotyping_engine_for(arguments, arguments.calling.sample_ploidy);
+    let mut engine = genotyping_engine_for(arguments, arguments.genotyping.sample_ploidy);
     // `--ploidy-regions`: for each custom ploidy, an activity engine, a genotyping engine and the
     // genotyping arguments `copyWithNewPloidy` gives. That copy is a serialization round trip,
     // and `AssemblyBasedCallerArgumentCollection` is not `Serializable`: its fields come back at
@@ -481,7 +485,7 @@ fn call_variants_into<T: Send>(
         &arguments.assembler,
         arguments.assembly.min_base_quality_score,
     )
-    .map_err(|e| HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")))?;
+    .map_err(refused)?;
     // `--haplotype-debug-histogram-output`: kept as the assembler runs, printed as the engine shuts
     // down, after a failure too.
     if arguments.haplotype_histogram_output.is_some() {
@@ -574,15 +578,7 @@ fn call_variants_into<T: Send>(
     };
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
-        let bases = (reference.contig(&contig)).ok_or_else(|| {
-            HaplotypeCallerError::new(
-                "UserException",
-                format!("contig {contig} is not in the reference"),
-            )
-        })?;
-        // One that cannot be read to its end is refused before anything is called.
-        (bases.bases(bases.length(), bases.length()))
-            .map_err(|message| HaplotypeCallerError::new("UserException", message))?;
+        let bases = reference.contig(&contig);
         let detection = &arguments.pileup_detection;
         // `region.getAlignmentData()`: every locus walked and not behind the regions, and the
         // reads `isActive` gives `MZ`: every read of a non-empty pileup it examines. Both are kept
@@ -613,6 +609,8 @@ fn call_variants_into<T: Send>(
         let by_read = samples.len() == 1
             && arguments.ploidy_regions.is_empty()
             && without_reads.is_empty()
+            // A deletion of the byte -1 is refused, which the walk below does.
+            && arguments.is_active.ref_model_deletion_quality != u8::MAX
             && !detection.use_pileup_detection;
         let look = |window: Window| {
             let (mut evaluator, mut custom_evaluators) =
@@ -628,7 +626,7 @@ fn call_variants_into<T: Send>(
                     score,
                     ref_base,
                     bases,
-                    i32::from(arguments.assembly.min_base_quality_score),
+                    i32::from(arguments.assembly.min_base_quality_score as i8),
                     detection,
                 )
             };
@@ -637,7 +635,10 @@ fn call_variants_into<T: Send>(
                 let mut answers = Vec::new();
                 for interval in window.loci() {
                     // The walk below stops where a read is malformed, or tells what else fails.
-                    let near = bases.bases(interval.start, interval.end).ok()?;
+                    if interval.end > bases.length() {
+                        return None;
+                    }
+                    let near = bases.bases(interval.start, interval.end);
                     let states = evaluator.are_active(&reads, interval, &near).ok()?;
                     answers.extend((interval.start..).zip(states).map(|(position, state)| {
                         let answer = if forced(&interval.contig, position) {
@@ -694,9 +695,7 @@ fn call_variants_into<T: Send>(
                 match state {
                     Ok(state) => activity(&state),
                     Err(error) => {
-                        looked.failure.get_or_insert_with(|| {
-                            HaplotypeCallerError::new("IllegalStateException", format!("{error:?}"))
-                        });
+                        looked.failure.get_or_insert_with(|| refused(error));
                         (0.0, None)
                     }
                 }
@@ -721,7 +720,7 @@ fn call_variants_into<T: Send>(
             arguments.flow_collapse_hmer_size
         };
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.length())
-            .map_err(|e| HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")))?;
+            .map_err(refused)?;
         let context = CallRegionContext {
             header,
             samples: &samples,
@@ -911,6 +910,7 @@ fn call_variants_into<T: Send>(
                         pileup: region_loci.as_deref().map(|loci| (detection, loci)),
                         ..for_ploidy(local)
                     };
+                    let span = traversed.region.span().clone();
                     let filled = traversed.fill(header).map_err(WalkerError::from);
                     let prepared = filled.map_err(HaplotypeCallerError::from).and_then(|()| {
                         let prepared =
@@ -927,21 +927,22 @@ fn call_variants_into<T: Send>(
                         };
                         Ok(match prepared {
                             Ahead::Called(calls, next) => {
-                                Called::Digested(digest(calls), Some(next))
+                                Called::Digested(digest(&span, calls), Some(next))
                             }
                             Ahead::InTurn(Prepared::Done(calls)) => {
-                                Called::Digested(digest(calls), None)
+                                Called::Digested(digest(&span, calls), None)
                             }
                             Ahead::InTurn(prepared) => Called::InTurn(prepared),
                         })
                     });
-                    (prepared, local, records, rows)
+                    (prepared, local, records, rows, span)
                 },
-                finish: |(prepared, local, records, rows): (
+                finish: |(prepared, local, records, rows, span): (
                     Result<_, HaplotypeCallerError>,
                     _,
                     _,
                     Option<String>,
+                    SimpleInterval,
                 ),
                          random: &mut JavaRandom| {
                     if let (Some(out), Some(rows)) = (region_out, rows) {
@@ -961,6 +962,7 @@ fn call_variants_into<T: Send>(
                             made
                         }
                         Called::InTurn(prepared) => digest(
+                            &span,
                             genotype_region(
                                 prepared,
                                 &for_ploidy(local),
@@ -1005,18 +1007,7 @@ enum Called<T> {
 
 /// A region's failure as the reference reports it.
 fn region_failure(error: RegionAssemblyError) -> HaplotypeCallerError {
-    match error {
-        RegionAssemblyError::NoVariationPresent => HaplotypeCallerError::new(
-            "java.lang.IllegalStateException",
-            "There is no variation present.".to_string(),
-        ),
-        // A message the reference's own exception names, as `class: message`.
-        RegionAssemblyError::Calling(message) if thrown_class(&message).is_some() => {
-            let class = thrown_class(&message).expect("just matched");
-            HaplotypeCallerError::new(class, message[class.len() + 2..].to_string())
-        }
-        other => HaplotypeCallerError::new("GATKException", format!("{other:?}")),
-    }
+    refused(error)
 }
 
 /// `IUPACReadTransformer(true)`, HaplotypeCaller's pre-filter transformer: every IUPAC ambiguity
@@ -1108,7 +1099,7 @@ fn genotyping_engine_for(arguments: &HaplotypeCallerArguments, ploidy: usize) ->
     };
     let mut engine = GenotypingEngine::new(
         crate::genotyping_engine::Configuration {
-            sample_ploidy: ploidy,
+            sample_ploidy: ploidy as i32,
             ..arguments.calling
         },
         AlleleFrequencyCalculator::make_calculator(&priors),

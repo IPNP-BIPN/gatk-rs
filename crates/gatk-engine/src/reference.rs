@@ -17,116 +17,173 @@
 //! # What is a dependency and what is a port
 //!
 //! The indexed-FASTA plumbing (`.fai` parsing and the seek to the first base) is
-//! [`htsjdk_bam::fasta_index`], the port's own reader. It was `noodles-fasta` until the
-//! arithmetic was measured: `getSubsequenceAt` computes the byte offset from the `.fai`'s
+//! [`crate::fasta_index`], htsjdk's own arithmetic: it computes the byte offset from the `.fai`'s
 //! bases-per-line and bytes-per-line columns and never scans for a newline, so two readers of the
 //! format agree on a well-formed file and disagree on one whose index does not describe its own
-//! lines. htsjdk-rs's `indexed-fasta` suite holds that measurement: sixteen answered queries and
-//! three refusals over three files, one of them CRLF, which is read correctly only because the
-//! index says the terminator is two bytes. The *semantics* above are ported and measured here,
-//! because they are GATK's and not the format's.
+//! lines.
 //!
 //! Where the two disagree is also declared rather than smoothed over: the reference throws for a
 //! query past the end of a contig, for `start > stop`, for a start below 1 and for an unknown
-//! contig, and this returns [`ReferenceError`] in exactly those cases.
+//! contig, and so does this, as [`crate::java_exception`] says.
 
-use std::io::{Read, Seek};
 use std::path::Path;
 
-use htsjdk_bam::fasta_index::{FastaIndex, FastaIndexError, IndexedFasta};
+use htsjdk_bam::fasta_index::PositionalFile;
 
-/// What the reference throws rather than returning bases.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReferenceError {
-    /// The dictionary does not declare this contig.
-    UnknownContig(String),
-    /// `start < 1`, `stop < start`, or a stop past the end of the contig.
-    BadInterval,
-    /// The FASTA or its index could not be read at all.
-    Io(String),
-}
+use crate::fasta_index::{self, Entry};
+use crate::java_exception::{throw, JavaException, PORT_LIMITATION};
 
-/// An indexed FASTA whatever reader it reads through. `IndexedFasta::open` returns
-/// `IndexedFasta<File>` up to htsjdk-rs#272 and `IndexedFasta<PositionalFile>` from it, so the
-/// source names neither and compiles against either revision.
-pub trait Fasta: Send + Sync {
-    fn index(&self) -> &FastaIndex;
-    fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, FastaIndexError>;
-}
-
-impl<R: Read + Seek + Send + Sync> Fasta for IndexedFasta<R> {
-    fn index(&self) -> &FastaIndex {
-        IndexedFasta::index(self)
-    }
-
-    fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, FastaIndexError> {
-        IndexedFasta::query(self, contig, start, stop)
-    }
-}
-
-/// Open a FASTA and its `.fai`, whose queries answer the bytes the file holds.
+/// A FASTA and its `.fai`, whose queries answer the bytes the file holds.
 ///
-/// A block-compressed FASTA (`X.fasta.gz` with its `.gzi` beside it) is read through the `.gzi`, as
+/// A block-compressed one (`X.fasta.gz` with its `.gzi` beside it) is read through the `.gzi`, as
 /// htsjdk's `BlockCompressedIndexedFastaSequenceFile` reads it: the `.fai`'s offsets are positions
-/// in the uncompressed text. `IndexedFasta::open` refuses such a file.
-pub fn open_fasta(path: &Path) -> Result<Box<dyn Fasta>, String> {
-    let io = |error: std::io::Error| format!("{}: {error}", path.display());
-    let beside = |extension: &str| {
-        path.with_file_name(format!(
-            "{}.{extension}",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ))
-    };
-    let gzi = beside("gzi");
-    if !gzi.is_file() {
-        return Ok(Box::new(
-            IndexedFasta::open(path).map_err(|error| error.message())?,
-        ));
-    }
-    let index = FastaIndex::parse(&std::fs::read_to_string(beside("fai")).map_err(io)?)
-        .map_err(|error| error.message())?;
-    let blocks = noodles_bgzf::gzi::fs::read(&gzi).map_err(io)?;
-    let file = std::fs::File::open(path).map_err(io)?;
-    Ok(Box::new(IndexedFasta::new(
-        noodles_bgzf::io::IndexedReader::new(file, blocks),
-        index,
-    )))
+/// in the uncompressed text.
+pub struct IndexedFasta {
+    source: String,
+    entries: Vec<Entry>,
+    file: Bytes,
 }
 
-/// `ReferenceFileSource`: an indexed FASTA queried by interval.
-pub struct ReferenceFileSource {
-    reader: Box<dyn Fasta>,
-    lengths: Vec<(String, usize)>,
-    /// The bases [`ReferenceFileSource::query_windowed`] read ahead: a contig, the position of the
-    /// first base, and the bases as `query` returns them.
-    window: Option<(String, i32, Vec<u8>)>,
+enum Bytes {
+    Plain(PositionalFile),
+    Blocks(Box<noodles_bgzf::io::IndexedReader<std::fs::File>>),
 }
 
-/// How far [`ReferenceFileSource::query_windowed`] reads ahead.
-const WINDOW: i32 = 1 << 20;
+fn read_from<R: std::io::Read + std::io::Seek>(
+    file: &mut R,
+    into: &mut [u8],
+    position: i64,
+) -> std::io::Result<usize> {
+    file.seek(std::io::SeekFrom::Start(position as u64))?;
+    fasta_index::fill(file, into)
+}
 
-impl ReferenceFileSource {
-    /// Open a FASTA and its `.fai`, plain or block-compressed ([`open_fasta`]).
-    pub fn open(path: &Path) -> Result<ReferenceFileSource, ReferenceError> {
-        let reader = open_fasta(path).map_err(ReferenceError::Io)?;
-        let lengths = reader
-            .index()
-            .entries
-            .iter()
-            .map(|entry| (entry.name.clone(), entry.size as usize))
-            .collect();
-        Ok(ReferenceFileSource {
-            reader,
-            lengths,
-            window: None,
+impl IndexedFasta {
+    pub fn open(path: &Path) -> Result<Self, JavaException> {
+        let beside = |extension: &str| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(extension);
+            std::path::PathBuf::from(name)
+        };
+        let unread = |of: &Path, error: std::io::Error| JavaException {
+            class: "htsjdk.samtools.SAMException",
+            message: Some(format!("{}: {error}", of.display())),
+        };
+        let (fai, gzi) = (beside(".fai"), beside(".gzi"));
+        let text = std::fs::read(&fai).map_err(|error| unread(&fai, error))?;
+        let entries = fasta_index::parse(&String::from_utf8_lossy(&text))?;
+        let file = std::fs::File::open(path).map_err(|error| unread(path, error))?;
+        let blocks = fasta_index::is_block_compressed(path).map_err(|error| unread(path, error))?;
+        let file = if blocks {
+            let blocks = noodles_bgzf::gzi::fs::read(&gzi).map_err(|error| unread(&gzi, error))?;
+            Bytes::Blocks(Box::new(noodles_bgzf::io::IndexedReader::new(file, blocks)))
+        } else {
+            Bytes::Plain(PositionalFile::new(file))
+        };
+        Ok(IndexedFasta {
+            source: path.display().to_string(),
+            entries,
+            file,
         })
     }
 
-    fn length_of(&self, contig: &str) -> Option<usize> {
-        self.lengths
-            .iter()
-            .find(|(name, _)| name == contig)
-            .map(|(_, length)| *length)
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// `getSubsequenceAt`.
+    pub fn query(&mut self, contig: &str, start: i64, stop: i64) -> Result<Vec<u8>, JavaException> {
+        let refused = |message: String| JavaException {
+            class: "htsjdk.samtools.SAMException",
+            message: Some(message),
+        };
+        if start > stop + 1 {
+            return Err(refused(format!(
+                "Malformed query; start point {start} lies after end point {stop}"
+            )));
+        }
+        let at = (self.entries.iter())
+            .position(|entry| entry.contig == contig)
+            .ok_or_else(|| refused(format!("Unable to find entry for contig: {contig}")))?;
+        if stop > self.entries[at].size {
+            return Err(refused(
+                "Query asks for data past end of contig".to_string(),
+            ));
+        }
+        self.bases(at, start, stop)
+    }
+
+    fn bases(&mut self, contig: usize, start: i64, stop: i64) -> Result<Vec<u8>, JavaException> {
+        let IndexedFasta {
+            source,
+            entries,
+            file,
+        } = self;
+        let entry = &entries[contig];
+        let mut read = |into: &mut [u8], position: i64| {
+            if position < 0 {
+                return Err(JavaException {
+                    class: "java.lang.IllegalArgumentException",
+                    message: Some("Negative position".to_string()),
+                });
+            }
+            let (class, read) = match file {
+                Bytes::Plain(file) => (
+                    "htsjdk.samtools.SAMException",
+                    read_from(file, into, position),
+                ),
+                Bytes::Blocks(file) => {
+                    into.fill(0);
+                    (PORT_LIMITATION, read_from(file, into, position))
+                }
+            };
+            match read {
+                Ok(0) => Ok(-1),
+                Ok(n) => Ok(n as i64),
+                Err(error) => Err(JavaException {
+                    class,
+                    message: Some(format!(
+                        "Unable to load {}({start}, {stop}) from {source}: {error}",
+                        entry.contig
+                    )),
+                }),
+            }
+        };
+        let mut bases = Vec::with_capacity((stop - start + 1).max(0) as usize);
+        fasta_index::subsequence(entry, start, stop, &mut read, &mut |run| {
+            bases.extend_from_slice(run)
+        })?;
+        Ok(bases)
+    }
+}
+
+/// `ReferenceFileSource`: an indexed FASTA queried by interval, through the cache of
+/// `CachingIndexedFastaSequenceFile`. The cache is no detail: the whole of what it reads is
+/// checked, so a base that is none is refused from a mebibase away.
+pub struct ReferenceFileSource {
+    fasta: IndexedFasta,
+    lengths: Vec<(String, usize)>,
+    /// The contig, the first position and the bases that are held. Position 0 is the byte before
+    /// the contig's first base.
+    cache: Option<(usize, i64, Vec<u8>)>,
+}
+
+/// `DEFAULT_CACHE_SIZE`, and `cacheMissBackup` for it.
+const CACHE_SIZE: i64 = 1_000_000;
+const CACHE_MISS_BACKUP: i64 = CACHE_SIZE / 1000;
+
+impl ReferenceFileSource {
+    /// Open a FASTA and its `.fai`, plain or block-compressed ([`IndexedFasta::open`]).
+    pub fn open(path: &Path) -> Result<ReferenceFileSource, JavaException> {
+        let fasta = IndexedFasta::open(path)?;
+        let lengths = (fasta.entries().iter())
+            .map(|entry| (entry.contig.clone(), entry.size as usize))
+            .collect();
+        Ok(ReferenceFileSource {
+            fasta,
+            lengths,
+            cache: None,
+        })
     }
 
     /// `getSequenceDictionary().getSequences()`: every contig and its length, in the `.fai`'s
@@ -138,85 +195,118 @@ impl ReferenceFileSource {
     /// `getSequenceDictionary().getSequence(contig).getSequenceLength()`, or `None` where the
     /// reference has no such contig and throws.
     pub fn sequence_length(&self, contig: &str) -> Option<usize> {
-        self.length_of(contig)
+        (self.lengths.iter())
+            .find(|(name, _)| name == contig)
+            .map(|(_, length)| *length)
     }
 
     /// `ReferenceDataSource.queryAndPrefetch(interval)`: the bases of `[start, stop]`, 1-based and
     /// inclusive, upper-cased and with IUPAC codes flattened to `N`.
-    pub fn query(
-        &mut self,
-        contig: &str,
-        start: i32,
-        stop: i32,
-    ) -> Result<Vec<u8>, ReferenceError> {
-        let Some(length) = self.length_of(contig) else {
-            return Err(ReferenceError::UnknownContig(contig.to_string()));
-        };
-        if start < 1 || stop < start || stop as usize > length {
-            return Err(ReferenceError::BadInterval);
+    ///
+    /// What GATK throws at a query, or at what the file holds there, unwinds as there
+    /// ([`crate::java_exception`]).
+    pub fn query(&mut self, contig: &str, start: i32, stop: i32) -> Vec<u8> {
+        // `new SimpleInterval(contig, start, stop)`.
+        if start < 1 || stop < start {
+            throw(
+                "java.lang.IllegalArgumentException",
+                format!("Invalid interval. Contig:{contig} start:{start} end:{stop}"),
+            )
         }
-        let mut bases = self
-            .reader
-            .query(contig, start as i64, stop as i64)
-            .map_err(|e| ReferenceError::Io(e.message()))?;
-        upper_case_and_flatten_iupac(&mut bases);
-        Ok(bases)
+        let held = (self.cache.as_ref()).filter(|(at, ..)| self.lengths[*at].0 == contig);
+        let at = held
+            .map(|(at, ..)| *at)
+            .or_else(|| self.lengths.iter().position(|(name, _)| name == contig));
+        let at = at.unwrap_or_else(|| throw_missing(contig, &self.lengths));
+        let length = self.lengths[at].1 as i64;
+        let (start, stop) = (i64::from(start), i64::from(stop));
+        if stop > length {
+            throw_past_end(contig, start, stop, length);
+        }
+        if stop - start + 1 > CACHE_SIZE {
+            return self.normalized(at, start, stop);
+        }
+        let inside = |(held, first, bases): &(usize, i64, Vec<u8>)| {
+            *held == at && start >= *first && stop < first + bases.len() as i64
+        };
+        if !self.cache.as_ref().is_some_and(inside) {
+            let first = (start - CACHE_MISS_BACKUP).max(0);
+            let last = (start + CACHE_SIZE + CACHE_MISS_BACKUP).min(length);
+            self.cache = Some((at, first, self.normalized(at, first, last)));
+        }
+        let (_, first, bases) = self.cache.as_ref().expect("the window just read");
+        // `Arrays.copyOfRange`.
+        let (from, to) = (start - first, stop - first + 1);
+        if from > to {
+            throw(
+                "java.lang.IllegalArgumentException",
+                format!("{from} > {to}"),
+            )
+        }
+        if from < 0 {
+            throw(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!(
+                    "BUG: bad array indexing.  Cache start {first} and end {}, request start \
+                     {start} end {stop}, offset start {from} and end {to}, base size {}",
+                    first + bases.len() as i64 - 1,
+                    bases.len()
+                ),
+            )
+        }
+        bases[from as usize..to as usize].to_vec()
+    }
+
+    /// `ReferenceContext.getBase()` of a locus without a window.
+    pub fn base(&mut self, contig: &str, position: i32) -> u8 {
+        if let Some((at, first, bases)) = &self.cache {
+            let held = usize::try_from(i64::from(position) - first);
+            if let (Ok(offset @ 1..), true) = (held, self.lengths[*at].0 == contig) {
+                if let Some(base) = bases.get(offset) {
+                    return *base;
+                }
+            }
+        }
+        self.query(contig, position, position)[0]
+    }
+
+    fn normalized(&mut self, contig: usize, start: i64, stop: i64) -> Vec<u8> {
+        let bases = self.fasta.bases(contig, start, stop);
+        let mut bases = bases.unwrap_or_else(|thrown| thrown.throw());
+        let skipped = usize::from(start == 0);
+        upper_case_and_flatten_iupac(&mut bases[skipped..]);
+        bases
     }
 
     /// A whole contig upper-cased and with its IUPAC codes kept, as htsjdk's own
     /// `ReferenceSource` hands it to a CRAM.
     pub fn contig_bases(&mut self, contig: &str) -> Option<Vec<u8>> {
-        let length = self.length_of(contig)?;
-        let mut bases = self.reader.query(contig, 1, length as i64).ok()?;
+        let length = self.sequence_length(contig)?;
+        let mut bases = self.fasta.query(contig, 1, length as i64).ok()?;
         bases.make_ascii_uppercase();
         Some(bases)
     }
+}
 
-    /// [`ReferenceFileSource::query`] for a caller whose queries mostly move forward a little at
-    /// a time: a miss a little further on than the bases held reads four times as many of them, up
-    /// to a mebibase, and the queries inside them are answered from them. Any other miss reads what
-    /// was asked for, so queries in no order cost no more than `query`.
-    /// The flattening is base by base, so a slice of a longer query is the shorter query; a
-    /// query `query` refuses, or a read ahead that fails, goes to `query` itself.
-    pub fn query_windowed(
-        &mut self,
-        contig: &str,
-        start: i32,
-        stop: i32,
-    ) -> Result<Vec<u8>, ReferenceError> {
-        if let Some((name, first, bases)) = &self.window {
-            if name == contig && start >= *first && stop >= start {
-                if let Some(slice) = bases.get((start - first) as usize..=(stop - first) as usize) {
-                    return Ok(slice.to_vec());
-                }
-            }
-        }
-        let Some(length) = self.length_of(contig) else {
-            return self.query(contig, start, stop);
-        };
-        if start < 1 || stop < start || stop as usize > length {
-            return self.query(contig, start, stop);
-        }
-        let ahead = match &self.window {
-            Some((name, first, bases))
-                if name == contig
-                    && (*first..=(first + bases.len() as i32).saturating_add(WINDOW))
-                        .contains(&start) =>
-            {
-                (bases.len() as i32).saturating_mul(4).min(WINDOW)
-            }
-            _ => 1,
-        };
-        let end = (stop.max(start.saturating_add(ahead - 1)) as usize).min(length) as i32;
-        match self.query(contig, start, end) {
-            Ok(bases) => {
-                let answer = bases[..(stop - start + 1) as usize].to_vec();
-                self.window = Some((contig.to_string(), start, bases));
-                Ok(answer)
-            }
-            Err(_) => self.query(contig, start, stop),
-        }
-    }
+fn throw_missing(contig: &str, sequences: &[(String, usize)]) -> ! {
+    let names: Vec<&str> = sequences.iter().map(|(name, _)| &name[..]).collect();
+    throw(
+        "org.broadinstitute.hellbender.exceptions.UserException$MissingContigInSequenceDictionary",
+        format!(
+            "Contig {contig} not present in the sequence dictionary [{}]\n",
+            names.join(", ")
+        ),
+    )
+}
+
+fn throw_past_end(contig: &str, start: i64, stop: i64, length: i64) -> ! {
+    throw(
+        "htsjdk.samtools.SAMException",
+        format!(
+            "Query asks for data past end of contig. Query contig {contig} start:{start} \
+             stop:{stop} contigLength:{length}"
+        ),
+    )
 }
 
 /// A reference that any thread asks for any part of a contig: a few pieces of it are held, the ones
@@ -249,10 +339,13 @@ impl SharedReference {
         }
     }
 
-    /// A contig of it, `None` for one it does not have.
-    pub fn contig(&self, name: &str) -> Option<ContigBases<'_>> {
-        let index = self.sequences.iter().position(|(other, _)| other == name)?;
-        Some(ContigBases::Of(self, index))
+    /// A contig of it, which a query of throws where it has none of that name.
+    pub fn contig(&self, name: &str) -> ContigBases<'_> {
+        let index = self.sequences.iter().position(|(other, _)| other == name);
+        ContigBases::Of(
+            self,
+            index.unwrap_or_else(|| throw_missing(name, &self.sequences)),
+        )
     }
 }
 
@@ -272,20 +365,20 @@ impl<'a> ContigBases<'a> {
     }
 
     /// [`ReferenceFileSource::query`] of `[start, stop]`, which has at least one base.
-    pub fn bases(&self, start: i32, stop: i32) -> Result<Vec<u8>, String> {
-        let length = self.length();
-        if start < 1 || stop < start || stop > length {
-            return Err(format!(
-                "{start}-{stop} is not inside a contig of {length} bases"
-            ));
-        }
+    /// Past the contig's end it throws as the query of the first locus there does.
+    pub fn bases(&self, start: i32, stop: i32) -> Vec<u8> {
         let (reference, index) = match *self {
-            ContigBases::Whole(bases) => {
-                return Ok(bases[start as usize - 1..stop as usize].to_vec())
-            }
+            ContigBases::Whole(bases) => return bases[start as usize - 1..stop as usize].to_vec(),
             ContigBases::Of(reference, index) => (reference, index),
         };
-        let mut held = reference.held.lock().expect("a query does not panic");
+        let length = self.length();
+        if stop > length {
+            let past = i64::from(start.max(length + 1));
+            throw_past_end(&reference.sequences[index].0, past, past, length.into());
+        }
+        // A query throws before it changes what is held.
+        let held = reference.held.lock();
+        let mut held = held.unwrap_or_else(std::sync::PoisonError::into_inner);
         let Held { source, pieces } = &mut *held;
         let mut bases = Vec::with_capacity((stop - start + 1) as usize);
         for number in (start - 1) / PIECE..=(stop - 1) / PIECE {
@@ -296,8 +389,7 @@ impl<'a> ContigBases<'a> {
                 None => {
                     let name = &reference.sequences[index].0;
                     let last = first.saturating_add(PIECE - 1).min(length);
-                    let piece =
-                        (source.query(name, first, last)).map_err(|error| format!("{error:?}"))?;
+                    let piece = source.query(name, first, last);
                     if pieces.len() == PIECES {
                         pieces.remove(0);
                     }
@@ -308,7 +400,7 @@ impl<'a> ContigBases<'a> {
             let to = (stop - first + 1) as usize;
             bases.extend_from_slice(&piece[(start - first).max(0) as usize..to.min(piece.len())]);
         }
-        Ok(bases)
+        bases
     }
 
     /// The bases one at a time, for loci that mostly move forward.
@@ -319,31 +411,43 @@ impl<'a> ContigBases<'a> {
                 (usize::try_from(position - from).ok()).and_then(|at| held.get(at).copied())
             };
             at(from, &held).unwrap_or_else(|| {
-                let stop = position.saturating_add((1 << 12) - 1).min(self.length());
+                let ahead = position.saturating_add((1 << 12) - 1).min(self.length());
                 from = position;
-                held = self
-                    .bases(position, stop)
-                    .expect("the reference is readable");
+                held = self.bases(position, ahead.max(position));
                 held[0]
             })
         }
     }
 }
 
+/// What a byte of the file is to a tool, 0 for one that is no base.
+const NORMALIZED: [u8; 256] = {
+    let mut table = [0; 256];
+    let codes = b"ACGTNRYMKWSBDHV";
+    let mut at = 0;
+    while at < codes.len() {
+        let base = if at < 4 { codes[at] } else { b'N' };
+        table[codes[at] as usize] = base;
+        table[codes[at].to_ascii_lowercase() as usize] = base;
+        at += 1;
+    }
+    table
+};
+
 /// `StringUtil.toUpperCase` then `BaseUtils.convertIUPACtoN`, which is what every query goes
-/// through before a tool sees it.
-///
-/// The IUPAC set is the reference's own map: `N R Y M K W S B D H V`, in either case. Anything
-/// that is not a base and not an ambiguity code is an error there (`errorOnBadReferenceBase`),
-/// which no valid FASTA reaches.
+/// through before a tool sees it. A byte that is neither a base nor an ambiguity code is thrown at.
 pub fn upper_case_and_flatten_iupac(bases: &mut [u8]) {
-    for base in bases.iter_mut() {
-        *base = base.to_ascii_uppercase();
-        if matches!(
-            *base,
-            b'N' | b'R' | b'Y' | b'M' | b'K' | b'W' | b'S' | b'B' | b'D' | b'H' | b'V'
-        ) {
-            *base = b'N';
+    for base in bases {
+        match NORMALIZED[*base as usize] {
+            0 => throw(
+                "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                format!(
+                    "Bad input: We encountered a non-standard non-IUPAC base in the provided \
+                     input sequence: '{}'",
+                    base.to_ascii_uppercase() as i8
+                ),
+            ),
+            known => *base = known,
         }
     }
 }
@@ -351,6 +455,14 @@ pub fn upper_case_and_flatten_iupac(bases: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a query answers, or what it throws.
+    fn caught(
+        query: impl FnOnce() -> Vec<u8>,
+    ) -> Result<Vec<u8>, crate::java_exception::JavaException> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(query))
+            .map_err(|thrown| *thrown.downcast().expect("an exception"))
+    }
 
     /// Any part of a contig, in any order, is what the file's query answers.
     #[test]
@@ -375,11 +487,12 @@ mod tests {
         std::fs::write(dir.join("r.fasta.fai"), index).unwrap();
         let mut file = ReferenceFileSource::open(&path).unwrap();
         let shared = SharedReference::new(ReferenceFileSource::open(&path).unwrap());
-        assert!(shared.contig("other").is_none());
+        let missing = caught(|| shared.contig("other").bases(1, 1)).unwrap_err();
+        assert_eq!(missing, caught(|| file.query("other", 1, 1)).unwrap_err());
         for round in 0..3 {
             for (contig, length) in lengths.into_iter().enumerate() {
                 let name = format!("c{contig}");
-                let bases = shared.contig(&name).unwrap();
+                let bases = shared.contig(&name);
                 assert_eq!(bases.length(), length);
                 let cuts = [
                     1,
@@ -391,15 +504,20 @@ mod tests {
                     length,
                     length + 1,
                 ];
-                for start in cuts.into_iter().chain([0, -round]) {
-                    for stop in cuts {
+                for start in cuts {
+                    for stop in cuts.into_iter().filter(|stop| start <= *stop) {
                         assert_eq!(
-                            bases.bases(start, stop).ok(),
-                            file.query(&name, start, stop).ok(),
-                            "{name}:{start}-{stop}"
+                            caught(|| bases.bases(start, stop)).ok(),
+                            caught(|| file.query(&name, start, stop)).ok(),
+                            "round {round} {name}:{start}-{stop}"
                         );
                     }
                 }
+                // The first locus past the end is what a walker asks for.
+                assert_eq!(
+                    caught(|| bases.bases(length + 1, length + 1)).unwrap_err(),
+                    caught(|| file.query(&name, length + 1, length + 1)).unwrap_err()
+                );
             }
         }
         assert!(shared.held.lock().unwrap().pieces.len() <= PIECES);
@@ -426,14 +544,11 @@ mod tests {
             ("20", 10_000_000, 10_000_100),
             ("21", 9_411_190, 9_412_400),
         ] {
-            assert_eq!(
-                a.query(contig, start, stop).unwrap(),
-                b.query(contig, start, stop).unwrap()
-            );
+            assert_eq!(a.query(contig, start, stop), b.query(contig, start, stop));
         }
     }
 
-    /// [`open_fasta`] over one compressed block, which a `.gzi` indexes with no entry.
+    /// [`ReferenceFileSource`] over one compressed block, which a `.gzi` indexes with no entry.
     #[test]
     fn a_small_block_compressed_fasta_answers_its_own_bytes() {
         let dir = std::env::temp_dir().join(format!("gatk-open-fasta-{}", std::process::id()));
@@ -443,8 +558,8 @@ mod tests {
         std::fs::write(&fasta, packed).unwrap();
         std::fs::write(dir.join("r.fasta.gz.gzi"), 0u64.to_le_bytes()).unwrap();
         std::fs::write(dir.join("r.fasta.gz.fai"), "c\t7\t3\t4\t5\n").unwrap();
-        let mut reader = open_fasta(&fasta).unwrap();
-        assert_eq!(reader.query("c", 3, 6).unwrap(), b"gtRY");
+        let mut reader = ReferenceFileSource::open(&fasta).unwrap();
+        assert_eq!(reader.query("c", 3, 6), b"GTNN");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -457,7 +572,7 @@ mod tests {
         std::fs::write(dir.join("r.fasta.fai"), "c\t7\t3\t4\t5\n").unwrap();
         let mut source = ReferenceFileSource::open(&fasta).unwrap();
         assert_eq!(source.contig_bases("c").unwrap(), b"ACGTRYN");
-        assert_eq!(source.query("c", 1, 7).unwrap(), b"ACGTNNN");
+        assert_eq!(source.query("c", 1, 7), b"ACGTNNN");
         assert_eq!(source.contig_bases("d"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

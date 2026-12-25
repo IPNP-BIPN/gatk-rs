@@ -11,6 +11,7 @@
 //! The pileup concatenates samples in `getSamplesFromHeader`'s sorted order, and the quality sum
 //! inside the ratio is taken in that order.
 
+use crate::caller_errors::AsException;
 use std::collections::{BTreeSet, HashMap};
 
 use htsjdk_bam::header::SamHeader;
@@ -39,7 +40,7 @@ pub fn correct_reads(
         .map(Some)
         .collect();
     let states = ReadStateManager::new(samples.clone(), DownsamplingInfo::NONE)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.exception())?;
     let contexts = locus_iterator::contexts(
         reads,
         samples,
@@ -51,7 +52,7 @@ pub fn correct_reads(
         },
         states,
     )
-    .map_err(|e| format!("{e:?}"))?;
+    .map_err(|e| e.exception())?;
     let index_of: HashMap<*const BamRecord, usize> = reads
         .iter()
         .enumerate()

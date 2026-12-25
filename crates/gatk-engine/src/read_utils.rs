@@ -530,6 +530,58 @@ pub fn mate_start(read: &BamRecord) -> i32 {
     }
 }
 
+/// What `ReadUtils.assertAttributeNameIsLegal` says of a name that is no tag's.
+pub fn illegal_attribute(name: &str) -> String {
+    format!(
+        "Read attribute {name} invalid: attribute names must be non-null two-character Strings \
+         matching the pattern /[A-Za-z][A-Za-z0-9]/"
+    )
+}
+
+/// The tag a name is, `ReadUtils.assertAttributeNameIsLegal` throwing at another.
+pub fn legal_tag(name: &str) -> htsjdk_bam::tag::Tag {
+    match name.as_bytes() {
+        &[first, second] if first.is_ascii_alphabetic() && second.is_ascii_alphanumeric() => {
+            htsjdk_bam::tag::Tag::new(&[first, second])
+        }
+        _ => crate::java_exception::throw(
+            "java.lang.IllegalArgumentException",
+            illegal_attribute(name),
+        ),
+    }
+}
+
+/// `GATKRead.getAttributeAsString` of a tag that is there: the value's `toString`, except a
+/// `byte[]`, which is decoded as UTF-8. `None` for the other arrays, whose `toString` is their
+/// address, `[S@1b6d3586`, which no run repeats.
+pub fn tag_text(value: &htsjdk_bam::tag::TagValue) -> Option<String> {
+    use htsjdk_bam::tag::TagValue;
+    match value {
+        TagValue::Str(text) => Some(text.clone()),
+        TagValue::Char(letter) => Some(char::from(*letter).to_string()),
+        TagValue::Int(number) => Some(number.to_string()),
+        TagValue::Float(number) => Some(htsjdk_bam::text::java_float_to_string(*number)),
+        TagValue::ByteArray { values, .. } => {
+            let bytes: Vec<u8> = values.iter().map(|value| *value as u8).collect();
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// [`tag_text`], refusing an array where GATK goes on with its address.
+pub fn tag_text_or_refuse(name: &str, value: &htsjdk_bam::tag::TagValue) -> String {
+    tag_text(value).unwrap_or_else(|| {
+        crate::java_exception::throw(
+            crate::java_exception::PORT_LIMITATION,
+            format!(
+                "tag {name} is an array, of which GATK writes the address, which no run repeats. \
+                 This message is the port's own and not GATK's."
+            ),
+        )
+    })
+}
+
 #[cfg(test)]
 mod unclipped_tests {
     use super::*;

@@ -390,7 +390,8 @@ fn a_malformed_site_ahead_of_the_reads_stops_the_task() {
     assert!(stderr.starts_with(refusal), "{stderr}");
 }
 
-/// Recorded for `in/trunc.bam`: the file is named as the command line has it.
+/// The driver reads the block the header ends in, and names the file as the command line has it. The
+/// tasks read the others, and name it as Hadoop does.
 #[test]
 fn a_bam_cut_short_is_named_as_it_was_given() {
     let sam = HEADER.to_string() + &format!("a\t0\t{READ}\n").repeat(3000);
@@ -400,18 +401,26 @@ fn a_bam_cut_short_is_named_as_it_was_given() {
         writer.write(record).expect("a record");
     }
     let bytes = writer.finish().expect("the BAM");
+    let first = usize::from(u16::from_le_bytes([bytes[16], bytes[17]])) + 1;
+    assert!(first + 28 < bytes.len(), "more than one block");
     let bam = scratch("cut").with_extension("bam");
     std::fs::write(&bam, &bytes[..bytes.len() - 100]).expect("the BAM file");
     let here = std::env::current_dir().expect("a working directory");
     let mut relative: std::path::PathBuf = here.components().skip(1).map(|_| "..").collect();
     relative.push(bam.strip_prefix("/").expect("an absolute path"));
     let relative = relative.to_string_lossy();
-    let (status, stderr, _) = run("cut-short", "", &["CountReadsSpark", "-I", &relative]);
+    let refused = |name: &str| {
+        let (status, stderr, _) = run("cut-short", "", &["CountReadsSpark", "-I", &relative]);
+        assert_eq!(status, 3, "{stderr}");
+        let why = format!("htsjdk.samtools.FileTruncatedException: Premature end of file: {name}");
+        assert!(stderr.contains(&why), "{stderr}");
+        stderr.contains("org.apache.spark.SparkException")
+    };
+    let of_a_task = refused(&format!("file:{}", bam.display()));
+    std::fs::write(&bam, &bytes[..first - 100]).expect("the BAM file");
+    let of_the_driver = refused(&relative);
     let _ = std::fs::remove_file(&bam);
-    assert_eq!(status, 3, "{stderr}");
-    let refusal =
-        format!("htsjdk.samtools.FileTruncatedException: Premature end of file: {relative}\n");
-    assert!(stderr.contains(&refusal), "{stderr}");
+    assert!(of_a_task && !of_the_driver);
 }
 
 #[test]
@@ -804,17 +813,21 @@ fn a_malformed_read_past_the_last_locus_ends_the_regions() {
     let after = matching(120, "2D10M", 10, "RG:Z:g1");
     let over = matching(95, "10M2D", 10, "RG:Z:g1");
     for (tool, expected) in [
-        ("HaplotypeCaller -O {vcf}", 2),
-        ("Mutect2 -O {vcf}", 2),
-        ("HaplotypeCallerSpark -O {vcf}", 3),
-        ("HaplotypeCallerSpark --strict true -O {vcf}", 0),
-        ("Pileup -O {out}", 0),
+        ("HaplotypeCaller -O {vcf}", [2, 2]),
+        ("Mutect2 -O {vcf}", [2, 2]),
+        ("HaplotypeCallerSpark -O {vcf}", [3, 3]),
+        ("HaplotypeCallerSpark --strict true -O {vcf}", [2, 0]),
+        (
+            "HaplotypeCallerSpark --strict true --shuffle true -O {vcf}",
+            [2, 0],
+        ),
+        ("Pileup -O {out}", [0, 0]),
     ] {
         let args = format!(
             "{tool} -I {{in}} -R {{ref}} -L chr1:50-100 --disable-tool-default-read-filters true"
         );
         let args: Vec<_> = args.split(' ').collect();
-        for sam in [&after, &over] {
+        for (sam, expected) in [&after, &over].into_iter().zip(expected) {
             let (status, stderr, _) = run_bam("past", sam, |_| {}, &args);
             assert_eq!(status, expected, "{tool}: {stderr}");
         }

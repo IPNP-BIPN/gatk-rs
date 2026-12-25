@@ -7979,6 +7979,13 @@ public class MakeFixtures {
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", path + ".gz"});
         }
+        // --genomicsdb-update-workspace-path: a workspace of a third sample, W, to add the others to.
+        final Path w = dir.resolve("gdb_w.g.vcf");
+        Files.writeString(w, Files.readString(a).replace("\tFORMAT\tA\n", "\tFORMAT\tW\n"), StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile().instanceMain(new String[] {"-I", w.toString()});
+        new org.broadinstitute.hellbender.Main().instanceMain(new String[] {"GenomicsDBImport", "-V", w.toString(),
+                "-L", "chr1:1-500", "-L", "chr2", "--overwrite-existing-genomicsdb-workspace", "true",
+                "--genomicsdb-workspace-path", dir.resolve("gdb_ws").toString()});
         // GenomicsDBImport --sample-name-map: the two samples as their headers name them, B
         // imported as C, which a map may do and --validate-sample-name-map only warns about, and the
         // block-compressed copies --bypass-feature-reader and --avoid-nio read. Container paths, as

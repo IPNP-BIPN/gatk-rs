@@ -391,7 +391,7 @@ pub fn split_reads_to(
         order.check(record).map_err(RewriteError::Traversal)?;
         writer
             .write(record)
-            .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))
+            .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error}"))))
     };
     let run = || -> Result<(), RewriteError<SplitError>> {
         for (key, header) in keys.iter().zip(&headers) {

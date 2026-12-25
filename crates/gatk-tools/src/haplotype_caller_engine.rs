@@ -79,7 +79,7 @@ pub struct IsActiveArguments {
     pub indel_heterozygosity: f64,
     pub heterozygosity_standard_deviation: f64,
     pub standard_confidence_for_calling: f64,
-    pub max_alternate_alleles: usize,
+    pub max_alternate_alleles: i32,
     pub min_base_quality_score: u8,
     pub ref_model_deletion_quality: u8,
     /// `flowBasedModel`: a likelihood engine of the flow-based kind, under which a deletion below
@@ -153,10 +153,12 @@ impl ActiveRegionEvaluator {
         };
         let calculator = AlleleFrequencyCalculator::make_calculator(&priors);
         let configuration = Configuration {
-            standard_confidence_for_calling: MAXMIN_CONFIDENCE_FOR_ACTIVE_REGION_DISCOVERY
-                .min(arguments.standard_confidence_for_calling),
+            standard_confidence_for_calling: gatk_engine::math_utils::java_min(
+                MAXMIN_CONFIDENCE_FOR_ACTIVE_REGION_DISCOVERY,
+                arguments.standard_confidence_for_calling,
+            ),
             max_alternate_alleles: arguments.max_alternate_alleles,
-            sample_ploidy: ploidy,
+            sample_ploidy: ploidy as i32,
             annotate_number_of_alleles_discovered: false,
             emit_all_active_sites: false,
             allele_specific: false,
@@ -221,6 +223,17 @@ impl ActiveRegionEvaluator {
                 kind: ActivityType::None,
                 result_value: None,
                 original_active_prob: 0.0,
+            });
+        }
+        // `QualityUtils.qualToProbLog10` has no row for the byte -1.
+        if self.arguments.ref_model_deletion_quality == u8::MAX
+            && (context.pileup.elements.iter()).any(|element| element.is_deletion())
+            && !(self.arguments.flow_based_model
+                && self.arguments.min_base_quality_score as i8 >= -1)
+        {
+            return Err(EngineError::Runtime {
+                class: "java.lang.ArrayIndexOutOfBoundsException".to_string(),
+                message: "Index 255 out of bounds for length 255".to_string(),
             });
         }
         let mut soft_clips = RunningAverage::default();

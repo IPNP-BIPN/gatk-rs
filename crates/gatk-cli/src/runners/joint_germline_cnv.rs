@@ -470,12 +470,7 @@ impl Traversal<'_> {
             breakpoints,
             self.settings.alternates,
             collapser::FlagFieldLogic::Or,
-            &mut |contig, position| {
-                reference
-                    .query(contig, position, position)
-                    .ok()
-                    .and_then(|bases| bases.first().copied())
-            },
+            &mut |contig, position| Some(reference.base(contig, position)),
         )
         .map_err(|error| Thrown::non_user(error.class(), error.message()))?;
         Ok(Member {
@@ -696,9 +691,7 @@ fn joint_germline_cnv_run(parser: &Parser, stream: bool) -> Outcome {
     };
     // The end of `onStartup`: the writer is wrapped by `--variant-output-filtering`.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let reference =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let reference = open_reference(&reference_path)?;
     let sequences: Vec<(String, i32)> = dictionary
         .sequences
         .iter()

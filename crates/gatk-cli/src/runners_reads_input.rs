@@ -234,7 +234,8 @@ where
     let refusal = Refusal::default();
     DECODE_REFUSALS.with_borrow_mut(|refusals| refusals.push(refusal.clone()));
     let refused = move |thrown: Thrown| {
-        let error = gatk_engine::reads::ReadsError::Malformed(format!("{thrown:?}"));
+        let error =
+            gatk_engine::reads::ReadsError::Malformed(thrown.message.clone().unwrap_or_default());
         *refusal.lock().expect("no decode panicked") = Some(thrown);
         error
     };
@@ -269,22 +270,30 @@ where
         .validated_by(validation)
 }
 
+/// `IOUtil.GZIP_HEADER_READ_LENGTH`: how much of a file is looked at for a gzip header.
+const GZIP_HEADER: u64 = 8000;
+
 /// Whether `path` is SAM text, which `SamReaderFactory.open` takes any file for that is no BAM and
 /// no CRAM, one in BGZF or gzip too, and an empty one. htsjdk cannot query it, and it has no index
 /// whatever sits beside it.
 pub(crate) fn is_sam_text(path: &Path) -> bool {
     use gatk_tools::read_walker_refusal::{is_block_compressed, BAM_MAGIC};
-    let magic = magic(path).and_then(|magic| {
-        if !is_block_compressed(&magic) {
-            return Ok(magic);
+    let text = || -> std::io::Result<bool> {
+        let mut start = Vec::new();
+        let file = gatk_engine::reads::open_path(path)?;
+        file.take(GZIP_HEADER).read_to_end(&mut start)?;
+        // `SamStreams.isBAMFile`: only blocks hold a BAM.
+        let blocks = (start.get(..18)).is_some_and(htsjdk_bgzf::read::is_valid_block_header);
+        if !blocks {
+            return Ok(is_block_compressed(&start) || !start.starts_with(b"CRAM"));
         }
         let mut inflated = Vec::new();
         let file = gatk_engine::reads::open_path(path)?;
         let file = flate2::read::MultiGzDecoder::new(file);
         file.take(4).read_to_end(&mut inflated)?;
-        Ok(inflated)
-    });
-    magic.is_ok_and(|magic| magic != BAM_MAGIC && magic != b"CRAM")
+        Ok(inflated != BAM_MAGIC)
+    };
+    text().unwrap_or(false)
 }
 
 /// `ReadsPathDataSource.isQueryableByInterval` for one file: an index found beside it, which SAM
@@ -375,7 +384,7 @@ pub(crate) fn write_scratch(
         1,
         htsjdk_bgzf::Deflater::Gkl,
     )
-    .map_err(|error| failure(format!("{error:?}")))?;
+    .map_err(|error| failure(format!("{error}")))?;
     file.flush().map_err(|error| failure(error.to_string()))?;
     Ok((scratch, bai))
 }
@@ -637,8 +646,15 @@ fn cram_index(path: &Path, header: &SamHeader) -> Result<htsjdk_bam::index::BamI
         // GATK's `Scanner` takes a stream that fails for one that has ended, and forgets what it had
         // read ahead: by where the cut is, all the reads, a refusal, or none of them without a word.
         decoder.read_to_end(&mut text).map_err(|error| {
-            let path = path.display();
-            refused(format!("The CRAI index {path} is cut or damaged: {error}"))
+            Thrown::non_user(
+                gatk_engine::java_exception::PORT_LIMITATION,
+                format!(
+                    "the CRAI index {} is cut or damaged ({error}). GATK reads what is before the \
+                     damage as the whole index, and can leave out reads without a message. This \
+                     message is the port's own; index the file again",
+                    path.display()
+                ),
+            )
         })?;
         let mut entries = Vec::new();
         for line in String::from_utf8_lossy(&text).lines() {
@@ -679,7 +695,7 @@ fn cram_index(path: &Path, header: &SamHeader) -> Result<htsjdk_bam::index::BamI
         ));
     };
     htsjdk_bam::index::read_bai(&bai)
-        .map_err(|error| Thrown::non_user("htsjdk.samtools.SAMException", format!("{error:?}")))
+        .map_err(|_| Thrown::non_user(PORT_FAILURE, "the index made of the CRAI does not read"))
 }
 
 impl Containers {

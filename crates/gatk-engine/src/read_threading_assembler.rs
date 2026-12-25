@@ -128,9 +128,11 @@ impl From<ResultSetError> for AssemblerError {
 #[derive(Debug, Clone)]
 pub struct ReadThreadingAssembler {
     kmer_sizes: Vec<usize>,
+    /// The least size when it is negative, which the first `Kmer` refuses.
+    negative_kmer_size: Option<i32>,
     dont_increase_kmer_sizes_for_cycles: bool,
     allow_non_unique_kmers_in_ref: bool,
-    num_pruning_samples: usize,
+    num_pruning_samples: i32,
     num_best_haplotypes_per_graph: usize,
     prune_before_cycle_counting: bool,
     remove_paths_not_connected_to_ref: bool,
@@ -191,11 +193,11 @@ impl DebugHistograms {
 /// The constructor's arguments, in its order, without `useLinkedDebruijnGraphs`.
 #[derive(Debug, Clone)]
 pub struct AssemblerSettings {
-    pub max_allowed_paths: usize,
-    pub kmer_sizes: Vec<usize>,
+    pub max_allowed_paths: i32,
+    pub kmer_sizes: Vec<i32>,
     pub dont_increase_kmer_sizes_for_cycles: bool,
     pub allow_non_unique_kmers_in_ref: bool,
-    pub num_pruning_samples: usize,
+    pub num_pruning_samples: i32,
     pub prune_factor: i32,
     pub use_adaptive_pruning: bool,
     pub initial_error_rate_for_pruning: f64,
@@ -209,6 +211,17 @@ pub struct AssemblerSettings {
 }
 
 impl ReadThreadingAssembler {
+    /// What a `MultiSampleEdge` takes, asked for when a graph is made.
+    fn pruning_samples(&self) -> Result<usize, AssemblerError> {
+        let samples = self.num_pruning_samples;
+        match usize::try_from(samples) {
+            Ok(count) if count > 0 => Ok(count),
+            _ => Err(AssemblerError::IllegalArgument(format!(
+                "singleSampleCapacity must be > 0 but found: {samples}"
+            ))),
+        }
+    }
+
     /// The fourteen-argument constructor, in the sequence-graph mode.
     pub fn new(settings: &AssemblerSettings) -> Result<ReadThreadingAssembler, AssemblerError> {
         if settings.max_allowed_paths < 1 {
@@ -217,7 +230,23 @@ impl ReadThreadingAssembler {
                 settings.max_allowed_paths
             )));
         }
-        let mut kmer_sizes = settings.kmer_sizes.clone();
+        if settings.use_adaptive_pruning {
+            // Not `<= 0`: a NaN is refused too.
+            if !matches!(settings.initial_error_rate_for_pruning, rate if rate > 0.0) {
+                return Err(AssemblerError::IllegalArgument(
+                    "Must have positive error probability".to_string(),
+                ));
+            }
+        } else if settings.prune_factor < 0 {
+            return Err(AssemblerError::IllegalArgument(format!(
+                "pruneFactor must be >= 0 but got {}",
+                settings.prune_factor
+            )));
+        }
+        let negative_kmer_size = settings.kmer_sizes.iter().copied().min().filter(|k| *k < 0);
+        let mut kmer_sizes: Vec<usize> = (settings.kmer_sizes.iter())
+            .filter_map(|&size| usize::try_from(size).ok())
+            .collect();
         kmer_sizes.sort_unstable();
         let chain_pruner = if settings.use_adaptive_pruning {
             ChainPruner::Adaptive(AdaptivePruning {
@@ -231,10 +260,11 @@ impl ReadThreadingAssembler {
         };
         Ok(ReadThreadingAssembler {
             kmer_sizes,
+            negative_kmer_size,
             dont_increase_kmer_sizes_for_cycles: settings.dont_increase_kmer_sizes_for_cycles,
             allow_non_unique_kmers_in_ref: settings.allow_non_unique_kmers_in_ref,
             num_pruning_samples: settings.num_pruning_samples,
-            num_best_haplotypes_per_graph: settings.max_allowed_paths,
+            num_best_haplotypes_per_graph: settings.max_allowed_paths as usize,
             prune_before_cycle_counting: !settings.enable_legacy_graph_cycle_detection,
             remove_paths_not_connected_to_ref: true,
             recover_dangling_branches: true,
@@ -414,9 +444,13 @@ impl ReadThreadingAssembler {
             ));
         }
         if self.prune_factor < 0 {
+            return Err(AssemblerError::IllegalArgument(
+                "Pruning factor cannot be negative".to_string(),
+            ));
+        }
+        if let Some(size) = self.negative_kmer_size {
             return Err(AssemblerError::IllegalArgument(format!(
-                "Pruning factor cannot be negative ({})",
-                self.prune_factor
+                "length must be >= 0 but got {size}"
             )));
         }
         let reads = self.hard_clipped_reads(region, header)?;
@@ -664,7 +698,7 @@ impl ReadThreadingAssembler {
         let mut graph = ReadThreadingGraph::new(
             kmer_size,
             self.min_base_quality_to_use_in_assembly,
-            self.num_pruning_samples,
+            self.pruning_samples()?,
         );
         graph.set_min_matching_bases_to_dangling_end_recovery(
             self.min_matching_bases_to_dangling_end_recovery,
@@ -824,7 +858,7 @@ impl ReadThreadingAssembler {
         let mut graph = ReadThreadingGraph::new_linked(
             kmer_size,
             self.min_base_quality_to_use_in_assembly,
-            self.num_pruning_samples,
+            self.pruning_samples()?,
         );
         graph.set_min_matching_bases_to_dangling_end_recovery(
             self.min_matching_bases_to_dangling_end_recovery,

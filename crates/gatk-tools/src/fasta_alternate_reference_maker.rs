@@ -364,21 +364,16 @@ pub fn run_over(
         writer
             .start(&(index + 1).to_string(), &maker::description(sequence))
             .map_err(AlternateError::Maker)?;
-        reference_walker::for_each_run(
-            reference,
-            sequence,
-            maker::unread,
-            |contig, start, bases| {
-                append_run(
-                    &mut writer,
-                    sites.at.get(contig),
-                    mask_priority,
-                    &mut deletion_bases_remaining,
-                    start,
-                    bases,
-                )
-            },
-        )
+        reference_walker::for_each_run(reference, sequence, |contig, start, bases| {
+            append_run(
+                &mut writer,
+                sites.at.get(contig),
+                mask_priority,
+                &mut deletion_bases_remaining,
+                start,
+                bases,
+            )
+        })
         .map_err(AlternateError::Maker)?;
     }
     writer.close().map_err(AlternateError::Maker)

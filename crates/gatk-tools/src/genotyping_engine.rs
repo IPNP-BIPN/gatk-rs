@@ -31,6 +31,8 @@
 //! alleles kept. A hom-ref or no-call with a GQ of 0 is made a no-call first, and one with a DP of
 //! 0 as well loses everything but its name.
 
+use gatk_engine::caller_errors::AsException;
+use gatk_engine::java_exception::PORT_LIMITATION;
 use std::collections::VecDeque;
 
 use gatk_engine::allele_frequency_calculator::{AfCalculationResult, AlleleFrequencyCalculator};
@@ -62,9 +64,9 @@ pub struct Configuration {
     /// `--standard-min-confidence-threshold-for-calling`.
     pub standard_confidence_for_calling: f64,
     /// `--max-alternate-alleles`.
-    pub max_alternate_alleles: usize,
+    pub max_alternate_alleles: i32,
     /// `--sample-ploidy`.
-    pub sample_ploidy: usize,
+    pub sample_ploidy: i32,
     /// `--annotate-with-num-discovered-alleles`.
     pub annotate_number_of_alleles_discovered: bool,
     /// `OutputMode.EMIT_ALL_ACTIVE_SITES`, which forced output sets.
@@ -93,6 +95,17 @@ pub enum EngineError {
     Runtime { class: String, message: String },
     /// A path this port does not carry yet.
     Limitation(String),
+}
+
+impl AsException for EngineError {
+    fn exception(&self) -> String {
+        match self {
+            EngineError::Runtime { class, message } => {
+                format!("{}: {message}", crate::hc_region::qualified_class(class))
+            }
+            EngineError::Limitation(message) => format!("{PORT_LIMITATION}: {message}"),
+        }
+    }
 }
 
 impl From<gatk_engine::genotype_index::GenotypeIndexError> for EngineError {
@@ -177,17 +190,7 @@ fn is_no_call(genotype: &Genotype) -> bool {
     crate::reference_confidence_merger::is_no_call(genotype)
 }
 
-/// `GenotypeLikelihoods.GLsToPLs`: each likelihood less the maximum, times minus ten, rounded.
-pub fn pls_of(likelihoods: &[f64]) -> Vec<i32> {
-    let adjust = likelihoods
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    likelihoods
-        .iter()
-        .map(|gl| java_round((-10.0 * (gl - adjust)).min(i32::MAX as f64)) as i32)
-        .collect()
-}
+pub use gatk_engine::genotype_likelihood_calculator::gls_to_pls as pls_of;
 
 /// `MathUtils.scaleLogSpaceArrayForNumericalStability`: subtract the maximum.
 fn scale_log_space(values: &[f64]) -> Vec<f64> {
@@ -249,6 +252,8 @@ pub struct GenotypePriors {
     het: [f64; 4],
     hom: [f64; 4],
     diff: [f64; 4],
+    /// `assumingHW` refuses the SNP heterozygosity when a site first asks for a calculator.
+    refused: bool,
 }
 
 const PRIOR_REF: usize = 0;
@@ -272,18 +277,27 @@ impl GenotypePriors {
         for i in 0..4 {
             diff[i] = hom[i] - het[i];
         }
-        GenotypePriors { het, hom, diff }
+        GenotypePriors {
+            het,
+            hom,
+            diff,
+            refused: false,
+        }
     }
 
     /// `assumingHW(log10SnpHet, log10IndelHet)`: a hom is twice the het, and anything that is
     /// neither a SNP nor an indel takes the larger of the two.
     pub fn assuming_hw(log10_snp_het: f64, log10_indel_het: f64) -> Self {
         let other = gatk_engine::math_utils::java_max(log10_snp_het, log10_indel_het);
-        GenotypePriors::new(
-            (log10_snp_het, log10_snp_het * 2.0),
-            (log10_indel_het, log10_indel_het * 2.0),
-            (other, other * 2.0),
-        )
+        GenotypePriors {
+            // Not `> 0`: a NaN is refused too.
+            refused: !matches!(log10_snp_het, het if het <= 0.0),
+            ..GenotypePriors::new(
+                (log10_snp_het, log10_snp_het * 2.0),
+                (log10_indel_het, log10_indel_het * 2.0),
+                (other, other * 2.0),
+            )
+        }
     }
 
     /// `givenHetToHomRatio(log10SnpHet, log10IndelHet, log10OtherHet, hetHomRatio)`: each hom is
@@ -1054,18 +1068,38 @@ impl GenotypingEngine {
         vc: &VariantContext,
         forced: &[Allele],
     ) -> Result<Option<VariantContext>, EngineError> {
+        // The calculator is made for each site, before the call.
+        if (self.genotype_priors.as_ref()).is_some_and(|priors| priors.refused) {
+            return Err(EngineError::Runtime {
+                class: "java.lang.IllegalArgumentException".to_string(),
+                message: "snp-het in log10 scale must be 0 or a negative".to_string(),
+            });
+        }
         if Self::cannot_be_genotyped(vc) || vc.genotypes.is_empty() {
             return Ok(None);
         }
-        let default_ploidy = self.configuration.sample_ploidy;
+        let configured_ploidy = self.configuration.sample_ploidy;
+        let default_ploidy = configured_ploidy.max(0) as usize;
+        let refused = |message: String| EngineError::Runtime {
+            class: "java.lang.IllegalArgumentException".to_string(),
+            message,
+        };
         // The reduction to `--max-alternate-alleles`: the AF calculation sees only the most likely
         // alternates, with the genotypes matched to them, while everything after it still reads
         // the ORIGINAL record.
-        let (reduced_alleles, reduced_genotypes) = if self.configuration.max_alternate_alleles
-            < vc.alleles.len() - 1
-        {
-            let keep =
-                most_likely_alleles(vc, default_ploidy, self.configuration.max_alternate_alleles)?;
+        let most = self.configuration.max_alternate_alleles;
+        let (reduced_alleles, reduced_genotypes) = if most < vc.alleles.len() as i32 - 1 {
+            if configured_ploidy <= 0 {
+                return Err(refused(format!(
+                    "default ploidy must be > 0 but defaultPloidy={configured_ploidy}"
+                )));
+            }
+            if most <= 0 {
+                return Err(refused(format!(
+                    "numAltAllelesToKeep must be > 0, but numAltAllelesToKeep={most}"
+                )));
+            }
+            let keep = most_likely_alleles(vc, default_ploidy, most as usize)?;
             let genotypes = if keep.len() == 1 {
                 subset_to_ref_only(vc, default_ploidy)
             } else {
@@ -1081,6 +1115,11 @@ impl GenotypingEngine {
         } else {
             (vc.alleles.clone(), vc.genotypes.to_vec())
         };
+        // `getMaxPloidy(defaultPloidy)`.
+        if configured_ploidy < 0 {
+            let message = "defaultPloidy must be greater than or equal to 0";
+            return Err(refused(message.to_string()));
+        }
         let result = self.calculator.calculate_with_ploidy(
             &vc.contig,
             vc.start,
@@ -1090,6 +1129,14 @@ impl GenotypingEngine {
         )?;
         self.uncovered |=
             reduced_alleles.iter().any(is_span_del) && !self.is_covered_by_deletion(vc);
+        // `passesThreshold`, asked of each alternate; a NaN is refused too.
+        let threshold = self.configuration.standard_confidence_for_calling;
+        if reduced_alleles.len() > 1 && !matches!(threshold, qual if qual >= 0.0) {
+            return Err(refused(format!(
+                "qual must be >= 0.0 but got {}",
+                gatk_engine::tsv_table::java_double_to_string(threshold)
+            )));
+        }
         let (alternatives, mle_counts, monomorphic) =
             self.output_allele_subset(&result, &reduced_alleles, vc, forced);
 

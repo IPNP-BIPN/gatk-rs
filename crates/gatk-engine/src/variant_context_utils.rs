@@ -66,6 +66,12 @@ impl Allele {
         htsjdk_vcf::allele::would_be_symbolic(&self.bases)
     }
 
+    /// What `getIndelLengths` says of this alternate: a symbolic one has no bases, whatever its name.
+    pub fn indel_length(&self, reference: &Allele) -> i32 {
+        let bases = if self.is_symbolic() { 0 } else { self.len() };
+        bases as i32 - reference.len() as i32
+    }
+
     /// `Allele.SPAN_DEL`, the `*` a record carries for a deletion that started earlier.
     pub fn is_span_del(&self) -> bool {
         self.bases == b"*"

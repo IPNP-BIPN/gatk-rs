@@ -90,6 +90,29 @@ pub enum HashOrderError {
     BucketTreeified { bucket: usize, length: usize },
 }
 
+/// What a user reads of it, for a tool whose output follows such an order.
+///
+/// `Display` is Java's `toString()`, and `write!` a `String.format` into the text being built.
+///
+/// GATK has no such refusal: it goes on, and its output has the order of the crowded bucket. So the
+/// text says whose words these are, which every refusal of the port's own does, and the caller
+/// gives it the class `gatk_rs::PortLimitation` and the exit status that goes with it.
+///
+/// It takes eight keys of one bucket out of sixty-four or more. With hashes that are spread as
+/// `String.hashCode` spreads names, a bucket of a table no fuller than three quarters has that many
+/// about once in a million at most, so a user who meets this has keys whose hashes collide by their form.
+impl std::fmt::Display for HashOrderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::BucketTreeified { bucket, length } = self;
+        write!(
+            f,
+            "GATK's answer follows the order of a Java hash map with {length} entries in bucket \
+             {bucket}, which this port does not reproduce past 7. This message is the port's own \
+             and not GATK's."
+        )
+    }
+}
+
 /// The bucket length from which nothing here is measured, and the table size from which
 /// `hash_set_order` and `hash_map_order` refuse such a bucket. Below 64 buckets they still answer
 /// with the simple layout, a crowded bucket there being answered without being modelled;

@@ -25,6 +25,7 @@ use gatk_annotation::assembly_complexity;
 use gatk_annotation::per_allele::{BaseQuality, ReadPosition};
 use gatk_annotation::read_grouping::ReferenceBases;
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::fragment::Fragment;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::java_format::format_decimals;
@@ -98,6 +99,13 @@ fn runtime(class: &str, message: impl Into<String>) -> DatasetError {
         class: class.to_string(),
         message: message.into(),
     }
+}
+
+/// An engine's refusal, under the class and message it names.
+fn refused(error: impl AsException) -> DatasetError {
+    let text = error.exception();
+    let (class, message) = class_and_message(&text).expect("class: message");
+    runtime(class, message)
 }
 
 /// The arguments every engine shares.
@@ -330,7 +338,7 @@ fn add_datum(
     }
     let remap = |record: &VariantContext| {
         crate::reference_confidence_merger::remap_alleles(record, longest)
-            .map_err(|e| runtime("java.lang.IllegalStateException", format!("{e:?}")))
+            .map_err(|e| runtime(e.java_class(), e.message()))
     };
     let remapped_alts: Vec<Allele> = remap(vc)?.into_iter().skip(1).collect();
     let mut truth_alleles: Vec<Allele> = Vec::new();
@@ -689,13 +697,29 @@ fn featurize(
             &ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS,
             SwOverhangStrategy::SoftClip,
         )
-        .map_err(|e| runtime("java.lang.IllegalArgumentException", format!("{e:?}")))?;
+        .map_err(refused)?;
     let mut copy = read.clone();
     copy.cigar = alignment.cigar.clone();
     let start_in_haplotype = alignment.alignment_offset;
     let mut machine = gatk_engine::alignment_state::AlignmentStateMachine::new(&copy);
     let malformed = |e: gatk_engine::alignment_state::MalformedRead| {
-        runtime("htsjdk.samtools.SAMFormatException", format!("{e:?}"))
+        let edge = match e {
+            gatk_engine::alignment_state::MalformedRead::StartsWithDeletion => "starts",
+            gatk_engine::alignment_state::MalformedRead::EndsWithDeletion => "ends",
+        };
+        runtime(
+            "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead",
+            format!(
+                "Read {} {}:{}-{} is malformed: read {edge} with deletion. Cigar: {}. Although \
+                 the SAM spec technically permits such reads, this is often indicative of \
+                 malformed files.",
+                copy.read_name,
+                vc.contig,
+                gatk_engine::read_utils::start(&copy),
+                gatk_engine::read_utils::end(&copy),
+                copy.cigar.to_text()
+            ),
+        )
     };
     machine.step_forward_on_genome().map_err(malformed)?;
     let mut ranged = [[0i64; FEATURES_PER_RANGE]; 3];

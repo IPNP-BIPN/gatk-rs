@@ -28,7 +28,7 @@ use std::io::Write;
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::IntervalArguments;
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::fasta_writer::{
     FastaOutputs, FastaReferenceWriter, FastaWriterError, DEFAULT_BASES_PER_LINE,
 };
@@ -91,9 +91,7 @@ pub fn run_over(
     let mut writer = FastaWriter::new(out, bases_per_line)?;
     for (index, sequence) in sequences(intervals).enumerate() {
         writer.start(&(index + 1).to_string(), &description(sequence))?;
-        reference_walker::for_each_run(reference, sequence, unread, |_, _, bases| {
-            writer.append(bases)
-        })?;
+        reference_walker::for_each_run(reference, sequence, |_, _, bases| writer.append(bases))?;
     }
     writer.close()
 }
@@ -109,10 +107,6 @@ pub(crate) fn sequences(intervals: &[SimpleInterval]) -> impl Iterator<Item = &[
 pub(crate) fn description(intervals: &[SimpleInterval]) -> String {
     let (first, last) = (&intervals[0], &intervals[intervals.len() - 1]);
     format!("{}:{}-{}", last.contig, first.start, last.end)
-}
-
-pub(crate) fn unread(error: ReferenceError) -> MakerError {
-    MakerError::Traversal(TraversalError::Reference(error))
 }
 
 /// `FastaReferenceMaker.basesPerLine`'s default, which is the writer's.

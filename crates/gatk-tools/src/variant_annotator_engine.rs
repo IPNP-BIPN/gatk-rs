@@ -427,7 +427,7 @@ impl Engine {
                         "PASS".to_string()
                     } else {
                         gatk_engine::java_hash::hash_set_order(&filters)
-                            .map_err(|error| limitation(format!("{error:?}")))?
+                            .map_err(|error| limitation(format!("{error}")))?
                             .join(",")
                     };
                     put(attributes, &expression.full_name, Value::Str(text));
@@ -1135,9 +1135,10 @@ fn annotate_genotype(
 ) -> Result<(), EngineError> {
     use gatk_annotation as a;
     let sample = genotype.sample_name.as_str();
-    let fragment_error = |error: a::fragment_counts::FragmentCountError| EngineError::Runtime {
-        class: "java.lang.IllegalArgumentException".to_string(),
-        message: format!("{error:?}"),
+    // The engine makes the likelihoods of the record's own alleles.
+    let fragment_error = |_: a::fragment_counts::FragmentCountError| EngineError::Runtime {
+        class: gatk_engine::java_exception::PORT_FAILURE.to_string(),
+        message: "an allele of the record has no likelihood".to_string(),
     };
     let ints = |values: Vec<i32>| {
         Value::List(

@@ -10,6 +10,7 @@
 //! alone: the unitigs come from the pileups and not from the graph. Nothing closes that writer, so
 //! nothing of the haplotypes reaches the file, and none of it is done here.
 
+use gatk_engine::caller_errors::AsException;
 use std::collections::HashSet;
 
 use gatk_engine::assembly_based_caller_utils::{finalize_region, FinalizeArguments};
@@ -268,9 +269,9 @@ impl Realigner {
             record_softclip_span: false,
         };
         finalize_region(&mut assembled, &finalize, &self.header, &self.samples)
-            .map_err(|error| internal(format!("{error:?}")))?;
+            .map_err(|error| internal(error.exception()))?;
         let unitigs = unitigs(assembled.reads(), &self.header, &self.samples)
-            .map_err(|error| internal(format!("{error:?}")))?;
+            .map_err(|error| internal(error.exception()))?;
 
         let alignments = (unitigs.iter())
             .map(|unitig| self.realign(unitig))

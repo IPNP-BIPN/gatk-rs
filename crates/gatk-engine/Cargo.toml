@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# What stops a gzip stream, where a refusal has to say it.
+flate2 = "1"
 # The device kernels as plain Rust: `gpu::kernels_on_host` runs them without a device, so every
 # test run holds what an NVIDIA device executes to the CPU path. No dependency of its own.
 gatk-gpu-kernels = { path = "../gatk-gpu-kernels" }
@@ -40,6 +42,5 @@ cudarc = { version = "=0.19.10", optional = true, default-features = false, feat
 gpu = ["dep:metal", "dep:cudarc"]
 
 [dev-dependencies]
-flate2 = "1"
 # One corpus parser for the whole workspace: two parsers would be two corpora.
 gatk-corpus = { path = "../gatk-corpus" }

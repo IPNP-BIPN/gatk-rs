@@ -1,0 +1,205 @@
+//! A `.fai` and what it says of its FASTA (htsjdk 5.0.0): `FastaSequenceIndex` and
+//! `AbstractIndexedFastaSequenceFile`.
+//!
+//! `getSubsequenceAt` is ported with its buffer, because what it answers past the end of the file
+//! is what the buffer still held.
+
+use std::collections::HashSet;
+
+use crate::java_exception::{JavaException, PORT_LIMITATION};
+
+const SAM_EXCEPTION: &str = "htsjdk.samtools.SAMException";
+
+/// `Defaults.NON_ZERO_BUFFER_SIZE`.
+const BUFFER_SIZE: i64 = 131_072;
+
+fn refused(class: &'static str, message: impl Into<String>) -> JavaException {
+    JavaException {
+        class,
+        message: Some(message.into()),
+    }
+}
+
+fn sam<T>(message: impl Into<String>) -> Result<T, JavaException> {
+    Err(refused(SAM_EXCEPTION, message))
+}
+
+/// A line of a `.fai`.
+pub struct Entry {
+    pub contig: String,
+    pub size: i64,
+    pub location: i64,
+    pub bases_per_line: i64,
+    pub bytes_per_line: i64,
+}
+
+/// `SAMSequenceRecord.truncateSequenceName`.
+pub fn truncated(name: &str) -> &str {
+    name.split([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+        .next()
+        .unwrap_or_default()
+}
+
+/// `sanityCheckDictionaryAgainstIndex`.
+pub fn check_dictionary(
+    dictionary: &[(String, i64)],
+    entries: &[Entry],
+    source: &str,
+) -> Result<(), JavaException> {
+    if dictionary.len() != entries.len() {
+        return sam("Sequence dictionary and index contain different numbers of contigs");
+    }
+    for ((name, length), entry) in dictionary.iter().zip(entries) {
+        if *name != entry.contig {
+            return sam(format!(
+                "Mismatch between sequence dictionary fasta index for {}, sequence '{name}' != \
+                 '{}'.",
+                source, entry.contig
+            ));
+        }
+        if *length != entry.size {
+            return sam(format!(
+                "Index length does not match dictionary length for contig: {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `FastaSequenceIndex.parseIndexFile`.
+pub fn parse(text: &str) -> Result<Vec<Entry>, JavaException> {
+    let line_of = regex::Regex::new(r"(.+)\t+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)")
+        .expect("the pattern is sound");
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = text;
+    while !rest.trim().is_empty() {
+        let whole = rest.len();
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = after;
+        let ended = line.len() < whole;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(columns) = line_of.captures(line) else {
+            return sam(format!("Found invalid line in index file:{line}"));
+        };
+        // `Scanner.nextLine`, past the columns, with nothing left.
+        if !ended
+            && columns
+                .get(0)
+                .is_some_and(|found| found.end() == line.len())
+        {
+            return Err(refused("java.util.NoSuchElementException", "No line found"));
+        }
+        let number = |at: usize, most: i64| {
+            let text = &columns[at];
+            text.parse().ok().filter(|n| *n <= most).ok_or_else(|| {
+                refused(
+                    "java.lang.NumberFormatException",
+                    format!("For input string: \"{text}\""),
+                )
+            })
+        };
+        let entry = Entry {
+            contig: truncated(&columns[1]).to_string(),
+            size: number(2, i64::MAX)?,
+            location: number(3, i64::MAX)?,
+            bases_per_line: number(4, i64::from(i32::MAX))?,
+            bytes_per_line: number(5, i64::from(i32::MAX))?,
+        };
+        if !seen.insert(entry.contig.clone()) {
+            return sam(format!(
+                "Contig '{}' already exists in fasta index.",
+                entry.contig
+            ));
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Fills a buffer from an offset and says how much it filled.
+pub type ReadAt<'a> = dyn FnMut(&mut [u8], i64) -> Result<i64, JavaException> + 'a;
+
+/// `getSubsequenceAt(contig, start, stop)` of a query inside the contig, whose `ByteBuffer` is
+/// `buffer`, `position` and `limit`.
+pub fn subsequence(
+    entry: &Entry,
+    start: i64,
+    stop: i64,
+    read: &mut ReadAt<'_>,
+    each: &mut dyn FnMut(&[u8]),
+) -> Result<(), JavaException> {
+    let (length, bases, bytes) = (stop - start + 1, entry.bases_per_line, entry.bytes_per_line);
+    if bases == 0 || (bytes == 0 && length > 0) {
+        return Err(refused("java.lang.ArithmeticException", "/ by zero"));
+    }
+    if length > i64::from(i32::MAX) {
+        return Err(refused(
+            PORT_LIMITATION,
+            format!(
+                "a .fai whose line for {} has these sizes is not ported",
+                entry.contig
+            ),
+        ));
+    }
+    let terminator = bytes - bases;
+    let mut buffer = vec![0u8; BUFFER_SIZE.min((length / bases + 2) * bytes) as usize];
+    let capacity = buffer.len() as i64;
+    let mut offset = (start - 1) / bases * bytes + (start - 1) % bases;
+    let (mut limit, mut done) = (capacity, 0i64);
+    while done < length {
+        offset += (offset % bytes - bases + 1).max(0);
+        offset += read(&mut buffer[..limit as usize], entry.location + offset)?;
+        // Flipped, the buffer is limited by what is wanted of it, not by what was read.
+        let mut position = 0;
+        limit = capacity.min((bases - (start - 1 + done) % bases).min(length - done));
+        while position < limit {
+            if limit - position > length - done {
+                return Err(JavaException {
+                    class: "java.nio.BufferOverflowException",
+                    message: None,
+                });
+            }
+            each(&buffer[position as usize..limit as usize]);
+            done += limit - position;
+            position = limit;
+            // A line whose bases are more than its bytes moves the buffer back.
+            let negative = |what: &str, place: i64| {
+                let message = format!("new{what} < 0: ({place} < 0)");
+                Err(refused("java.lang.IllegalArgumentException", message))
+            };
+            limit = capacity.min(position + bases.min(length - done) + terminator);
+            if limit < 0 {
+                return negative("Limit", limit);
+            }
+            position = capacity.min(position.min(limit) + terminator);
+            if position < 0 {
+                return negative("Position", position);
+            }
+        }
+        limit = position;
+    }
+    Ok(())
+}
+
+/// As much of `into` as the file still has.
+pub fn fill(file: &mut impl std::io::Read, into: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < into.len() {
+        match file.read(&mut into[n..])? {
+            0 => break,
+            more => n += more,
+        }
+    }
+    Ok(n)
+}
+
+/// `IOUtil.isBlockCompressed(path, true)`: by its name, then by its first bytes.
+pub fn is_block_compressed(path: &std::path::Path) -> std::io::Result<bool> {
+    if !path.to_string_lossy().ends_with(".gz") {
+        return Ok(false);
+    }
+    let mut header = [0; 18];
+    let n = fill(&mut std::fs::File::open(path)?, &mut header)?;
+    Ok(htsjdk_bgzf::read::is_valid_block_header(&header[..n]))
+}

@@ -160,9 +160,6 @@ fn file_argument_class(error: &crate::interval_args::IntervalArgumentError) -> &
 
 /// The message, where the reference's own wording is known.
 ///
-/// The `interval-file` golden measures the CLASS of each refusal and not its text, so only the
-/// three the reference's source spells out in full are rendered here; the rest keep the port's own
-/// debug rendering rather than a text nothing has measured.
 fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) -> String {
     use crate::interval_args::IntervalArgumentError as File;
     let absolute = |path: &str| {
@@ -201,7 +198,11 @@ fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) ->
              no longer supported. Please use one -L argument for each interval or an interval file \
              instead."
         ),
-        other => format!("{other:?}"),
+        // What several arguments together refuse, where this is of one that names a file.
+        File::EmptyIntersection
+        | File::ExclusionRemovedEverything
+        | File::UnmappedExcluded
+        | File::NoIntervalsSpecified => "the intervals select nothing".to_string(),
     }
 }
 

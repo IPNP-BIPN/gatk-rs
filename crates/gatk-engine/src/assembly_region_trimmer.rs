@@ -14,6 +14,7 @@
 //! The reference context the trimmer reads is, in every caller, the region's padded span: it is
 //! taken here as those bases and the position of the first.
 
+use crate::assembly_region::render_interval;
 use htsjdk_bam::header::SamHeader;
 
 use crate::assembly_region::{AssemblyRegion, RegionError};
@@ -55,7 +56,10 @@ pub enum TrimmerError {
     /// contain the variant span, or a reference context the event starts past.
     IllegalArgument(String),
     /// `GATKException("The two intervals need to be contiguous")`.
-    NotContiguous,
+    NotContiguous {
+        left: String,
+        right: String,
+    },
     /// `IllegalStateException("There is no variation present.")`.
     NoVariation,
     /// `NullPointerException`: the right flank of a result with no variation.
@@ -222,7 +226,10 @@ impl AssemblyRegionTrimmer {
         padding: i32,
     ) -> Result<SimpleInterval, TrimmerError> {
         span.expand_within_contig(padding, self.contig_length)
-            .ok_or_else(|| TrimmerError::IllegalArgument("expandWithinContig".to_string()))
+            .ok_or_else(|| match padding < 0 {
+                true => TrimmerError::IllegalArgument("padding must be >= 0".to_string()),
+                false => TrimmerError::NullPointer,
+            })
     }
 
     /// `Result.getVariantRegion()`.
@@ -368,9 +375,11 @@ fn interval(contig: &str, start: i32, end: i32) -> Result<SimpleInterval, Trimme
 /// `SimpleInterval.intersect`, which refuses intervals that do not overlap.
 fn intersect(a: &SimpleInterval, b: &SimpleInterval) -> Result<SimpleInterval, TrimmerError> {
     a.intersect(b).ok_or_else(|| {
-        TrimmerError::IllegalArgument(
-            "SimpleInterval::intersect(): The two intervals need to overlap".to_string(),
-        )
+        TrimmerError::IllegalArgument(format!(
+            "SimpleInterval::intersect(): The two intervals need to overlap {} {}",
+            render_interval(a),
+            render_interval(b)
+        ))
     })
 }
 
@@ -391,7 +400,10 @@ fn merge_with_contiguous(
 ) -> Result<SimpleInterval, TrimmerError> {
     let contiguous = a.contig == b.contig && a.start <= b.end + 1 && b.start <= a.end + 1;
     if !contiguous {
-        return Err(TrimmerError::NotContiguous);
+        return Err(TrimmerError::NotContiguous {
+            left: render_interval(a),
+            right: render_interval(b),
+        });
     }
     span_with(a, b)
 }

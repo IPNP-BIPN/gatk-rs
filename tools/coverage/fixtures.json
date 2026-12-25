@@ -370,14 +370,16 @@
         "annotations, gdb_b.g.vcf a second sample of blocks across the same contigs. --variant is a list: both",
         "samples, or the first alone. The two workspace paths are what lets a row notice where it was told to",
         "write, and the fragment and row-bounds names are numbered in the comparison because they hold a UUID,",
-        "a thread id and the wall clock. The arguments held out with no value are the ones the port refuses",
-        "with its own message or that Barclay refuses beside --variant, which would measure that refusal on",
-        "every row that carries them: an update and its interval list. The refusals are in",
-        "GenomicsDBImportDump, and GATK's own tests of the update are replayed (test_resources).",
-        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only: the port refuses it beside --variant. --consolidate is unset or true. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list.",
+        "a thread id and the wall clock. --genomicsdb-update-workspace-path is a",
+        "copy of gdb_ws, one sample of its own over the same intervals, made in /work/out so that what the",
+        "update leaves is compared; --output-interval-list-to-file goes with it alone, as Barclay has it.",
+        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only: read beside --variant too. --consolidate is unset or true. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list.",
         "--merge-contigs-into-num-partitions is unset or 1, over the whole of chr2: GATK refuses a part of a contig. GATK's tests of several contigs in several arrays are replayed (test_resources).",
         "--bypass-feature-reader is unset or true, over the block-compressed copies of the two samples only: it refuses any other input.",
         "--avoid-nio is unset or true, beside the --header and the --bypass-feature-reader it asks for, over gdb_gz.sample_map, which names the block-compressed copies."
+      ],
+      "$writable": [
+        "--genomicsdb-update-workspace-path"
       ],
       "$lists": [
         "--variant"
@@ -390,7 +392,8 @@
       ],
       "--genomicsdb-workspace-path": [
         "/work/out/ws",
-        "/work/out/ws2"
+        "/work/out/ws2",
+        "<unset>"
       ],
       "--intervals": [
         "chr1:1-500",
@@ -439,8 +442,14 @@
         "<unset>",
         "WellformedReadFilter"
       ],
-      "--genomicsdb-update-workspace-path": [],
-      "--output-interval-list-to-file": [],
+      "--genomicsdb-update-workspace-path": [
+        "<unset>",
+        "/work/fixtures/gdb_ws"
+      ],
+      "--output-interval-list-to-file": [
+        "<unset>",
+        "/work/out/ws.interval_list"
+      ],
       "--sample-name-map": [
         "<unset>",
         "/work/fixtures/gdb.sample_map",
@@ -15722,9 +15731,9 @@
         "builds, and which of two exceptions it reports (a lambda, a thread) moves from row to row. The port",
         "refuses it with the first. The engine's debug files (--graph-output, --debug-assembly-region-state,",
         "--debug-genotyper-output, --debug-assembly-variants-out, --haplotype-debug-histogram-output,",
-        "--pair-hmm-results-file, --pdhmm-results-file, --alm-path) are held out: under Spark nothing closes",
-        "them, so they hold what their buffers flushed, and the port refuses them rather than write them",
-        "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need",
+        "--pair-hmm-results-file, --pdhmm-results-file, --alm-path) are written as Spark leaves them:",
+        "nothing closes them, so some end where a buffer was last flushed. The input is one partition, since",
+        "several write over each other (tools/reports/limits.json). --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need",
         "a library the image lacks (suite `gkl-pdhmm`). --read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
         "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
         "--dragen-378-concordance-mode and --dragen-mode are mutually exclusive, so both take <unset> and the",
@@ -16709,7 +16718,10 @@
         "false",
         "true"
       ],
-      "--pdhmm-results-file": [],
+      "--pdhmm-results-file": [
+        "null",
+        "/work/out/pdhmm_results.txt"
+      ],
       "--make-determined-haps-from-pd-code": [
         "false",
         "true"
@@ -16736,24 +16748,45 @@
         "NO_HAPLOTYPES",
         "CALLED_HAPLOTYPES_NO_READS"
       ],
-      "--graph-output": [],
+      "--graph-output": [
+        "null",
+        "/work/out/graph.dot"
+      ],
       "--debug-graph-transformations": [
         "false"
       ],
-      "--debug-assembly-variants-out": [],
-      "--haplotype-debug-histogram-output": [],
+      "--debug-assembly-variants-out": [
+        "null",
+        "/work/out/assembly_variants.vcf"
+      ],
+      "--haplotype-debug-histogram-output": [
+        "null",
+        "/work/out/histogram.txt"
+      ],
       "--capture-assembly-failure-bam": [
         "false",
         "true"
       ],
-      "--pair-hmm-results-file": [],
-      "--alm-path": [],
+      "--pair-hmm-results-file": [
+        "null",
+        "/work/out/pairhmm.txt"
+      ],
+      "--alm-path": [
+        "null",
+        "/work/out/alm.txt"
+      ],
       "--alm-interval": [
         "chr1:900-1300",
         "null"
       ],
-      "--debug-assembly-region-state": [],
-      "--debug-genotyper-output": [],
+      "--debug-assembly-region-state": [
+        "null",
+        "/work/out/region_state.txt"
+      ],
+      "--debug-genotyper-output": [
+        "null",
+        "/work/out/genotyper.txt"
+      ],
       "--keep-rg": [
         "null",
         "rgT",
@@ -16936,9 +16969,9 @@
         "it reports (a lambda, a thread) moves from row to row. The port refuses it with the first. The",
         "engine's debug files (--graph-output, --debug-assembly-variants-out,",
         "--haplotype-debug-histogram-output, --pair-hmm-results-file, --pdhmm-results-file, --alm-path,",
-        "--debug-assembly-region-state, --debug-genotyper-output) are held out: under Spark nothing closes",
-        "them, so they hold what their buffers flushed, and the port refuses them rather than write them",
-        "complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need",
+        "--debug-assembly-region-state, --debug-genotyper-output) are written as Spark leaves them:",
+        "nothing closes them, so some end where a buffer was last flushed. The input is one partition, since",
+        "several write over each other (tools/reports/limits.json). --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING: GKL's need",
         "a library the image lacks (suite `gkl-pdhmm`). --dragen-378-concordance-mode is true or unset beside a --dragen-mode that may be unset, and",
         "--output-shard-tmp-dir is given only where --sharded-output is not, both pairs being Barclay",
         "mutexes; --read-index is each BAM's own index or unset.",
@@ -17919,7 +17952,10 @@
         "false",
         "true"
       ],
-      "--pdhmm-results-file": [],
+      "--pdhmm-results-file": [
+        "null",
+        "/work/out/pdhmm_results.txt"
+      ],
       "--make-determined-haps-from-pd-code": [
         "false",
         "true"
@@ -17946,24 +17982,45 @@
         "NO_HAPLOTYPES",
         "CALLED_HAPLOTYPES_NO_READS"
       ],
-      "--graph-output": [],
+      "--graph-output": [
+        "null",
+        "/work/out/graph.dot"
+      ],
       "--debug-graph-transformations": [
         "false"
       ],
-      "--debug-assembly-variants-out": [],
-      "--haplotype-debug-histogram-output": [],
+      "--debug-assembly-variants-out": [
+        "null",
+        "/work/out/assembly_variants.vcf"
+      ],
+      "--haplotype-debug-histogram-output": [
+        "null",
+        "/work/out/histogram.txt"
+      ],
       "--capture-assembly-failure-bam": [
         "false",
         "true"
       ],
-      "--pair-hmm-results-file": [],
-      "--alm-path": [],
+      "--pair-hmm-results-file": [
+        "null",
+        "/work/out/pairhmm.txt"
+      ],
+      "--alm-path": [
+        "null",
+        "/work/out/alm.txt"
+      ],
       "--alm-interval": [
         "chr1:900-1300",
         "null"
       ],
-      "--debug-assembly-region-state": [],
-      "--debug-genotyper-output": [],
+      "--debug-assembly-region-state": [
+        "null",
+        "/work/out/region_state.txt"
+      ],
+      "--debug-genotyper-output": [
+        "null",
+        "/work/out/genotyper.txt"
+      ],
       "--keep-rg": [
         "null",
         "rgT",
@@ -21422,6 +21479,106 @@
     }
   },
   "constraints": [
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "/work/out/ws",
+        "--genomicsdb-update-workspace-path": "/work/fixtures/gdb_ws"
+      },
+      "why": "Barclay's mutex: a workspace is created or updated."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "/work/out/ws",
+        "--output-interval-list-to-file": "/work/out/ws.interval_list"
+      },
+      "why": "Barclay's mutex: the intervals listed are those of the workspace to update."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "/work/out/ws2",
+        "--genomicsdb-update-workspace-path": "/work/fixtures/gdb_ws"
+      },
+      "why": "Barclay's mutex: a workspace is created or updated."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "/work/out/ws2",
+        "--output-interval-list-to-file": "/work/out/ws.interval_list"
+      },
+      "why": "Barclay's mutex: the intervals listed are those of the workspace to update."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "<unset>",
+        "--genomicsdb-update-workspace-path": "<unset>"
+      },
+      "why": "No workspace at all is the same missing-argument refusal on every such row."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-update-workspace-path": "<unset>",
+        "--output-interval-list-to-file": "/work/out/ws.interval_list"
+      },
+      "why": "Implied by the ones above."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-update-workspace-path": "/work/fixtures/gdb_ws",
+        "--header": "/work/fixtures/gdb_a.g.vcf"
+      },
+      "why": "Barclay's mutex: an update takes its header from the workspace."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "<unset>",
+        "--header": "/work/fixtures/gdb_a.g.vcf"
+      },
+      "why": "Implied by the ones above: without a workspace to create there is one to update."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-update-workspace-path": "/work/fixtures/gdb_ws",
+        "--avoid-nio": "true"
+      },
+      "why": "Implied by the ones above: --avoid-nio goes with --header."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--genomicsdb-workspace-path": "<unset>",
+        "--avoid-nio": "true"
+      },
+      "why": "Implied by the ones above."
+    },
     {
       "tools": [
         "HtsgetReader"
@@ -26979,46 +27136,6 @@
         "--exclude-intervals": "chr2:5-6"
       },
       "why": "The merge takes whole contigs only: a part of one is assertIntervalsCoverEntireContigs' refusal, which the replay of testGenomicsDBMergeContigsThrowsOnNotInputIntervalLessThanContigLength measures."
-    },
-    {
-      "tools": [
-        "GenomicsDBImport"
-      ],
-      "forbid": {
-        "--header": "/work/fixtures/gdb_a.g.vcf",
-        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf"
-      },
-      "why": "The port refuses --header beside --variant with a message of its own (docs/known-limits.md), which the row would measure."
-    },
-    {
-      "tools": [
-        "GenomicsDBImport"
-      ],
-      "forbid": {
-        "--header": "/work/fixtures/gdb_a.g.vcf",
-        "--variant": "/work/fixtures/gdb_a.g.vcf"
-      },
-      "why": "The port refuses --header beside --variant with a message of its own (docs/known-limits.md), which the row would measure."
-    },
-    {
-      "tools": [
-        "GenomicsDBImport"
-      ],
-      "forbid": {
-        "--header": "/work/fixtures/gdb_a.g.vcf",
-        "--variant": "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz"
-      },
-      "why": "The port refuses --header beside --variant with a message of its own (docs/known-limits.md), which the row would measure."
-    },
-    {
-      "tools": [
-        "GenomicsDBImport"
-      ],
-      "forbid": {
-        "--header": "/work/fixtures/gdb_a.g.vcf",
-        "--sample-name-map": "<unset>"
-      },
-      "why": "Implied by the ones above: beside --header the samples come from a map."
     },
     {
       "tools": [

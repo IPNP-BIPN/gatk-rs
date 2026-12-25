@@ -78,17 +78,17 @@ pub enum NuMTError {
 }
 
 impl NuMTError {
-    pub fn java_class(&self) -> &str {
+    pub fn java_class(&self) -> &'static str {
         match self {
             NuMTError::ListsNotTheSameSize => "java.lang.IllegalArgumentException",
-            NuMTError::Poisson(_) => "java.lang.IllegalArgumentException",
+            NuMTError::Poisson(error) => gatk_engine::caller_errors::parts(error).0,
         }
     }
 
     pub fn message(&self) -> String {
         match self {
             NuMTError::ListsNotTheSameSize => "lists are not the same size".to_string(),
-            NuMTError::Poisson(error) => format!("{error:?}"),
+            NuMTError::Poisson(error) => gatk_engine::caller_errors::parts(error).1,
         }
     }
 }

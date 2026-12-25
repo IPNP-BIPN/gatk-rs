@@ -28,6 +28,8 @@
 //! generator is unseeded) and the Permutect datasets, all refused by the
 //! command line.
 
+use gatk_engine::caller_errors::{class_and_message, AsException};
+use gatk_engine::java_exception::{PORT_FAILURE, PORT_LIMITATION};
 use std::collections::HashMap;
 
 use gatk_engine::alignment_state::MalformedRead;
@@ -211,6 +213,13 @@ pub struct Mutect2Error {
     pub message: String,
 }
 
+impl AsException for Mutect2Error {
+    fn exception(&self) -> String {
+        let class = crate::hc_region::qualified_class(&self.class);
+        format!("{class}: {}", self.message)
+    }
+}
+
 fn failure(class: &str, message: impl Into<String>) -> Mutect2Error {
     Mutect2Error {
         class: class.to_string(),
@@ -299,7 +308,7 @@ fn call_variants_with(
         &arguments.assembler,
         arguments.assembly.min_base_quality_score,
     )
-    .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
+    .map_err(|e| calling(e.exception()))?;
     // `createLikelihoodCalculationEngine`.
     let likelihood_engine = crate::flow_likelihood_engine::ReadLikelihoodEngine::create(
         &arguments.likelihoods,
@@ -346,15 +355,7 @@ fn call_variants_with(
     };
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
-        let bases = (reference.contig(&contig)).ok_or_else(|| {
-            failure(
-                "UserException",
-                format!("contig {contig} is not in the reference"),
-            )
-        })?;
-        // One that cannot be read to its end is refused before anything is called.
-        (bases.bases(bases.length(), bases.length()))
-            .map_err(|message| failure("UserException", message))?;
+        let bases = reference.contig(&contig);
         // `region.getAlignmentData()`, kept only with pileup detection. Mutect2's `isActive` never
         // sets an original active probability, so every locus scores zero.
         let detection = &arguments.pileup_detection;
@@ -419,7 +420,7 @@ fn call_variants_with(
                         0.0,
                         ref_base,
                         bases,
-                        i32::from(arguments.assembly.min_base_quality_score),
+                        i32::from(arguments.assembly.min_base_quality_score as i8),
                         detection,
                     ));
                 }
@@ -460,7 +461,7 @@ fn call_variants_with(
             callable_sites,
         );
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.length())
-            .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // A region's preparation runs on every core unless it writes to the assembly variants'
         // queue or a debug stream, and its genotyping with it unless a call hangs on those before
         // it: by a draw, an annotation's memory, the bamout or the datasets.
@@ -852,8 +853,10 @@ fn activity(
     // `f1R2CountsCollector.process(tumorPileup, ref)`.
     if let Some((collector, bases)) = f1r2 {
         let position = context.position;
-        let around = bases.bases(position - 1, position + 1);
-        let kmer = around.ok().and_then(|around| kmer_around(&around, 1));
+        // `expandWithinContig` leaves too few at either end of the contig.
+        let inside = position > 1 && position < bases.length();
+        let around = inside.then(|| bases.bases(position - 1, position + 1));
+        let kmer = around.and_then(|around| kmer_around(&around, 1));
         let elements: Vec<crate::collect_f1r2_counts::Element> = pileup
             .iter()
             .filter(|pe| !is_normal(pe))
@@ -925,8 +928,8 @@ fn activities(
     let loci = (interval.start..=interval.end).count();
     // The reference there and one base around, `first_base` of them before the interval.
     let before = (interval.start - 1).max(1);
-    let after = (interval.end + 1).min(contig_bases.length());
-    let bases = (contig_bases.bases(before, after)).expect("the reference is readable");
+    let after = (interval.end + 1).min(contig_bases.length().max(interval.end));
+    let bases = contig_bases.bases(before, after);
     let first_base = (interval.start - before) as usize;
     // The tumour's reads over each locus, and the normal's.
     let mut depths = vec![[0usize; 2]; loci];
@@ -1223,7 +1226,7 @@ fn allele_indices(
     };
     let mapping = |reference: &Allele, alts: &[Allele]| {
         gatk_engine::allele_mapping::create_allele_mapping(common, reference, alts)
-            .map_err(|e| failure("java.lang.IllegalStateException", format!("{e:?}")))
+            .map_err(|e| calling(e.exception()))
     };
     let to_common1 = mapping(ref1, &alleles1[1..])?;
     let to_common2 = mapping(ref2, &alleles2[1..])?;
@@ -1318,13 +1321,10 @@ struct RegionContext<'a> {
 /// A failure while calling: a message naming its own class as `class: message` keeps it.
 fn calling(message: impl Into<String>) -> Mutect2Error {
     let message = message.into();
-    if let Some((class, rest)) = message.split_once(": ") {
-        let qualified = class.starts_with("java.lang.") || class.starts_with("org.broadinstitute.");
-        if qualified && !class.contains(' ') {
-            return failure(class, rest);
-        }
+    if let Some((class, rest)) = class_and_message(&message) {
+        return failure(class, rest);
     }
-    failure("GATKException", message)
+    failure(PORT_FAILURE, message)
 }
 
 /// `Mutect2Engine.MIN_TAIL_QUALITY`.
@@ -1356,12 +1356,9 @@ fn reference_model_for_no_variation(
         context.header,
         context.samples,
     )
-    .map_err(|e| calling(format!("{e:?}")))?;
+    .map_err(|e| calling(e.exception()))?;
     let padded = region.padded_span().clone();
-    let ref_bases = &context
-        .contig_bases
-        .bases(padded.start, padded.end)
-        .map_err(calling)?;
+    let ref_bases = &context.contig_bases.bases(padded.start, padded.end);
     somatic_ref_confidence(
         ref_bases,
         region.span(),
@@ -1400,7 +1397,7 @@ fn somatic_ref_confidence(
         &context.arguments.somatic_ref_confidence,
     )
     .map_err(|e| match e {
-        EngineError::Limitation(what) => failure("PortLimitation", what),
+        EngineError::Limitation(what) => failure(PORT_LIMITATION, what),
         EngineError::Runtime { class, message } => failure(&class, message),
     })
 }
@@ -1443,10 +1440,10 @@ fn prepare_region(
         Some((arguments.pcr_snv_qual / 2) as u8),
         Some((arguments.pcr_indel_qual / 2) as u8),
     )
-    .map_err(|e| calling(format!("{e:?}")))?;
+    .map_err(|e| calling(e.exception()))?;
     region
         .add_all(reads, context.header)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     if !region.is_active() || region.reads().is_empty() {
         return reference_model_for_no_variation(region, context).map(Prepared::Done);
     }
@@ -1472,31 +1469,19 @@ fn prepare_region(
         context.assembler,
         &SmithWatermanJavaAligner,
     )
-    .map_err(|e| match e {
-        // An exception the reference throws as it is, `class: message`.
-        crate::hc_region::RegionAssemblyError::Calling(message)
-            if message.split_once(": ").is_some_and(|(class, _)| {
-                (class.starts_with("org.broadinstitute.") || class.starts_with("java.lang."))
-                    && !class.contains(' ')
-            }) =>
-        {
-            let (class, rest) = message.split_once(": ").expect("just checked");
-            failure(class, rest)
-        }
-        e => calling(format!("{e:?}")),
-    })?;
+    .map_err(|e| calling(e.exception()))?;
     // `addAssembledVariantsToEventMapOutput`.
     if let Some(queue) = context.assembly_variants {
         for event in untrimmed
             .variation_events(arguments.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?
+            .map_err(|e| calling(e.exception()))?
         {
             queue.lock().expect("a sink").add_event(&event);
         }
     }
     let mut events = untrimmed
         .variation_events(arguments.max_mnp_distance)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     // `goodAndBadPileupEvents`: the good events join the trimmer's, the bad ones are not taken
     // out of them.
     let (good_pileup_events, _) = crate::pileup_based_alleles::good_and_bad_pileup_events(
@@ -1514,14 +1499,11 @@ fn prepare_region(
         events = crate::pileup_based_alleles::events_for_trimming(&events, &given, &[]);
     }
     let padded = region.padded_span().clone();
-    let padded_bases = &context
-        .contig_bases
-        .bases(padded.start, padded.end)
-        .map_err(calling)?;
+    let padded_bases = &context.contig_bases.bases(padded.start, padded.end);
     let trimmed = context
         .trimmer
         .trim(&region, &events, padded_bases, padded.start)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     if trimmed.variant_span.is_none() {
         return reference_model_for_no_variation(region, context).map(Prepared::Done);
     }
@@ -1535,10 +1517,10 @@ fn prepare_region(
             .trimmer
             .variant_region_moving_reads(&trimmed, &mut region, context.header)
     }
-    .map_err(|e| calling(format!("{e:?}")))?;
+    .map_err(|e| calling(e.exception()))?;
     let mut assembly = untrimmed
         .trim_to(variant_region)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     // `addGivenAlleles`, then `injectPileupEvents`, after a `removeHaplotypesWithBadAlleles`
     // that the trimmed set's missing event maps leave without effect.
     crate::given_alleles::add_given_alleles(
@@ -1590,7 +1572,7 @@ fn prepare_region(
         .map_err(calling)?;
     likelihoods
         .switch_to_natural_log()
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     let ref_loc = assembly
         .padded_reference_loc()
         .expect("a trimmed set has its padded reference")
@@ -1606,16 +1588,13 @@ fn prepare_region(
         &SmithWatermanJavaAligner,
         &arguments.assembly.read_to_haplotype_sw,
     )
-    .map_err(|e| calling(format!("{e:?}")))?;
+    .map_err(|e| calling(e.exception()))?;
     // The collapsing engine `assembleReads` built: a threshold above zero and a run longer than it
     // under the padded span.
     let threshold = arguments.flow_collapse_hmer_size;
     if threshold > 0
         && crate::haplotype_collapsing::needs_collapsing(
-            &context
-                .contig_bases
-                .bases(padded.start, padded.end)
-                .map_err(calling)?,
+            &context.contig_bases.bases(padded.start, padded.end),
             threshold,
         )
     {
@@ -1703,10 +1682,7 @@ fn genotype_region(
     };
     let arguments = context.arguments;
     let padded = region.padded_span().clone();
-    let bases = context
-        .contig_bases
-        .bases(padded.start, padded.end)
-        .map_err(calling)?;
+    let bases = context.contig_bases.bases(padded.start, padded.end);
     let window = (i64::from(padded.start), &bases[..]);
     // Kept for the reference model, the only one to read them once genotyping has the matrix.
     let realigned: Vec<BamRecord> = if arguments.emit_reference_confidence {
@@ -1768,11 +1744,11 @@ fn genotype_region(
     let left = context
         .trimmer
         .non_variant_left_flank_region(&trimmed, &region, context.header)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     let right = context
         .trimmer
         .non_variant_right_flank_region(&trimmed, &region, context.header)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     let mut result = Vec::new();
     if let Some(flank) = left {
         result.extend(reference_model_for_no_variation(flank, context)?);
@@ -1863,11 +1839,11 @@ fn call_mutations(
     mut bamout: Option<&mut crate::hc_genotyping::BamoutTags>,
 ) -> Result<Vec<VariantContext>, Mutect2Error> {
     let arguments = context.arguments;
-    let illegal = |e: String| failure("IllegalArgumentException", e);
+    let illegal = |e: String| calling(e);
     build_event_maps_for_haplotypes(haplotypes, reference, ref_loc, arguments.max_mnp_distance)
-        .map_err(|e| illegal(e.message()))?;
+        .map_err(|e| illegal(e.exception()))?;
     let starts: Vec<i32> = event_start_positions(haplotypes)
-        .map_err(|e| illegal(e.message()))?
+        .map_err(|e| illegal(e.exception()))?
         .into_iter()
         .filter(|&loc| window.start <= loc && loc <= window.end)
         .collect();
@@ -1876,11 +1852,11 @@ fn call_mutations(
             -arguments.phred_scaled_global_read_mismapping_rate * std::f64::consts::LN_10 / 10.0;
         log_read_likelihoods
             .normalize_likelihoods(cap, true)
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
     }
     let fragments = log_read_likelihoods
         .group_by_fragment_with(arguments.independent_mates)
-        .map_err(|e| illegal(format!("{e:?}")))?;
+        .map_err(|e| illegal(e.exception()))?;
     let has_normal = !arguments.normal_samples.is_empty();
     let contig_length = context.contig_bases.length();
     let alt_pseudocount = if arguments.min_af == 0.0 {
@@ -1894,9 +1870,9 @@ fn call_mutations(
     let mut calls: Vec<VariantContext> = Vec::new();
     for loc in starts {
         let events = variants_from_active_haplotypes(loc, haplotypes, false)
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         let Some(merged) =
-            make_merged_variant_context(&events).map_err(|e| illegal(format!("{e:?}")))?
+            make_merged_variant_context(&events).map_err(|e| illegal(e.exception()))?
         else {
             continue;
         };
@@ -1910,7 +1886,7 @@ fn call_mutations(
                 .push(Allele::from_str("<NON_REF>", false).expect("a symbolic allele"));
         }
         let mapper = create_allele_mapper(&merged, loc, haplotypes, true)
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         let new_to_old: Vec<(Allele, Vec<Haplotype>)> = mapper
             .iter()
             .map(|(allele, indices)| {
@@ -1920,11 +1896,14 @@ fn call_mutations(
                 )
             })
             .collect();
+        if arguments.informative_read_overlap_margin < 0 {
+            return Err(illegal(crate::hc_genotyping::NEGATIVE_MARGIN.to_string()));
+        }
         let overlap = SimpleInterval::new(&merged.contig, merged.start, merged.end)
             .and_then(|span| {
                 span.expand_within_contig(arguments.informative_read_overlap_margin, contig_length)
             })
-            .ok_or_else(|| illegal("no overlap interval".to_string()))?;
+            .ok_or_else(|| illegal(format!("{PORT_FAILURE}: no overlap interval")))?;
         let contig_index = context
             .header
             .sequences
@@ -1937,7 +1916,7 @@ fn call_mutations(
                     && f.start <= overlap.end
                     && overlap.start <= f.end
             })
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         if arguments.emit_reference_confidence {
             log_likelihoods.add_non_reference_allele();
         }
@@ -1948,7 +1927,12 @@ fn call_mutations(
         let ref_index = alleles
             .iter()
             .position(Allele::is_reference)
-            .ok_or_else(|| illegal("No ref allele found in likelihoods".to_string()))?;
+            .ok_or_else(|| {
+                illegal(
+                    "java.lang.IllegalArgumentException: No ref allele found in likelihoods"
+                        .to_string(),
+                )
+            })?;
         let is_normal = |s: usize| {
             let name = log_likelihoods.get_sample(s).expect("a sample");
             arguments.normal_samples.contains(name)
@@ -1995,7 +1979,7 @@ fn call_mutations(
                     alleles[ref_index].clone(),
                     alleles[a].clone(),
                 )
-                .map_err(|e| illegal(e.message()))?;
+                .map_err(|e| illegal(e.exception()))?;
                 if !potential.contains(&event) {
                     potential.push(event);
                 }
@@ -2091,18 +2075,18 @@ fn call_mutations(
             .collect();
         let trimmed_fragments = log_likelihoods
             .marginalize(&trim_map)
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         let mut read_alleles = log_read_likelihoods
             .marginalize_retaining(&new_to_old, |r: &BamRecord| {
                 overlap.overlaps(&overlap.contig, read_utils::start(r), read_utils::end(r))
             })
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         if arguments.emit_reference_confidence {
             read_alleles.add_non_reference_allele();
         }
         let trimmed_reads = read_alleles
             .marginalize(&trim_map)
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         let site = Site {
             likelihoods: &trimmed_reads,
             window: reference_window,
@@ -2119,7 +2103,7 @@ fn call_mutations(
             .annotator
             .annotate_context_somatic(&trimmed_call, &site, &trimmed_fragments, random)
             .map_err(|e| match e {
-                EngineError::Limitation(what) => failure("PortLimitation", what),
+                EngineError::Limitation(what) => failure(PORT_LIMITATION, what),
                 EngineError::Runtime { class, message } => failure(&class, message),
             })?;
         // `permutectTrainingDatasetEngines` then `permutectTestDatasetEngines`, `addData`.
@@ -2147,7 +2131,7 @@ fn call_mutations(
                 |fragment| &fragment.reads,
                 &log_read_likelihoods,
             )
-            .map_err(|e| illegal(format!("{e:?}")))?;
+            .map_err(|e| illegal(e.exception()))?;
         }
         for allele in &vc.alleles {
             if let Some((_, indices)) = mapper.iter().find(|(a, _)| a == allele) {
@@ -2166,7 +2150,7 @@ fn call_mutations(
     }
     let called_haplotypes: Vec<&Haplotype> = called.iter().map(|&h| &haplotypes[h]).collect();
     let output = phase_calls(calls, &called_haplotypes).map_err(|e| match e {
-        EngineError::Limitation(what) => failure("PortLimitation", what),
+        EngineError::Limitation(what) => failure(PORT_LIMITATION, what),
         EngineError::Runtime { class, message } => failure(&class, message),
     })?;
 
@@ -2198,7 +2182,7 @@ fn call_mutations(
                 call.alleles[0].clone(),
                 alt.clone(),
             )
-            .map_err(|e| illegal(e.message()))?;
+            .map_err(|e| illegal(e.exception()))?;
             let mut carrying: Vec<usize> = (0..likelihood_haplotypes.len())
                 .filter(|&h| {
                     likelihood_haplotypes[h]
@@ -2262,8 +2246,8 @@ fn evidence_count(matrix: &Matrix) -> usize {
     matrix.first().map_or(0, Vec::len)
 }
 
-fn numerical(e: impl std::fmt::Debug) -> Mutect2Error {
-    failure("IllegalArgumentException", format!("{e:?}"))
+fn numerical(e: impl AsException) -> Mutect2Error {
+    calling(e.exception())
 }
 
 /// `SomaticLikelihoodsEngine.logEvidence`.
@@ -2273,13 +2257,13 @@ pub(crate) fn log_evidence(matrix: &Matrix, prior: &[f64]) -> Result<f64, Mutect
         .values;
     let prior_contribution = log_dirichlet_normalization(prior);
     let posterior_contribution = -log_dirichlet_normalization(&posterior);
-    let log_fractions =
-        effective_log_multinomial_weights(&posterior).ok_or_else(|| numerical("digamma"))?;
+    let log_fractions = effective_log_multinomial_weights(&posterior)
+        .ok_or_else(|| calling("the weights of the alleles' posterior have no digamma"))?;
     let mut rest = 0.0;
     for r in 0..evidence_count(matrix) {
         let read = column(matrix, r);
-        let responsibilities =
-            posteriors(&log_fractions, &read).ok_or_else(|| numerical("posteriors"))?;
+        let responsibilities = posteriors(&log_fractions, &read)
+            .ok_or_else(|| calling("a read's allele posteriors are no numbers"))?;
         let entropy: f64 = responsibilities
             .iter()
             .map(|&x| {
@@ -2444,7 +2428,7 @@ pub(crate) fn trim_alleles(
         .map(|a| IndexRange::new(0, a.len() as i32))
         .collect();
     let (left, right) =
-        normalize_alleles(&sequences, &mut ranges, 0, true).map_err(|e| format!("{e:?}"))?;
+        normalize_alleles(&sequences, &mut ranges, 0, true).map_err(|e| e.exception())?;
     let end_trim = right;
     let start_trim = -left;
     let empty = ranges.iter().any(|r| r.size() == 0);
@@ -2563,7 +2547,7 @@ pub fn palindrome_artifact_clip<'a>(
     }
     let mut matches = 0i32;
     let mut index = if upstream { compared - 1 } else { length - 1 };
-    for base in bases.bases(ref_start, ref_end)? {
+    for base in bases.bases(ref_start, ref_end) {
         let complement = match base {
             b'A' | b'a' => b'T',
             b'C' | b'c' => b'G',
@@ -2595,7 +2579,7 @@ pub fn palindrome_artifact_clip<'a>(
         });
         clipper
             .clip_read(gatk_engine::clipping::ClippingRepresentation::HardclipBases)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| e.exception())
     } else {
         Ok(read)
     }
@@ -2689,7 +2673,7 @@ mod tests {
             assembler: Default::default(),
             independent_mates: false,
             emit_reference_confidence: false,
-            somatic_ref_confidence: SomaticRefConfidence::from_min_af(0.0),
+            somatic_ref_confidence: SomaticRefConfidence::from_min_af(0.0).expect("a fraction"),
         }
     }
 

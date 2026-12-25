@@ -227,14 +227,7 @@ pub fn get_dirichlet_prior(known_counts: &[f64], ploidy: usize, flat: bool) -> V
     priors
 }
 
-/// `GenotypeLikelihoods.GLsToPLs`: the maximum becomes zero and the rest are rounded distances.
-pub fn gls_to_pls(log10: &[f64]) -> Vec<i32> {
-    let adjust = log10.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    log10
-        .iter()
-        .map(|value| ((-10.0 * (value - adjust)) + 0.5).floor() as i32)
-        .collect()
-}
+pub use gatk_engine::genotype_likelihood_calculator::gls_to_pls;
 
 /// `GenotypeLikelihoods.getGQLog10FromLikelihoods`, for the chosen genotype.
 pub fn gq_log10_from_likelihoods(chosen: usize, likelihoods: &[f64]) -> f64 {

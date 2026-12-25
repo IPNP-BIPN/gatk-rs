@@ -21,6 +21,7 @@
 //!   front anchor**, which is the base before the segment, so its REF is not the base at its POS.
 
 use super::*;
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::cigar_builder::CigarBuilder;
 use gatk_engine::java_hash::hash_map_order;
 
@@ -609,11 +610,11 @@ struct TypedCall {
 }
 
 fn allele(bases: &[u8], is_reference: bool) -> Result<Allele, Failed> {
-    Allele::create(bases, is_reference).map_err(|error| format!("{error:?}"))
+    Allele::create(bases, is_reference).map_err(|error| error.exception())
 }
 
 fn symbolic(symbol: &str) -> Result<Allele, Failed> {
-    Allele::from_str(symbol, false).map_err(|error| format!("{error:?}"))
+    Allele::from_str(symbol, false).map_err(|error| error.exception())
 }
 
 /// `SvType.getBasicInformation`, of a type with an end and a length.
@@ -1157,13 +1158,11 @@ fn clip_alignment(input: &Alignment, clip: i32, from_3_prime: bool) -> Result<Al
     }
     let mut builder = CigarBuilder::new(true);
     for current in left.iter().chain(&section).chain(&right) {
-        builder
-            .add(*current)
-            .map_err(|error| format!("{error:?}"))?;
+        builder.add(*current).map_err(|error| error.exception())?;
     }
     let cigar = builder
         .make(false)
-        .map_err(|error| format!("{error:?}"))?
+        .map_err(|error| error.exception())?
         .elements;
     let span = if from_3_prime == input.forward {
         Interval::new(
@@ -2173,7 +2172,7 @@ fn segment_appearances(call: &ComplexCall) -> Result<SegmentAppearances, Failed>
             missing.push((segment.clone(), segment.hash_code()));
         }
     }
-    let missing = hash_map_order(&missing).map_err(|error| format!("{error:?}"))?;
+    let missing = hash_map_order(&missing).map_err(|error| error.exception())?;
     Ok((missing, present, inverted))
 }
 
@@ -2606,7 +2605,7 @@ fn annotated_order(
     }
     let hashes: Vec<i32> = distinct.iter().map(|(key, _)| key.hash_code()).collect();
     let in_set: Vec<(usize, i32)> = hashes.iter().copied().enumerate().collect();
-    let refused = |error: gatk_engine::java_hash::HashOrderError| format!("{error:?}");
+    let refused = |error: gatk_engine::java_hash::HashOrderError| error.exception();
     let set_order = hash_map_order(&in_set).map_err(refused)?;
     let in_map: Vec<(usize, i32)> = set_order.iter().map(|at| (*at, hashes[*at])).collect();
     let map_order = hash_map_order(&in_map).map_err(refused)?;

@@ -14,6 +14,7 @@
 //! of a multi-allelic record at both ends. The `Event` then cuts the suffix its two alleles
 //! share, so an untrimmed biallelic `GGCT>GT` still matches the `GGC>G` a split trims to.
 
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::variant_context_utils::{
     trim_alleles, Allele as EngineAllele, Variant as EngineVariant,
 };
@@ -118,7 +119,7 @@ pub fn trim_pair(vc: &VariantContext, alternate: &Allele) -> Result<(i64, Allele
         genotypes: Vec::new(),
         attributes: Vec::new(),
     };
-    let trimmed = trim_alleles(&pair, true, true).map_err(|error| format!("{error:?}"))?;
+    let trimmed = trim_alleles(&pair, true, true).map_err(|error| error.exception())?;
     let cut = |index: usize, original: &Allele| {
         if original.is_symbolic() || trimmed.alleles[index].bases == pair.alleles[index].bases {
             Ok(original.clone())

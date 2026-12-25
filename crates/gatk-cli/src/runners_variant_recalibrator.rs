@@ -1124,7 +1124,7 @@ fn recal_file(
         }
         encoder
             .encode_into(&record, &mut out)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(super::encode_refusal)?;
         out.push('\n');
     }
     Ok(out)

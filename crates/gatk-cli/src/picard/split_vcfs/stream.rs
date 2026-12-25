@@ -121,6 +121,8 @@ fn run(parser: &Parser, input: &str, outputs: [&str; 2], create_index: bool) -> 
 /// The input's text, a line-aligned piece at a time.
 struct Lines {
     source: Source,
+    /// The file's length.
+    length: u64,
     buffer: Vec<u8>,
     ended: bool,
 }
@@ -142,16 +144,19 @@ impl Lines {
             .read_to_end(&mut first)
             .ok()?;
         let compressed = first.starts_with(&[0x1f, 0x8b]);
-        if compressed && !htsjdk_bgzf::read::is_valid_block_header(&first) {
+        let named = crate::runners::has_block_compressed_extension(path);
+        if (compressed || named) && !htsjdk_bgzf::read::is_valid_block_header(&first) {
             return None;
         }
         let file = File::open(path).ok()?;
+        let length = file.metadata().ok()?.len();
         Some(Lines {
             source: if compressed {
                 Source::Block(Box::new(BgzfReader::new(file)))
             } else {
                 Source::Plain(file)
             },
+            length,
             buffer: Vec::new(),
             ended: false,
         })
@@ -172,6 +177,10 @@ impl Lines {
                 let read = data.len();
                 self.buffer.extend_from_slice(data);
                 std::io::BufRead::consume(reader, read);
+                // It takes a piece of a block for the end of the file.
+                if read == 0 && reader.position() < self.length {
+                    return None;
+                }
                 Some(read > 0)
             }
         }

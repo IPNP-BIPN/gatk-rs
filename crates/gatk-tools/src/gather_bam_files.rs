@@ -93,7 +93,7 @@ pub fn unroll(entries: &[String]) -> Vec<String> {
 
 /// `doWork()`'s fast path: the concatenated BAM, first header kept and every other dropped.
 pub fn gather(inputs: &[&[u8]]) -> Result<Vec<u8>, GatherError> {
-    block_copy_gather(inputs).map_err(|error| GatherError::Unreadable(format!("{error:?}")))
+    block_copy_gather(inputs).map_err(|_| GatherError::Unreadable("a damaged BAM".to_string()))
 }
 
 /// The `.md5` the tool writes beside the output when `CREATE_MD5_FILE` is set: the digest as

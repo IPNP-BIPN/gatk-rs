@@ -17,17 +17,16 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use gatk_engine::fasta_index::{self, fill, truncated, Entry};
+use gatk_engine::igzip_refusal::walk;
+use gatk_engine::java_exception::JavaException;
 use htsjdk_bgzf::{BgzfError, BgzfReader};
 
-use crate::igzip_refusal::walk;
 use crate::main_entry::{Failure, Thrown, PORT_LIMITATION};
 use crate::sv_bci::{refused, BciError};
 
 const SAM_EXCEPTION: &str = "htsjdk.samtools.SAMException";
 const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
-
-/// `Defaults.NON_ZERO_BUFFER_SIZE`.
-const BUFFER_SIZE: i64 = 131_072;
 
 fn sam<T>(message: impl Into<String>) -> Result<T, Thrown> {
     Err(Thrown::non_user(SAM_EXCEPTION, message))
@@ -35,14 +34,6 @@ fn sam<T>(message: impl Into<String>) -> Result<T, Thrown> {
 
 fn limitation(what: String) -> Thrown {
     Thrown::non_user(PORT_LIMITATION, what)
-}
-
-struct Entry {
-    contig: String,
-    size: i64,
-    location: i64,
-    bases_per_line: i64,
-    bytes_per_line: i64,
 }
 
 /// The blocks a `.gzi` names, each by its compressed and its uncompressed offset.
@@ -88,21 +79,19 @@ impl ReferenceSequences {
         if !fai.exists() {
             return Ok(sequences);
         }
-        let mut header = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(18).read_to_end(&mut header))
-            .map_err(unreadable)?;
-        let blocks = sequences.is_gz() && htsjdk_bgzf::read::is_valid_block_header(&header);
+        let blocks = fasta_index::is_block_compressed(path).map_err(unreadable)?;
         if blocks && !gzi.exists() {
             return Ok(sequences);
         }
         let text = std::fs::read(&fai).map_err(unreadable)?;
-        let entries = parse_index(&String::from_utf8_lossy(&text))?;
+        let entries = fasta_index::parse(&String::from_utf8_lossy(&text))?;
         let blocks = match blocks {
             true => Some(parse_gzi(&std::fs::read(&gzi).map_err(unreadable)?, path)?),
             false => None,
         };
-        sequences.check_dictionary(&entries)?;
+        if let Some(dictionary) = &sequences.dictionary {
+            fasta_index::check_dictionary(dictionary, &entries, &sequences.source)?;
+        }
         sequences.index = Some((entries, blocks));
         Ok(sequences)
     }
@@ -110,31 +99,6 @@ impl ReferenceSequences {
     /// Of the extensions a reference may have, `.gz` is the one that says it is compressed.
     fn is_gz(&self) -> bool {
         self.path.to_string_lossy().ends_with(".gz")
-    }
-
-    /// `sanityCheckDictionaryAgainstIndex`.
-    fn check_dictionary(&self, entries: &[Entry]) -> Result<(), Thrown> {
-        let Some(dictionary) = &self.dictionary else {
-            return Ok(());
-        };
-        if dictionary.len() != entries.len() {
-            return sam("Sequence dictionary and index contain different numbers of contigs");
-        }
-        for ((name, length), entry) in dictionary.iter().zip(entries) {
-            if *name != entry.contig {
-                return sam(format!(
-                    "Mismatch between sequence dictionary fasta index for {}, sequence '{name}' != \
-                     '{}'.",
-                    self.source, entry.contig
-                ));
-            }
-            if *length != entry.size {
-                return sam(format!(
-                    "Index length does not match dictionary length for contig: {name}"
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Hand `each` the bases of every sequence, in runs, with the sequence's place in the file.
@@ -213,7 +177,15 @@ impl ReferenceSequences {
                 })?;
                 Ok(if n == 0 { -1 } else { n as i64 })
             };
-            whole_sequence(entry, &mut read, &mut |bases| each(at, bases))?;
+            let mut read = |into: &mut [u8], position: i64| {
+                read(into, position).map_err(|thrown| JavaException {
+                    class: thrown.exception,
+                    message: thrown.message,
+                })
+            };
+            fasta_index::subsequence(entry, 1, entry.size, &mut read, &mut |bases| {
+                each(at, bases)
+            })?;
             check_interval(&entry.contig, entry.size)?;
             names.push(entry.contig.clone());
         }
@@ -335,13 +307,6 @@ pub fn kept(names: &[String]) -> Vec<usize> {
         .collect()
 }
 
-/// `SAMSequenceRecord.truncateSequenceName`.
-fn truncated(name: &str) -> &str {
-    name.split([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
-        .next()
-        .unwrap_or_default()
-}
-
 /// `new SimpleInterval(name, 1, length)`.
 fn check_interval(name: &str, length: i64) -> Result<(), Thrown> {
     if length < 1 {
@@ -403,72 +368,6 @@ fn damage(mut file: File, pointer: u64, wanted: usize) -> Result<(), Thrown> {
         wanted = wanted.saturating_sub(declared);
     }
     Ok(())
-}
-
-/// As much of `into` as the file still has.
-fn fill(file: &mut File, into: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < into.len() {
-        match file.read(&mut into[n..])? {
-            0 => break,
-            more => n += more,
-        }
-    }
-    Ok(n)
-}
-
-/// `FastaSequenceIndex.parseIndexFile`.
-fn parse_index(text: &str) -> Result<Vec<Entry>, Thrown> {
-    let line_of = regex::Regex::new(r"(.+)\t+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)")
-        .expect("the pattern is sound");
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    let mut rest = text;
-    while !rest.trim().is_empty() {
-        let whole = rest.len();
-        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
-        rest = after;
-        let ended = line.len() < whole;
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let Some(columns) = line_of.captures(line) else {
-            return sam(format!("Found invalid line in index file:{line}"));
-        };
-        // `Scanner.nextLine`, past the columns, with nothing left.
-        if !ended
-            && columns
-                .get(0)
-                .is_some_and(|found| found.end() == line.len())
-        {
-            return Err(Thrown::non_user(
-                "java.util.NoSuchElementException",
-                "No line found",
-            ));
-        }
-        let number = |at: usize, most: i64| {
-            let text = &columns[at];
-            text.parse().ok().filter(|n| *n <= most).ok_or_else(|| {
-                Thrown::non_user(
-                    "java.lang.NumberFormatException",
-                    format!("For input string: \"{text}\""),
-                )
-            })
-        };
-        let entry = Entry {
-            contig: truncated(&columns[1]).to_string(),
-            size: number(2, i64::MAX)?,
-            location: number(3, i64::MAX)?,
-            bases_per_line: number(4, i64::from(i32::MAX))?,
-            bytes_per_line: number(5, i64::from(i32::MAX))?,
-        };
-        if !seen.insert(entry.contig.clone()) {
-            return sam(format!(
-                "Contig '{}' already exists in fasta index.",
-                entry.contig
-            ));
-        }
-        entries.push(entry);
-    }
-    Ok(entries)
 }
 
 /// `GZIIndex.loadIndex`, whose `IOException` the FASTA's reader wraps.
@@ -537,68 +436,6 @@ fn virtual_offset(blocks: &[(i64, i64)], position: i64) -> Result<u64, Thrown> {
         return refusal(format!("blockAddress {block} too large."));
     }
     Ok((block as u64) << 16 | offset as u64)
-}
-
-/// Fills a buffer from an offset and says how much it filled.
-type ReadAt<'a> = dyn FnMut(&mut [u8], i64) -> Result<i64, Thrown> + 'a;
-
-/// `getSubsequenceAt(contig, 1, size)`, whose `ByteBuffer` is `buffer`, `position` and `limit`.
-fn whole_sequence(
-    entry: &Entry,
-    read: &mut ReadAt<'_>,
-    each: &mut dyn FnMut(&[u8]),
-) -> Result<(), Thrown> {
-    let (length, bases, bytes) = (entry.size, entry.bases_per_line, entry.bytes_per_line);
-    if bases == 0 || (bytes == 0 && length > 0) {
-        return Err(Thrown::non_user(
-            "java.lang.ArithmeticException",
-            "/ by zero",
-        ));
-    }
-    if length > i64::from(i32::MAX) {
-        return Err(limitation(format!(
-            "a .fai whose line for {} has these sizes is not ported",
-            entry.contig
-        )));
-    }
-    let terminator = bytes - bases;
-    let mut buffer = vec![0u8; BUFFER_SIZE.min((length / bases + 2) * bytes) as usize];
-    let capacity = buffer.len() as i64;
-    let (mut limit, mut offset, mut done) = (capacity, 0i64, 0i64);
-    while done < length {
-        offset += (offset % bytes - bases + 1).max(0);
-        offset += read(&mut buffer[..limit as usize], entry.location + offset)?;
-        // Flipped, the buffer is limited by what is wanted of it, not by what was read.
-        let mut position = 0;
-        limit = capacity.min((bases - done % bases).min(length - done));
-        while position < limit {
-            if limit - position > length - done {
-                return Err(Thrown {
-                    failure: Failure::Other,
-                    exception: "java.nio.BufferOverflowException",
-                    message: None,
-                });
-            }
-            each(&buffer[position as usize..limit as usize]);
-            done += limit - position;
-            position = limit;
-            // A line whose bases are more than its bytes moves the buffer back.
-            let refused = |what: &str, place: i64| {
-                let message = format!("new{what} < 0: ({place} < 0)");
-                Err(Thrown::non_user(ILLEGAL_ARGUMENT, message))
-            };
-            limit = capacity.min(position + bases.min(length - done) + terminator);
-            if limit < 0 {
-                return refused("Limit", limit);
-            }
-            position = capacity.min(position.min(limit) + terminator);
-            if position < 0 {
-                return refused("Position", position);
-            }
-        }
-        limit = position;
-    }
-    Ok(())
 }
 
 /// `GZIPInputStream`: member after member, up to what is no member.

@@ -25,6 +25,7 @@
 
 use crate::pileup_based_alleles::EventKey;
 use gatk_engine::assembly_result_set::AssemblyResultSet;
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::cigar_builder::CigarBuilder;
 use gatk_engine::cigar_utils::calculate_cigar;
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, Event};
@@ -55,6 +56,12 @@ pub struct PdArguments {
 }
 
 type Failure = String;
+
+/// A list of events as Java prints one.
+fn event_list(events: &[Event]) -> String {
+    let events: Vec<String> = events.iter().map(Event::java_string).collect();
+    format!("[{}]", events.join(", "))
+}
 
 fn illegal_state(message: String) -> Failure {
     format!("java.lang.IllegalStateException: {message}")
@@ -254,7 +261,7 @@ fn actual_start(event: &Event) -> i32 {
 }
 
 fn make_cigar(builder: &mut CigarBuilder) -> Result<Cigar, Failure> {
-    builder.make(false).map_err(|e| format!("{e:?}"))
+    builder.make(false).map_err(|e| e.exception())
 }
 
 fn add(builder: &mut CigarBuilder, length: i32, op: Op) -> Result<(), Failure> {
@@ -263,7 +270,7 @@ fn add(builder: &mut CigarBuilder, length: i32, op: Op) -> Result<(), Failure> {
             length: length as u32,
             op,
         })
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| e.exception())
 }
 
 fn reference_start(reference: &Haplotype) -> Result<i32, Failure> {
@@ -300,7 +307,9 @@ pub fn construct_haplotype_from_events(
             && event.end() <= location.end)
         {
             return Err(illegal_state(format!(
-                "Provided Variant Context{event:?}doesn't overlap haplotype"
+                "Provided Variant Context{}doesn't overlap haplotype {}",
+                event.java_string(),
+                String::from_utf8_lossy(&reference.bases())
             )));
         }
     }
@@ -311,7 +320,8 @@ pub fn construct_haplotype_from_events(
     for pair in events.windows(2) {
         if pair[0].end() >= actual_start(&pair[1]) {
             return Err(illegal_state(format!(
-                "PD event list: {events:?} is out of order."
+                "PD event list: {} is out of order.",
+                event_list(events)
             )));
         }
     }
@@ -339,11 +349,11 @@ pub fn construct_haplotype_from_events(
     let index = (last - ref_start) as usize;
     out.extend_from_slice(&ref_bases[index..]);
     add(&mut cigar, (ref_bases.len() - index) as i32, Op::M)?;
-    let mut result = Haplotype::non_reference(&out).map_err(|e| format!("{e:?}"))?;
+    let mut result = Haplotype::non_reference(&out).map_err(|e| e.exception())?;
     result.set_genome_location(location.clone());
     result
         .set_cigar(&make_cigar(&mut cigar)?)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.exception())?;
     if set_event_map {
         let mut one = vec![result];
         build_event_maps_for_haplotypes(&mut one, &ref_bases, &location, 0)
@@ -379,9 +389,9 @@ fn equivalent_events(
         sw,
         SwOverhangStrategy::Indel,
     )
-    .map_err(|e| format!("{e:?}"))?
+    .map_err(|e| e.exception())?
     .ok_or_else(|| "java.lang.NullPointerException".to_string())?;
-    realigned.set_cigar(&cigar).map_err(|e| format!("{e:?}"))?;
+    realigned.set_cigar(&cigar).map_err(|e| e.exception())?;
     let location = reference
         .genome_location()
         .cloned()
@@ -489,7 +499,8 @@ impl EventGroup {
         for mutex in &overlapping {
             if !mutex.iter().all(|e| index(e).is_some()) {
                 return Err(illegal_state(format!(
-                    "Mutex group {mutex:?} only partially overlaps event group"
+                    "Mutex group {} only partially overlaps event group",
+                    event_list(mutex)
                 )));
             }
         }
@@ -733,7 +744,9 @@ fn new_pd_haplotype(
         }
         if before < 0 {
             return Err(illegal_state(format!(
-                "Event {event:?} is out of order in PD event list: {constituent:?}."
+                "Event {} is out of order in PD event list: {}.",
+                event.java_string(),
+                event_list(constituent)
             )));
         }
         let reference_allele = event.ref_allele();
@@ -800,7 +813,7 @@ fn new_pd_haplotype(
     add(&mut cigar, (ref_bases.len() - index) as i32, Op::M)?;
     let made = make_cigar(&mut cigar)?;
 
-    let mut haplotype = Haplotype::non_reference(&out).map_err(|e| format!("{e:?}"))?;
+    let mut haplotype = Haplotype::non_reference(&out).map_err(|e| e.exception())?;
     let location = reference
         .genome_location()
         .cloned()
@@ -811,7 +824,7 @@ fn new_pd_haplotype(
                 .to_string(),
         );
     }
-    haplotype.set_cigar(&made).map_err(|e| format!("{e:?}"))?;
+    haplotype.set_cigar(&made).map_err(|e| e.exception())?;
     haplotype.set_genome_location(location.clone());
     haplotype.set_alignment_start_hap_wrt_ref(reference.alignment_start_hap_wrt_ref());
     let start = locus_events
@@ -886,7 +899,7 @@ pub fn generate_pd_haplotypes(
         .clone();
     let debug = arguments.debug;
     let ref_start = reference_start(&reference)?;
-    let assembled = set.variation_events(0).map_err(|e| format!("{e:?}"))?;
+    let assembled = set.variation_events(0).map_err(|e| e.exception())?;
     // `removeBadPileupEventsMessage`.
     if debug {
         let removed: Vec<String> = assembled
@@ -1105,7 +1118,7 @@ pub fn generate_pd_haplotypes(
     let count = output.len();
     output.sort_by_key(|h| h.bases());
     set.replace_all_haplotypes(&output)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.exception())?;
     print(debug, || {
         format!(
             "Constructed Haps for Branch{}",

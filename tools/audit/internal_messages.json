@@ -1,0 +1,88 @@
+{
+ "crates/gatk-corpus/src/lib.rs": {
+  "binning_content": {
+   "count": 2,
+   "why": "gatk-corpus is the tests' own library, in no binary: this text is a digest two indexes are compared by."
+  },
+  "sbi_content": {
+   "count": 1,
+   "why": "gatk-corpus is the tests' own library, in no binary: this text is a digest two indexes are compared by."
+  }
+ },
+ "crates/gatk-engine/src/bqsr_transformer.rs": {
+  "read_group_attribute": {
+   "count": 1,
+   "why": "The read's group has been found in the header by a text RG before this is asked, so its RG is one."
+  }
+ },
+ "crates/gatk-engine/src/gpu/cuda.rs": {
+  "build": {
+   "count": 1,
+   "why": "The driver's own answer, on the standard error of a build for a device; the run goes on on the CPU."
+  },
+  "with_context": {
+   "count": 1,
+   "why": "The driver's own answer, on the standard error of a build for a device; the run goes on on the CPU."
+  }
+ },
+ "crates/gatk-engine/src/gpu/metal.rs": {
+  "run": {
+   "count": 1,
+   "why": "The driver's own answer, on the standard error of a build for a device; the run goes on on the CPU."
+  }
+ },
+ "crates/gatk-engine/src/jexl.rs": {
+  "thrown_by_the_parser": {
+   "count": 1,
+   "why": "createExpression only parses: it answers Parse, or Unsupported, which its callers refuse by name before they ask for this."
+  }
+ },
+ "crates/gatk-native/src/bwa.rs": {
+  "record_line": {
+   "count": 1,
+   "why": "The records are the ones bwa-mem3 has just made, whose tags are of the type bwa gives them."
+  }
+ },
+ "crates/gatk-native/src/compression.rs": {
+  "inflate": {
+   "count": 1,
+   "why": "Handed to the Java side of gatk-native, which throws its own exception and gives this as the detail."
+  }
+ },
+ "crates/gatk-tools/src/condense_depth_evidence.rs": {
+  "read": {
+   "count": 1,
+   "why": "The golden tests read their files through this; the tools go through sv_evidence_text, which has GATK's words."
+  }
+ },
+ "crates/gatk-tools/src/gene_expression_evaluation.rs": {
+  "new": {
+   "count": 1,
+   "why": "The Java constant's own name: FeatureLabelType's variants are spelled as in GATK, but for the case."
+  }
+ },
+ "crates/gatk-tools/src/genomicsdb.rs": {
+  "encode_site": {
+   "count": 2,
+   "why": "A VCF's text gives a string, a list of strings or nothing for a field that is no flag, and those are all taken above."
+  }
+ },
+ "crates/gatk-tools/src/genomicsdb_query.rs": {
+  "new": {
+   "count": 1,
+   "why": "The port's own refusal, which names the combine operation by its GenomicsDB name."
+  }
+ },
+ "crates/gatk-tools/src/javascript_variant_filter.rs": {
+  "number_text": {
+   "count": 1,
+   "why": "A number the script's side reads back with Number(), not a message: Rust writes a double so that it reads back the same."
+  }
+ },
+ "crates/gatk-tools/src/reference_confidence_model.rs": {
+  "malformed": {
+   "count": 1,
+   "why": "The activity traversal walks the same reads through the same machine first, and refuses one that starts or ends with a deletion in GATK's words."
+  }
+ }
+}

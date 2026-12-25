@@ -49,6 +49,7 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::clipping::{self, ClipError};
 use crate::interval::SimpleInterval;
+use crate::java_exception::throw;
 use crate::priority_queue;
 use crate::read;
 use crate::read_utils;
@@ -67,6 +68,8 @@ pub struct OverhangArguments {
     pub do_not_fix_overhangs: bool,
     /// `--process-secondary-alignments`.
     pub process_secondary_reads: bool,
+    /// The reads' contigs that the dictionary of the manager's `GenomeLocParser` does not name.
+    pub unknown_contigs: Vec<String>,
 }
 
 impl Default for OverhangArguments {
@@ -77,6 +80,7 @@ impl Default for OverhangArguments {
             max_bases_in_overhang: 40,
             do_not_fix_overhangs: false,
             process_secondary_reads: false,
+            unknown_contigs: Vec::new(),
         }
     }
 }
@@ -132,10 +136,22 @@ pub struct Splice {
 /// `setRead`'s location: only when the read is mapped **and** its soft start is strictly before its
 /// soft end, so a read consuming no reference is left without one. It may begin before the contig
 /// does: `createGenomeLoc` does not ask for a place on the reference.
-fn unclipped(record: &BamRecord, header: &SamHeader) -> Option<(i32, i32)> {
+fn unclipped(record: &BamRecord, header: &SamHeader, unknown: &[String]) -> Option<(i32, i32)> {
     let (start, end) = (read_utils::soft_start(record), read_utils::soft_end(record));
-    (!read::is_unmapped(record) && start < end && contig_of(record, header).is_some())
-        .then_some((start, end))
+    if read::is_unmapped(record) || start >= end {
+        return None;
+    }
+    let contig = contig_of(record, header)?;
+    if unknown.iter().any(|name| name == contig) {
+        throw(
+            "org.broadinstitute.hellbender.exceptions.UserException$MalformedGenomeLoc",
+            format!(
+                "Badly formed genome unclippedLoc: Contig {contig} given as location, but this \
+                 contig isn't present in the Fasta sequence dictionary"
+            ),
+        )
+    }
+    Some((start, end))
 }
 
 /// A family of pieces: its `OverhangFixingManager.SplitRead`s.
@@ -160,9 +176,9 @@ struct Span {
 
 impl Family {
     /// `new SplitRead(read)` for each read.
-    fn new(reads: Vec<BamRecord>, header: &SamHeader) -> Family {
+    fn new(reads: Vec<BamRecord>, header: &SamHeader, unknown: &[String]) -> Family {
         let span = |read| Span {
-            ends: unclipped(read, header),
+            ends: unclipped(read, header, unknown),
             at: 0,
         };
         Family {
@@ -195,7 +211,7 @@ impl Family {
             last,
         )
         .map_err(OverhangError::Clip)?;
-        self.spans[member].ends = unclipped(read, header);
+        self.spans[member].ends = unclipped(read, header, &arguments.unknown_contigs);
         Ok(true)
     }
 }
@@ -499,7 +515,7 @@ impl OverhangFixingManager {
             self.write_reads(target)?;
         }
 
-        let mut family = Family::new(group, &self.header);
+        let mut family = Family::new(group, &self.header, &self.arguments.unknown_contigs);
         for member in 0..family.reads.len() {
             let on_contig = self.splices.first().is_some_and(|first| {
                 contig_of(&family.reads[member], &self.header) == Some(first.loc.contig.as_str())
@@ -859,7 +875,7 @@ mod tests {
                     ..BamRecord::default()
                 }
             };
-            waiting.push(Family::new(vec![read(), read()], &header));
+            waiting.push(Family::new(vec![read(), read()], &header, &[]));
             if below(4) > 0 && waiting.reads > 60 {
                 waiting.pop();
             }

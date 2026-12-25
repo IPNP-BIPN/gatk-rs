@@ -111,18 +111,6 @@ Cromwell's local backend, with the port's image and with GATK 4.7.0.0's, and com
 Each line is a `gatk_rs::PortLimitation`, exit status 3. [known-limits.md](known-limits.md) has
 the full list with counts.
 
-**Found by running WARP's arguments.** These were found on NA12878 chr20 slices, and they reach
-the Broad's own WDLs:
-
-| tool | what fails | in which WDL |
-|---|---|---|
-| any tool, `-L file.vcf.gz` | a bgzipped VCF given as an interval file is reported missing (`IntervalFileMissing`, exit 2). A plain `.vcf` works | Mutect2 (`GetPileupSummaries -L variants_for_contamination`) |
-| BaseRecalibrator, `--known-sites x.vcf.gz` | a compressed known-sites file is reported as `Cannot read non-existent file` (exit 2). A plain `.vcf` works | BQSR (Mills is `.vcf.gz`) |
-| HaplotypeCaller, `--read-filter OverclippedReadFilter` | some read filters are not carried | exomes and some WGS variants |
-| GatherVcfsCloud, `--gather-type BLOCK` | block gathering, which copies the inputs' compressed blocks | JointGenotyping |
-
-The first two are bugs, reported for fixing; they are listed here until they are fixed.
-
 **Read and variant callers (HaplotypeCaller, HaplotypeCallerSpark, RampedHaplotypeCaller, Mutect2).**
 - An argument outside the set the port carries is refused by name ("`--x` is a HaplotypeCaller
   argument this port does not carry yet").
@@ -152,10 +140,18 @@ refuses them.
   where it holds a map, `if`, `for`, `while`, `new`, or a literal only a BigInteger or a BigDecimal
   holds (`1h`, `1.5b`), or calls a method of `vc`, `g` or an allele that the port lacks.
 
-**Formats.**
-- BCF in VcfFormatConverter, FilterVcf and SplitVcfs.
-- CRAM in Picard-origin and Spark tools.
-- HDF5 read counts and panels of normals.
+**Damaged files.** GATK reads some of them as shorter ones and exits 0; the port refuses.
+- A BAM or a block-compressed VCF with an end-of-file block in its middle, as `cat a.bam b.bam` makes.
+- A `.vcf.gz` without its index that is damaged where a block begins.
+- A `.tbi` or a `.crai` that is cut or altered.
+- A VCF edited after it was indexed (HaplotypeCaller, Mutect2, FastaAlternateReferenceMaker,
+  GenomicsDBImport, GroundTruthScorer).
+
+**Spark tools over several partitions.**
+- The callers' debug files (`--graph-output`, `--debug-assembly-region-state` and the like): GATK's
+  tasks write over each other. In one partition the port writes them.
+- ReadsPipelineSpark `-ERC GVCF` or `--shuffle`, and a SAM or CRAM read in several partitions where
+  they show in the output.
 
 **Plots, scripts and Python.**
 - `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` draw with R, ggplot2 and
@@ -163,12 +159,9 @@ refuses them.
   a warning (docs/plots.md).
 - CompareReferences `--base-comparison FULL_ALIGNMENT` runs MUMmer 4 from the `PATH`, which the image
   does not have, where GATK unpacks its own.
-- FilterVcf's JavaScript needs Nashorn.
 - The Python-backed tools (the gCNV tools, CNNScoreVariants and others) need their Python
   environment, which the image does not carry.
 
 **Other.**
-- DepthOfCoverage: the TABLE format, `--partition-type` beyond sample, gene coverage, and
-  `--include-deletions`.
-- `-L unmapped`.
+- IndexFeatureFile on an interval_list, a `.table`, a GFF3, a `.refseq` or a `.seg`.
 - A Spark cluster master.

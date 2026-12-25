@@ -40,6 +40,7 @@
 //! mapped, and alignment agrees with the header. Six of the seven are what `WellformedReadFilter`
 //! itself is made of, listed separately.
 
+use gatk_engine::context::ReferenceContext;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_exception::{at, throw};
 use gatk_engine::read::set_base_qualities;
@@ -90,6 +91,16 @@ fn interval_of(read: &BamRecord, header: &SamHeader) -> SimpleInterval {
             format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
         )
     })
+}
+
+/// `referenceContext.getBases(interval)`, which the contig's end cuts short.
+fn bases_under(
+    reference: &mut gatk_engine::reference::ReferenceFileSource,
+    interval: SimpleInterval,
+) -> Vec<u8> {
+    ReferenceContext::with_window(reference, Some(interval.clone()), None)
+        .and_then(|context| context.bases_of(reference, &interval))
+        .unwrap_or_else(|error| error.thrown().throw())
 }
 
 /// `anonymizeRead(read, referenceContext)`.
@@ -251,17 +262,9 @@ pub fn read_anonymizer_with(
         filter,
     )?;
     let mut anonymised = Vec::with_capacity(applied.len());
-    for mut entry in applied {
-        interval_of(&entry.read, source.header());
-        let bases = entry
-            .context
-            .bases(reference)
-            .map_err(|error| match error {
-                gatk_engine::context::ContextError::Reference(
-                    gatk_engine::reference::ReferenceError::UnknownContig(contig),
-                ) => ReadsError::ContigNotInDictionary(contig),
-                other => ReadsError::Malformed(format!("{other:?}")),
-            })?;
+    for entry in applied {
+        let interval = interval_of(&entry.read, source.header());
+        let bases = bases_under(reference, interval);
         anonymised.push(anonymize_read(entry.read, &bases, arguments));
     }
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
@@ -294,18 +297,7 @@ pub fn read_anonymizer_to(
     let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?;
     let anonymised = traversed.map(|record| {
         let read = record?;
-        // `traverse_with_reference`'s windowless context: the read's own span.
-        let interval = Some(interval_of(&read, source_header));
-        let context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
-            .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
-        let bases = context
-            .bases_ahead(reference)
-            .map_err(|error| match error {
-                gatk_engine::context::ContextError::Reference(
-                    gatk_engine::reference::ReferenceError::UnknownContig(contig),
-                ) => ReadsError::ContigNotInDictionary(contig),
-                other => ReadsError::Malformed(format!("{other:?}")),
-            })?;
+        let bases = bases_under(reference, interval_of(&read, source_header));
         Ok(anonymize_read(read, &bases, arguments))
     });
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);

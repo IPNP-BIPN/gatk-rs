@@ -35,6 +35,7 @@ use gatk_engine::allele_mapping::{
     create_allele_mapper, make_merged_variant_context, replace_span_dels,
     variants_from_active_haplotypes,
 };
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::dragen_genotypes::{indel_prior, DragenGenotypesModel, DragenSample};
 use gatk_engine::dragstr::{DragstrParams, DragstrReferenceAnalyzer};
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, event_start_positions};
@@ -42,6 +43,7 @@ use gatk_engine::genotype_index::genotype_count;
 use gatk_engine::genotype_likelihood_calculator::{compute_log10_genotype_likelihoods, gls_to_pls};
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::java_exception::PORT_FAILURE;
 use gatk_engine::read_utils;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
@@ -65,7 +67,7 @@ pub struct HcGenotypingArguments {
     /// `--disable-spanning-event-genotyping`.
     pub disable_spanning_event_genotyping: bool,
     /// `--max-genotype-count`.
-    pub max_genotype_count: usize,
+    pub max_genotype_count: i32,
     /// The maximum MNP distance the event maps are built with.
     pub max_mnp_distance: i32,
     /// `doPhysicalPhasing`, which the tool sets from `--do-not-run-physical-phasing`. Off here
@@ -297,6 +299,13 @@ impl Default for HcGenotypingArguments {
     }
 }
 
+/// `SimpleInterval.expandWithinContig` of a negative margin.
+pub(crate) const NEGATIVE_MARGIN: &str = "java.lang.IllegalArgumentException: padding must be >= 0";
+
+/// `removeExcessAltAllelesFromVC` of no allele at all.
+const NO_REFERENCE_KEPT: &str =
+    "java.lang.IllegalArgumentException: alleles to keep doesn't contain reference allele!";
+
 /// `assignGenotypeLikelihoods`, without annotations or phasing: the calls, in event-start order.
 #[allow(clippy::too_many_arguments)]
 pub fn assign_genotype_likelihoods(
@@ -389,13 +398,16 @@ pub fn assign_genotype_likelihoods_full(
     given: &[gatk_engine::event_map::Event],
     mut bamout: Option<&mut BamoutTags>,
 ) -> Result<Vec<VariantContext>, EngineError> {
-    let refused = |message: String| EngineError::Runtime {
-        class: "IllegalArgumentException".to_string(),
-        message,
+    let refused = |text: String| {
+        let (class, message) = class_and_message(&text).expect("class: message");
+        EngineError::Runtime {
+            class: class.to_string(),
+            message: message.to_string(),
+        }
     };
     build_event_maps_for_haplotypes(haplotypes, reference, ref_loc, arguments.max_mnp_distance)
-        .map_err(|e| refused(e.message()))?;
-    let starts = event_start_positions(haplotypes).map_err(|e| refused(e.message()))?;
+        .map_err(|e| refused(e.exception()))?;
+    let starts = event_start_positions(haplotypes).map_err(|e| refused(e.exception()))?;
     // `constructDragstrReferenceSTRAnalyzerIfNecessary`: only with DRAGstr's priors in use and an
     // indel among the haplotypes' events.
     let dragstrs = match &arguments.dragstr {
@@ -461,20 +473,30 @@ pub fn assign_genotype_likelihoods_full(
             continue;
         }
         let events = variants_from_active_haplotypes(loc, haplotypes, spanning)
-            .map_err(|e| refused(format!("{e:?}")))?;
+            .map_err(|e| refused(e.exception()))?;
         let ref_base = Allele::create(&reference[(loc - ref_loc.start) as usize..][..1], true)
-            .map_err(|e| refused(e.to_string()))?;
+            .map_err(|e| refused(e.exception()))?;
         let replaced = replace_span_dels(events, &ref_base, loc);
         let collapsed = replaced.iter().any(|c| c.collapsed);
         let Some(mut merged) =
-            make_merged_variant_context(&replaced).map_err(|e| refused(format!("{e:?}")))?
+            make_merged_variant_context(&replaced).map_err(|e| refused(e.exception()))?
         else {
             continue;
         };
         let mut merged_allele_count = merged.alleles.len();
         let mut mapper = create_allele_mapper(&merged, loc, haplotypes, spanning)
-            .map_err(|e| refused(format!("{e:?}")))?;
-        // `removeAltAllelesIfTooManyGenotypes`.
+            .map_err(|e| refused(e.exception()))?;
+        // `removeAltAllelesIfTooManyGenotypes`, whose search ends in a binomial of -1 when no
+        // count is allowed.
+        if arguments.max_genotype_count <= 0 && ploidy > 1 {
+            let error = jmath::combinatorics::CombinatoricsError::Negative { n: -1 };
+            return Err(refused(error.exception()));
+        }
+        // A haploid sample has a genotype per allele, so the limit is the count, and none leaves
+        // the reference out too.
+        if arguments.max_genotype_count <= 0 {
+            return Err(refused(NO_REFERENCE_KEPT.to_string()));
+        }
         let most = max_acceptable_allele_count(ploidy, arguments.max_genotype_count);
         if mapper.len() > most {
             keep_best_scored(&mut mapper, haplotypes, most);
@@ -491,11 +513,14 @@ pub fn assign_genotype_likelihoods_full(
                 )
             })
             .collect();
+        if arguments.informative_read_overlap_margin < 0 {
+            return Err(refused(NEGATIVE_MARGIN.to_string()));
+        }
         let overlap = SimpleInterval::new(&merged.contig, merged.start, merged.end)
             .and_then(|span| {
                 span.expand_within_contig(arguments.informative_read_overlap_margin, contig_length)
             })
-            .ok_or_else(|| refused("no overlap interval".to_string()))?;
+            .ok_or_else(|| refused(format!("{PORT_FAILURE}: no overlap interval")))?;
         let qualifies = |read: &BamRecord| {
             if dragen_model.is_some() {
                 // `softUnclippedReadOverlapsInterval`.
@@ -512,7 +537,7 @@ pub fn assign_genotype_likelihoods_full(
         };
         let mut marginal = read_likelihoods
             .marginalize_retaining(&new_to_old, qualifies)
-            .map_err(|e| refused(format!("{e:?}")))?;
+            .map_err(|e| refused(e.exception()))?;
         for reads in shared_filtered.iter_mut() {
             reads.retain(qualifies);
         }
@@ -523,7 +548,7 @@ pub fn assign_genotype_likelihoods_full(
                 .expect("the random data generator");
             marginal
                 .contamination_downsampling(|sample| contamination.fraction(sample), &mut random)
-                .map_err(|e| refused(format!("{e:?}")))?;
+                .map_err(|e| refused(e.exception()))?;
         }
         if gatk_engine::genotyper_debug::is_enabled() {
             print_event(
@@ -553,7 +578,7 @@ pub fn assign_genotype_likelihoods_full(
                     .map(|d| d.params.clone())
                     .unwrap_or_else(DragstrParams::default_params);
                 let api = indel_prior(dragstrs.as_ref(), &params, offset)
-                    .map_err(|e| refused(format!("{e:?}")))?;
+                    .map_err(|e| refused(e.exception()))?;
                 Some(DragenEvent {
                     model,
                     filtered: &shared_filtered,
@@ -585,10 +610,12 @@ pub fn assign_genotype_likelihoods_full(
                         f64::from(dragstr.het_hom_ratio),
                     ),
                     Some(strs) => {
-                        let period = strs.period(offset + 1).map_err(|e| refused(e.message))?;
+                        let period = strs
+                            .period(offset + 1)
+                            .map_err(|e| refused(e.exception()))?;
                         let repeats = strs
                             .repeat_length(offset + 1)
-                            .map_err(|e| refused(e.message))?;
+                            .map_err(|e| refused(e.exception()))?;
                         GenotypePriors::given_dragstr_params(
                             &dragstr.params,
                             period,
@@ -596,7 +623,7 @@ pub fn assign_genotype_likelihoods_full(
                             log10_snp,
                             f64::from(dragstr.het_hom_ratio),
                         )
-                        .map_err(|e| refused(format!("{e:?}")))?
+                        .map_err(|e| refused(e.exception()))?
                     }
                 }
             };
@@ -639,7 +666,7 @@ pub fn assign_genotype_likelihoods_full(
                                 read_utils::end(read),
                             )
                         })
-                        .map_err(|e| refused(format!("{e:?}")))?;
+                        .map_err(|e| refused(e.exception()))?;
                     if arguments.emit_reference_confidence {
                         fresh.add_non_reference_allele();
                     }
@@ -660,7 +687,7 @@ pub fn assign_genotype_likelihoods_full(
                     std::slice::from_ref,
                     read_likelihoods,
                 )
-                .map_err(|e| refused(format!("{e:?}")))?;
+                .map_err(|e| refused(e.exception()))?;
             }
             // `makeAnnotatedCall`: the annotations read the matrix the call was genotyped with,
             // over a reference context whose window is the padded reference.
@@ -741,13 +768,15 @@ pub fn assign_genotype_likelihoods_full(
             // `annotateVariantContextWithDragstrParametersUsed`.
             if let (Some(strs), Some(dragstr)) = (&dragstrs, &arguments.dragstr) {
                 if contains_inline_indel(&call.alleles[0], &call.alleles[1..]) {
-                    let period = strs.period(offset + 1).map_err(|e| refused(e.message))?;
+                    let period = strs
+                        .period(offset + 1)
+                        .map_err(|e| refused(e.exception()))?;
                     let repeats = strs
                         .repeat_length(offset + 1)
-                        .map_err(|e| refused(e.message))?;
+                        .map_err(|e| refused(e.exception()))?;
                     let table = |v: Result<f64, gatk_engine::dragstr::DragstrError>| {
                         v.map(|v| Value::Str(gatk_engine::java_format::format_decimals(v, 1)))
-                            .map_err(|e| refused(format!("{e:?}")))
+                            .map_err(|e| refused(e.exception()))
                     };
                     let values = vec![
                         table(dragstr.params.gop(period, repeats))?,
@@ -1145,7 +1174,8 @@ fn set_attribute(vc: &mut VariantContext, key: &str, value: Value) {
 
 /// `GenotypeIndexCalculator.computeMaxAcceptableAlleleCount(ploidy, maxGenotypeCount)`: the most
 /// alleles whose genotype count stays within the limit.
-fn max_acceptable_allele_count(ploidy: usize, max_genotype_count: usize) -> usize {
+fn max_acceptable_allele_count(ploidy: usize, max_genotype_count: i32) -> usize {
+    let max_genotype_count = max_genotype_count.max(0) as usize;
     let mut alleles = 1;
     while genotype_count(ploidy, alleles + 1).is_ok_and(|count| count <= max_genotype_count) {
         alleles += 1;

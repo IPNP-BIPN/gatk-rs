@@ -29,6 +29,7 @@
 
 use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_result_set::{AssemblyResultSet, ResultSetError};
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::cigar_utils::calculate_cigar;
 use gatk_engine::event_map::Event;
 use gatk_engine::haplotype::Haplotype;
@@ -204,7 +205,7 @@ pub fn mismatch_percentage(read: &BamRecord, contig_bases: ContigBases<'_>) -> i
                 &read.read_bases,
                 &blocks,
                 &read.cigar,
-                &bases.expect("the reference is readable"),
+                &bases,
                 start - 1,
                 read.flags & flags::READ_REVERSE_STRAND != 0,
                 false,
@@ -485,14 +486,14 @@ pub fn good_and_bad_pileup_events(
                 increment(&mut deletions, length as i32, element);
             }
         }
-        let reference = || Allele::create(&[locus.ref_base], true).map_err(|e| format!("{e:?}"));
+        let reference = || Allele::create(&[locus.ref_base], true).map_err(|e| e.exception());
         let event = |r: Allele, a: Allele| {
             Event::new(contig, locus.position, r, a).map_err(|e| e.message())
         };
         let snp_events = to_event_map(&snps, |base| {
             event(
                 reference()?,
-                Allele::create(&[base.0], false).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&[base.0], false).map_err(|e| e.exception())?,
             )
         })?;
         let insertion_events = to_event_map(&insertions, |bases| {
@@ -500,15 +501,15 @@ pub fn good_and_bad_pileup_events(
             alt.extend_from_slice(bases.as_bytes());
             event(
                 reference()?,
-                Allele::create(&alt, false).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&alt, false).map_err(|e| e.exception())?,
             )
         })?;
         let deletion_events = to_event_map(&deletions, |length| {
             let to = (locus.position + *length).min(contig_bases.length());
-            let bases = contig_bases.bases(locus.position, to)?;
+            let bases = contig_bases.bases(locus.position, to);
             event(
-                Allele::create(&bases, true).map_err(|e| format!("{e:?}"))?,
-                Allele::create(&[locus.ref_base], false).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&bases, true).map_err(|e| e.exception())?,
+                Allele::create(&[locus.ref_base], false).map_err(|e| e.exception())?,
             )
         })?;
         for map in [&snp_events, &insertion_events, &deletion_events] {
@@ -653,7 +654,7 @@ pub fn inject_pileup_events(
     if good.is_empty() {
         return Ok(());
     }
-    let error = |e: ResultSetError| format!("{e:?}");
+    let error = |e: ResultSetError| e.exception();
     let reference = assembly
         .reference_haplotype()
         .cloned()
@@ -766,7 +767,7 @@ pub(crate) fn make_haplotype_with_inserted_event(
     let Some(bases) = insert_allele(base, event)? else {
         return Ok(None);
     };
-    let mut inserted = Haplotype::non_reference(&bases).map_err(|e| format!("{e:?}"))?;
+    let mut inserted = Haplotype::non_reference(&bases).map_err(|e| e.exception())?;
     let cigar = calculate_cigar(
         &reference.bases(),
         &bases,
@@ -774,9 +775,9 @@ pub(crate) fn make_haplotype_with_inserted_event(
         haplotype_to_reference_sw,
         SwOverhangStrategy::Indel,
     )
-    .map_err(|e| format!("{e:?}"))?
+    .map_err(|e| e.exception())?
     .ok_or_else(|| "java.lang.NullPointerException".to_string())?;
-    inserted.set_cigar(&cigar).map_err(|e| format!("{e:?}"))?;
+    inserted.set_cigar(&cigar).map_err(|e| e.exception())?;
     if let Some(location) = reference.genome_location() {
         inserted.set_genome_location(location.clone());
     }

@@ -77,16 +77,11 @@ pub fn run_over(
     intervals: &[SimpleInterval],
 ) -> Result<BaseCounts, TraversalError> {
     let mut counts = BaseCounts::default();
-    reference_walker::for_each_run(
-        reference,
-        intervals,
-        TraversalError::Reference,
-        |_, _, bases| {
-            for base in bases {
-                counts.counts[*base as usize] += 1;
-            }
-            Ok(())
-        },
-    )?;
+    reference_walker::for_each_run(reference, intervals, |_, _, bases| {
+        for base in bases {
+            counts.counts[*base as usize] += 1;
+        }
+        Ok(())
+    })?;
     Ok(counts)
 }

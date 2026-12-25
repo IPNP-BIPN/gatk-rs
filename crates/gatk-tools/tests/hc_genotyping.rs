@@ -91,7 +91,7 @@ fn run(case: &Case) -> Vec<String> {
         Configuration {
             standard_confidence_for_calling: from_bits(f[6]),
             max_alternate_alleles: f[7].parse().unwrap(),
-            sample_ploidy: ploidy,
+            sample_ploidy: ploidy as i32,
             annotate_number_of_alleles_discovered: false,
             emit_all_active_sites: false,
             allele_specific: false,

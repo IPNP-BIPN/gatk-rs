@@ -81,25 +81,23 @@ pub enum ContaminationError {
 }
 
 impl ContaminationError {
-    pub fn class(&self) -> Option<&'static str> {
+    pub fn class(&self) -> &'static str {
         match self {
             ContaminationError::IndexOutOfRange { .. } => {
-                Some("java.lang.ArrayIndexOutOfBoundsException")
+                "java.lang.ArrayIndexOutOfBoundsException"
             }
-            ContaminationError::NoAlleleDepths => Some("java.lang.IllegalArgumentException"),
-            ContaminationError::NonFiniteSum(error) => Some(error.class()),
+            ContaminationError::NoAlleleDepths => "java.lang.IllegalArgumentException",
+            ContaminationError::NonFiniteSum(error) => error.class(),
         }
     }
 
-    pub fn message(&self) -> Option<String> {
+    pub fn message(&self) -> String {
         match self {
             ContaminationError::IndexOutOfRange { index, length } => {
-                Some(format!("Index {index} out of bounds for length {length}"))
+                format!("Index {index} out of bounds for length {length}")
             }
-            ContaminationError::NoAlleleDepths => {
-                Some("Null object is not allowed here.".to_string())
-            }
-            ContaminationError::NonFiniteSum(error) => Some(error.message().to_string()),
+            ContaminationError::NoAlleleDepths => "Null object is not allowed here.".to_string(),
+            ContaminationError::NonFiniteSum(error) => error.message().to_string(),
         }
     }
 }

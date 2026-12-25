@@ -26,11 +26,12 @@ use std::io::Write;
 use htsjdk_bam::fasta_writer::FastaOutputs;
 
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::interval_arguments::IntervalArgumentError;
 use gatk_engine::reference::ReferenceFileSource;
 
-use crate::fasta_reference_maker::{unread, MakerError};
+use crate::fasta_reference_maker::MakerError;
 use crate::fasta_writer::FastaWriter;
-use crate::reference_walker::for_each_run;
+use crate::reference_walker::{for_each_run, TraversalError};
 
 /// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +62,10 @@ impl ShiftError {
                  reference {contigs}"
             ),
             ShiftError::Maker(MakerError::Writer(error)) => error.message(),
-            ShiftError::Maker(error) => format!("{error:?}"),
+            ShiftError::Maker(MakerError::Traversal(TraversalError::Intervals(error))) => {
+                IntervalArgumentError::File(error.clone()).message()
+            }
+            ShiftError::Maker(MakerError::Output(error)) => error.clone(),
         }
     }
 }
@@ -138,10 +142,8 @@ pub fn run_to(
         let halves = [(offset + 1, contig_length), (1, offset)].map(|(start, end)| {
             SimpleInterval::new(name, start, end).expect("both halves hold a base")
         });
-        for_each_run(reference, &halves, unread, |_, _, bases| {
-            writer.append(bases)
-        })
-        .map_err(ShiftError::Maker)?;
+        for_each_run(reference, &halves, |_, _, bases| writer.append(bases))
+            .map_err(ShiftError::Maker)?;
 
         // `addToChainFile`: two records, each followed by its own length and a blank line.
         outputs.chain.push_str(&chain_string(

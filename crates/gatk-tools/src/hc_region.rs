@@ -16,8 +16,10 @@ use gatk_engine::assembly_based_caller_utils::{finalize_region, FinalizeArgument
 use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimResult};
 use gatk_engine::assembly_result_set::{AssemblyResultSet, ResultSetError};
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::java_exception::PORT_FAILURE;
 use gatk_engine::read_pileup::sample_name;
 use gatk_engine::read_realignment::realign_reads_to_their_best_haplotype;
 use gatk_engine::read_threading_assembler::{
@@ -56,6 +58,24 @@ pub enum RegionAssemblyError {
     NoVariationPresent,
     /// A later stage of `callRegion`, with its message.
     Calling(String),
+}
+
+impl AsException for RegionAssemblyError {
+    fn exception(&self) -> String {
+        match self {
+            Self::Finalize(error) => error.exception(),
+            Self::Assembler(error) => error.exception(),
+            Self::IllegalState(message) => format!("java.lang.IllegalStateException: {message}"),
+            Self::NoVariationPresent => {
+                "java.lang.IllegalStateException: There is no variation present.".to_string()
+            }
+            // A stage that names no class of its own is one GATK has no text for.
+            Self::Calling(message) => match class_and_message(message) {
+                Some(_) => message.clone(),
+                None => format!("{PORT_FAILURE}: {message}"),
+            },
+        }
+    }
 }
 
 /// `HaplotypeCallerEngine.READ_LENGTH_FILTER_THRESHOLD`.
@@ -100,7 +120,7 @@ pub struct CallRegionContext<'a> {
     pub stepwise_engine: Option<&'a crate::flow_likelihood_engine::ReadLikelihoodEngine>,
     pub genotyping: &'a HcGenotypingArguments,
     /// `--mapping-quality-threshold-for-genotyping`, 20 by default.
-    pub mapping_quality_threshold: u8,
+    pub mapping_quality_threshold: i32,
     /// RampedHaplotypeCaller's off ramp: the region's state is written to it at the ramp's point,
     /// and the region answers no calls.
     pub off_ramp: Option<&'a std::sync::Mutex<crate::ramp_files::OffRamp>>,
@@ -323,13 +343,10 @@ pub fn prepare_region(
         set.set_padded_reference_loc(padded_loc.clone());
         set.set_region_for_genotyping(genotyping);
         for haplotype in haplotypes {
-            set.add(haplotype).map_err(|e| calling(format!("{e:?}")))?;
+            set.add(haplotype).map_err(|e| calling(e.exception()))?;
         }
         set.set_full_reference_with_padding(
-            context
-                .contig_bases
-                .bases(padded_loc.start, padded_loc.end)
-                .map_err(RegionAssemblyError::Calling)?,
+            context.contig_bases.bases(padded_loc.start, padded_loc.end),
         );
         // The reads are still assembled, for the region they leave to genotype.
         let untrimmed = assemble_reads(
@@ -349,16 +366,13 @@ pub fn prepare_region(
         );
         let events = set
             .variation_events(context.genotyping.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let padded = region.padded_span().clone();
-        let padded_bases = &context
-            .contig_bases
-            .bases(padded.start, padded.end)
-            .map_err(RegionAssemblyError::Calling)?;
+        let padded_bases = &context.contig_bases.bases(padded.start, padded.end);
         let trimmed = context
             .trimmer
             .trim(&region, &events, padded_bases, padded.start)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // `getVariantRegion()` validates rather than answers: no variation is an error here.
         if trimmed.variant_span.is_none() {
             return Err(calling(
@@ -368,12 +382,12 @@ pub fn prepare_region(
         let variant_region = context
             .trimmer
             .variant_region(&trimmed, &region, context.header)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // "assembler bailing out": a trim the set refuses is a region with no calls.
         let assembly = match set.trim_to(variant_region) {
             Ok(assembly) => assembly,
             Err(ResultSetError::IllegalState(_)) => return Ok(Prepared::Done(Vec::new())),
-            Err(e) => return Err(calling(format!("{e:?}"))),
+            Err(e) => return Err(calling(e.exception())),
         };
         if context.ramps_debug_post_assembler_on {
             debug_assembly = Some(assembly);
@@ -416,7 +430,7 @@ pub fn prepare_region(
         {
             for event in untrimmed
                 .variation_events(context.genotyping.max_mnp_distance)
-                .map_err(|e| calling(format!("{e:?}")))?
+                .map_err(|e| calling(e.exception()))?
             {
                 queue.lock().expect("a sink").add_event(&event);
             }
@@ -432,7 +446,7 @@ pub fn prepare_region(
                 if !haplotype.is_reference() {
                     untrimmed
                         .add(haplotype)
-                        .map_err(|e| calling(format!("{e:?}")))?;
+                        .map_err(|e| calling(e.exception()))?;
                 }
             }
         }
@@ -462,7 +476,7 @@ pub fn prepare_region(
         }
         let mut events = untrimmed
             .variation_events(context.genotyping.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // `goodAndBadPileupEvents`: the bad ones leave the trimmer's events, the good ones join.
         if let Some((detection, loci)) = context.pileup {
             let (good, bad) = crate::pileup_based_alleles::good_and_bad_pileup_events(
@@ -481,14 +495,11 @@ pub fn prepare_region(
             events = crate::pileup_based_alleles::events_for_trimming(&events, &given, &[]);
         }
         let padded = region.padded_span().clone();
-        let padded_bases = &context
-            .contig_bases
-            .bases(padded.start, padded.end)
-            .map_err(RegionAssemblyError::Calling)?;
+        let padded_bases = &context.contig_bases.bases(padded.start, padded.end);
         let trimmed = context
             .trimmer
             .trim(&region, &events, padded_bases, padded.start)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let variant_region = match (post_filter, context.on_ramp) {
             // The genotyping region the likelihoods were computed over, from the ramp.
             (true, Some(ramp)) => {
@@ -500,7 +511,7 @@ pub fn prepare_region(
                     .map_err(calling)?;
                 region
                     .trim(&span, &padded_span, context.header)
-                    .map_err(|e| calling(format!("{e:?}")))?
+                    .map_err(|e| calling(e.exception()))?
             }
             _ => {
                 if trimmed.variant_span.is_none() {
@@ -524,12 +535,12 @@ pub fn prepare_region(
                         .trimmer
                         .variant_region(&trimmed, &region, context.header)
                 }
-                .map_err(|e| calling(format!("{e:?}")))?
+                .map_err(|e| calling(e.exception()))?
             }
         };
         let assembly = untrimmed
             .trim_to(variant_region)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         (assembly, trimmed)
     };
     // `addGivenAlleles`, HaplotypeCaller's only.
@@ -550,7 +561,7 @@ pub fn prepare_region(
         // `getVariationEvents(0)`, then what `--print-pileupcalling-status` prints.
         let assembly_variants = assembly
             .variation_events(0)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         if pd.arguments.debug {
             use crate::pd_haplotypes::event_string;
             use crate::tool_stdout::println;
@@ -631,11 +642,11 @@ pub fn prepare_region(
         let left = context
             .trimmer
             .non_variant_left_flank_region(&trimmed, &region, context.header)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let right = context
             .trimmer
             .non_variant_right_flank_region(&trimmed, &region, context.header)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let padded_loc = assembly
             .padded_reference_loc()
             .expect("a trimmed set has its padded reference")
@@ -853,12 +864,7 @@ pub fn prepare_region(
                     pd.native,
                     results.as_deref_mut(),
                 )
-                .map_err(|e| match e {
-                    gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineError::Thrown(m) => {
-                        calling(m)
-                    }
-                    other => calling(format!("{other:?}")),
-                })?
+                .map_err(|e| calling(e.exception()))?
         }
         // Without stepwise filtering nothing scores the reads again, so the likelihoods keep them.
         (_, None) => first_engine
@@ -899,8 +905,7 @@ pub fn prepare_region(
         && crate::haplotype_collapsing::needs_collapsing(
             &context
                 .contig_bases
-                .bases(padded_span.start, padded_span.end)
-                .map_err(RegionAssemblyError::Calling)?,
+                .bases(padded_span.start, padded_span.end),
             threshold,
         ))
     .then(|| crate::haplotype_collapsing::HaplotypeCollapsing {
@@ -1006,7 +1011,7 @@ pub fn prepare_region(
                 &context.assembly.read_to_haplotype_sw
             },
         )
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     }
     // Each read of the first sample, with its likelihoods: GATK prints `readLikelihoods`, which
     // `filterAlleles` leaves alone, so under the filter it is the matrix before it (unfiltered,
@@ -1105,11 +1110,7 @@ pub fn genotype_region(
         let called: Vec<Haplotype> = (tags.called.iter())
             .map(|&h| g.haplotypes[h].clone())
             .collect();
-        let reference = if context.disable_optimizations {
-            g.assembly.reference_haplotype()
-        } else {
-            None
-        };
+        let reference = (context.disable_optimizations).then(|| g.assembly.reference_haplotype());
         writer
             .lock()
             .expect("a sink")
@@ -1202,7 +1203,7 @@ pub(crate) fn uncollapse(
         .collect();
     *likelihoods = likelihoods
         .marginalize(&new_to_old)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.exception())?;
     *haplotypes = new_to_old.into_iter().map(|(h, _)| h).collect();
     Ok(())
 }
@@ -1281,11 +1282,11 @@ fn finish_region(
             context
                 .trimmer
                 .non_variant_left_flank_region(&g.trimmed, &g.region, context.header)
-                .map_err(|e| calling(format!("{e:?}")))?,
+                .map_err(|e| calling(e.exception()))?,
             context
                 .trimmer
                 .non_variant_right_flank_region(&g.trimmed, &g.region, context.header)
-                .map_err(|e| calling(format!("{e:?}")))?,
+                .map_err(|e| calling(e.exception()))?,
         ),
     };
     if let Some(flank) = left {
@@ -1359,10 +1360,7 @@ fn reference_model_for_no_variation(
     }
     region.retain_reads(|read| !fails_genotyping_filters(read, threshold, keep_rg));
     let padded = region.padded_span().clone();
-    let ref_bases = &context
-        .contig_bases
-        .bases(padded.start, padded.end)
-        .map_err(RegionAssemblyError::Calling)?;
+    let ref_bases = &context.contig_bases.bases(padded.start, padded.end);
     let sample = &context.samples[0];
     // With one sample, the correction of overlapping mates has refused any read not of it.
     let one_sample =
@@ -1392,16 +1390,11 @@ fn reference_model_for_no_variation(
 /// A reference exception as `class: message`, with the class fully qualified, which is how the
 /// caller recognises one; a limitation as it was.
 fn engine_failure(error: crate::genotyping_engine::EngineError) -> RegionAssemblyError {
-    match error {
-        crate::genotyping_engine::EngineError::Runtime { class, message } => {
-            RegionAssemblyError::Calling(format!("{}: {message}", qualified_class(&class)))
-        }
-        other => RegionAssemblyError::Calling(format!("{other:?}")),
-    }
+    RegionAssemblyError::Calling(error.exception())
 }
 
 /// A class the engine names short, fully qualified.
-pub(crate) fn qualified_class(class: &str) -> String {
+pub fn qualified_class(class: &str) -> String {
     match class {
         "GATKException" => "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
         short if !short.contains('.') => format!("java.lang.{short}"),
@@ -1413,11 +1406,11 @@ pub(crate) fn qualified_class(class: &str) -> String {
 /// mate on another contig.
 fn fails_genotyping_filters(
     read: &BamRecord,
-    mapping_quality_threshold: u8,
+    mapping_quality_threshold: i32,
     keep_rg: Option<&str>,
 ) -> bool {
     unclipped_read_length(read) < READ_LENGTH_FILTER_THRESHOLD
-        || read.mapping_quality < mapping_quality_threshold
+        || i32::from(read.mapping_quality) < mapping_quality_threshold
         || !gatk_readfilter::mate_on_same_contig_or_no_mapped_mate(read)
         || keep_rg.is_some_and(|keep| {
             let tag = htsjdk_bam::tag::Tag::new(b"RG");
@@ -1662,9 +1655,7 @@ pub fn assemble_reads(
     }
     let contig_length = contig_bases.length();
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
-    let full_reference = contig_bases
-        .bases(ref_loc.start, ref_loc.end)
-        .map_err(RegionAssemblyError::Calling)?;
+    let full_reference = contig_bases.bases(ref_loc.start, ref_loc.end);
     let ref_haplotype = reference_haplotype(region, contig_bases, &ref_loc)?;
     assembler
         .run_local_assembly(
@@ -1709,17 +1700,14 @@ fn assemble_bypassed(
     finalize_for_assembly(region, context.assembly, context.header, context.samples)?;
     let contig_length = context.contig_bases.length();
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
-    let full_reference = context
-        .contig_bases
-        .bases(ref_loc.start, ref_loc.end)
-        .map_err(RegionAssemblyError::Calling)?;
+    let full_reference = context.contig_bases.bases(ref_loc.start, ref_loc.end);
     let ref_haplotype = reference_haplotype(region, context.contig_bases, &ref_loc)?;
     let mut set = AssemblyResultSet::new();
     set.set_region_for_genotyping(region.clone());
     set.set_full_reference_with_padding(full_reference);
     set.set_padded_reference_loc(ref_loc);
     set.add(ref_haplotype)
-        .map_err(|e| RegionAssemblyError::Calling(format!("{e:?}")))?;
+        .map_err(|e| RegionAssemblyError::Calling(e.exception()))?;
     Ok(set)
 }
 
@@ -1737,11 +1725,9 @@ pub fn reference_haplotype(
             "Bad alignment start in createReferenceHaplotype {alignment_start}"
         )));
     }
-    let bases = &contig_bases
-        .bases(padded.start, padded.end)
-        .map_err(RegionAssemblyError::Calling)?;
-    let mut haplotype = Haplotype::new(bases, true)
-        .map_err(|e| RegionAssemblyError::IllegalState(e.to_string()))?;
+    let bases = &contig_bases.bases(padded.start, padded.end);
+    let mut haplotype =
+        Haplotype::new(bases, true).map_err(|e| RegionAssemblyError::Calling(e.exception()))?;
     haplotype.set_genome_location(padded.clone());
     haplotype.set_alignment_start_hap_wrt_ref(alignment_start);
     haplotype
@@ -1749,7 +1735,7 @@ pub fn reference_haplotype(
             length: bases.len() as u32,
             op: Op::M,
         }]))
-        .map_err(|e| RegionAssemblyError::IllegalState(format!("{e:?}")))?;
+        .map_err(|e| RegionAssemblyError::Calling(e.exception()))?;
     Ok(haplotype)
 }
 

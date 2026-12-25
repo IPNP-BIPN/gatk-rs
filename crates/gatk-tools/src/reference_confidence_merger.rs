@@ -189,6 +189,12 @@ thrown_as_they_are!(
     gatk_annotation::allele_specific_site_statistics::AsSiteStatisticError,
 );
 
+impl gatk_engine::caller_errors::AsException for MergeError {
+    fn exception(&self) -> String {
+        format!("{}: {}", self.java_class(), self.message())
+    }
+}
+
 impl MergeError {
     /// The Java class the reference throws.
     pub fn java_class(&self) -> &str {

@@ -177,7 +177,7 @@ pub fn bins_from_report(report: &str, module: &str) -> Result<Vec<Vec<f64>>, Rep
         }
     }
     let order = gatk_engine::java_hash::hash_set_order(&keys)
-        .map_err(|error| ReportError::NoColumn(format!("{error:?}")))?;
+        .map_err(|error| ReportError::NoColumn(format!("{error}")))?;
     Ok(order
         .iter()
         .map(|key| {

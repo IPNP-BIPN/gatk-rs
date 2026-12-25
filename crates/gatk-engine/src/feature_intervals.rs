@@ -316,6 +316,20 @@ impl FeatureIntervals for RegisteredCodecs {
                 absolute(&name)
             ))));
         }
+        if let Err(refused) = crate::feature_index::refusal(&name) {
+            let message = refused.message.unwrap_or_default();
+            // `featureFileToIntervals` catches this one alone.
+            return Some(Err(match refused.class {
+                "java.lang.IllegalArgumentException" => {
+                    IntervalArgumentError::FeatureFileMalformed(format!(
+                        "File file://{} is malformed: Failure while loading intervals from file. \
+                         caused by {message}",
+                        absolute(&name)
+                    ))
+                }
+                class => IntervalArgumentError::FeatureCodecRefused { class, message },
+            }));
+        }
         let text = match read_feature_text(path, &name) {
             Some(text) => text,
             None => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),

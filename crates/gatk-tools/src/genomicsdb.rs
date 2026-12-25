@@ -1850,9 +1850,10 @@ impl Schema {
                 }
                 end
             }
-            Some(other) => {
+            Some(_) => {
                 return Err(format!(
-                    "the record at {}:{} has END={other:?}, which the reference fails on.",
+                    "the record at {}:{} has an END that is no integer, which the reference fails \
+                     on.",
                     vc.contig, vc.start
                 ))
             }

@@ -26,6 +26,17 @@ pub(super) fn genomicsdb_path(input: &str) -> Option<String> {
     }
 }
 
+/// The tools that override `getGenomicsDBOptions` make the options, and so check them, whatever
+/// file they read.
+pub(super) fn check_options(parser: &Parser, tool: &str) -> Result<(), Thrown> {
+    match tool {
+        "GenotypeGVCFs" | "SelectVariants" | "CreateSomaticPanelOfNormals" => {
+            export_options(parser, tool).map(drop)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `getGenomicsDBOptions` as the tool overrides it.
 fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> {
     let max_alternate_alleles = number_or(parser, "max-alternate-alleles", 6);
@@ -269,7 +280,7 @@ fn query_all(
     let bases = || {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(reference))
             .map(Bases)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|thrown| thrown.message.unwrap_or_default())
     };
     match traversal {
         // `GenomicsDBFeatureReader.iterator`: every array over its whole span.
@@ -331,8 +342,7 @@ fn workspace_open(
     }
     let workspace = Workspace::open(std::path::Path::new(&directory)).map_err(limitation)?;
     let header = workspace.header().map_err(limitation)?;
-    gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    open_reference(&reference)?;
     Ok((workspace, header, options, reference))
 }
 

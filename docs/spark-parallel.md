@@ -149,24 +149,27 @@ samples again with a `BernoulliSampler`), and the sorts of `MarkDuplicatesSpark`
 `CompareDuplicatesSpark`, the aligners and PathSeq, whose `shift` and input partitions are not
 measured.
 
-## The gaps left in `runners_spark.rs`
+## Several partitions
 
-10 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
-limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDirectoryIntoHDFSSpark`,
-a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, and
-Disq's CRAM writer. `--chart` and `--produce-plot` draw with R (docs/plots.md).
+Where GATK reads its input in several partitions (a BAM above `--bam-partition-size`, 32 MiB by
+default), the cuts show in some outputs. The port cuts a BAM where Disq does and gives the same answer:
 
-5 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, the variant that a
-refusal names by its interval alone, the sharder's one partition, and the whole-file index where Disq
-merges parts.
+- `MarkDuplicatesSpark --treat-unsorted-as-querygroup-ordered true` marks the two parts of a name that a
+  cut divides apart (suite `mark-duplicates-partitions`).
+- `HaplotypeCallerSpark -ERC GVCF` ends a reference block where a partition ends, with `--strict` and
+  `--shuffle` too (suite `spark-caller-partitions`). Without `-ERC`, a call's `QD` above 35 is drawn at
+  random in the order the threads come, so two runs of GATK differ there (`spark-qd-draw` in limits.json).
+- `PathSeqFilterSpark` keeps the read of a set of duplicates that the shuffle gives first.
+- A BAM output, its `.bai` and its `.sbi`, `--sharded-output`, and `PileupSpark`'s part files are cut as
+  GATK's (suite `spark-output-partitions`).
 
-Silent, and found by running GATK 4.7.0.0 beside the port on small files:
+What stays refused, by name:
 
-- An input that GATK reads in several partitions (a BAM above `--bam-partition-size`, 32 MiB by
-  default). The port gives the answer of one partition, which is also GATK's when it is given one:
-  - `MarkDuplicatesSpark --treat-unsorted-as-querygroup-ordered true` over a file whose header says
-    neither that it is sorted by name nor that it is grouped. GATK leaves the reads of a name in two
-    partitions where a cut falls between them, and there marks as a duplicate the unmapped mate of a read
-    that is not one: at most one name at each cut. Without that option, or with such a header, it puts the
-    reads of a name together first, and the port's answer is the same.
-  - Any BAM output: the port's `.sbi` has fewer offsets.
+- the debug files of the callers in several partitions, which GATK's tasks write over each other: three
+  runs of GATK leave three files. In one partition the port writes them;
+- `ReadsPipelineSpark -ERC GVCF` or `--shuffle` over reads sorted into several partitions;
+- a SAM or a CRAM in several partitions, where they show in the output: the port knows the cuts of a BAM;
+- a BAM where Disq takes bytes that are no read for the start of one.
+
+The refusals of all the Spark tools, with their reasons, are the `sites` of
+[limits.json](../tools/reports/limits.json).

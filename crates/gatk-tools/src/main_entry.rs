@@ -123,13 +123,7 @@ pub struct Thrown {
 pub const COMMANDLINE_EXCEPTION: &str = "org.broadinstitute.barclay.argparser.CommandLineException";
 /// `UserException`, which is everything the user could have written differently.
 pub const USER_EXCEPTION: &str = "org.broadinstitute.hellbender.exceptions.UserException";
-/// A capability the reference has and this port does not, which is no exception of the reference's
-/// at all. The name is deliberately not a Java one: `::` cannot appear in a binary class name, so
-/// a reader and a diff both see at once that this line is the port's and not GATK's.
-pub const PORT_LIMITATION: &str = "gatk_rs::PortLimitation";
-/// The port's own plumbing failing where no golden says what the reference does, which is a third
-/// thing again: not a refusal, and not a feature that was never carried.
-pub const PORT_FAILURE: &str = "gatk_rs::PortFailure";
+pub use gatk_engine::java_exception::{PORT_FAILURE, PORT_LIMITATION};
 
 impl Thrown {
     /// A `CommandLineException`: the usage, then the decorated message, then status one.
@@ -181,7 +175,7 @@ impl Thrown {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
         catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
             match payload.downcast::<JavaException>() {
-                Ok(thrown) => Err(Self::non_user(thrown.class, thrown.message)),
+                Ok(thrown) => Err((*thrown).into()),
                 Err(panic) => resume_unwind(panic),
             }
         })
@@ -221,6 +215,15 @@ impl Thrown {
             } else {
                 report
             }
+        }
+    }
+}
+
+impl From<gatk_engine::java_exception::JavaException> for Thrown {
+    fn from(thrown: gatk_engine::java_exception::JavaException) -> Self {
+        Self {
+            message: thrown.message,
+            ..Self::of_class(thrown.class, "")
         }
     }
 }

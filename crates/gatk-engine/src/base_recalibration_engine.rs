@@ -172,8 +172,8 @@ impl EngineError {
             EngineError::Clip(error) => error.java_class(),
             EngineError::Covariate(error) => error.java_class(),
             EngineError::Quantizer(error) => error.java_class(),
+            EngineError::Nested(error) => error.java_class(),
             EngineError::RoundToZeroPlaces
-            | EngineError::Nested(_)
             | EngineError::Datum(_)
             | EngineError::ReversedSite { .. } => "java.lang.IllegalArgumentException",
         }

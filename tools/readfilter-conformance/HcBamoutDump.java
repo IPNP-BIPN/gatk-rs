@@ -70,6 +70,13 @@ public class HcBamoutDump {
                 List.of("--disable-optimizations", "-L", "chr2"));
         bamout(dir, "hc-bamout-pdhmm", HaplotypeCaller::new, e2eBam, e2eFasta,
                 List.of("--use-pdhmm", "--bam-writer-type", "ALL_POSSIBLE_HAPLOTYPES", "-L", "chr1:1100-1350"));
+        // The PDHMM's set of haplotypes has no reference, and --disable-optimizations adds it all the same.
+        final List<String> noReference = List.of("--use-pdhmm", "--disable-optimizations", "-L", "chr1:1100-1350");
+        bamout(dir, "hc-bamout-pdhmm-no-reference", HaplotypeCaller::new, e2eBam, e2eFasta, noReference);
+        bamout(dir, "hc-bamout-pdhmm-no-reference-no-reads", HaplotypeCaller::new, e2eBam, e2eFasta,
+                HcPileupDump.concat(noReference, List.of("--bam-writer-type", "CALLED_HAPLOTYPES_NO_READS")));
+        bamout(dir, "hc-bamout-pdhmm-no-reference-all", HaplotypeCaller::new, e2eBam, e2eFasta,
+                HcPileupDump.concat(noReference, List.of("--bam-writer-type", "ALL_POSSIBLE_HAPLOTYPES")));
         bamout(dir, "ramped-bamout", RampedHaplotypeCaller::new, e2eBam, e2eFasta, List.of());
         bamout(dir, "mutect2-bamout", Mutect2::new, e2eBam, e2eFasta, List.of());
         bamout(dir, "mutect2-bamout-all-tn", Mutect2::new, e2eBam, e2eFasta,

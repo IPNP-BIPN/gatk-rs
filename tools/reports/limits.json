@@ -440,6 +440,23 @@
       ]
     },
     {
+      "id": "spark-qd-draw",
+      "title": "HaplotypeCallerSpark draws the QD of a deep call from one generator that all its tasks share",
+      "tools": [
+        "HaplotypeCallerSpark",
+        "ReadsPipelineSpark"
+      ],
+      "verdict": "over several partitions and threads, the same calls and the same values but QD where the raw one is 35 or more; in one partition or on one thread the draws come in order. Nothing is masked: every suite and array row compares runs whose draws are in order",
+      "proof": [
+        "`QualByDepth.fixTooHighQD` (line 107 at 4.7.0.0) replaces a QD of 35 or more by",
+        "`IDEAL_HIGH_QD + Utils.getRandomGenerator().nextGaussian() * JITTER_SIGMA`. That generator is one",
+        "static object of the JVM, seeded once, so which draw a call gets hangs on the order in which the",
+        "tasks ask. Measured 2026-12-25 with the 4.7.0.0 image: NA12878's 20:10000000-10100000 at",
+        "`--bam-partition-size 1000000`, 252 calls. Two runs at `local[4]` differ on 45 lines, and on none",
+        "once QD is left out; two runs at `local[1]` are identical."
+      ]
+    },
+    {
       "id": "array-scorer-pickle",
       "title": "A trained scorer's pickle holds its frames and a temporary file's name",
       "tools": [
@@ -622,7 +639,8 @@
       "tools": [
         "HaplotypeCaller",
         "Mutect2",
-        "RampedHaplotypeCaller"
+        "RampedHaplotypeCaller",
+        "ReadsPipelineSpark"
       ],
       "verdict": "a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks",
       "proof": [
@@ -639,7 +657,12 @@
         "off-ramp file, 227 of the port's are not those of GATK as it is, and each of them is the line that",
         "GATK writes with the option. `testOfframp[2]`, run the same way: the calls are the same in all three,",
         "and the three members of the port's off-ramp zip are, byte for byte, those GATK writes with the option;",
-        "`haplotypes.bam` and its index are not those of GATK as it is."
+        "`haplotypes.bam` and its index are not those of GATK as it is.",
+        "ReadsPipelineSpark over reads this repository makes (2026-12-25, x86-64 image under emulation;",
+        "`--disable-optimizations --pileup-detection --use-pdhmm --debug-assembly-region-state`): where a",
+        "region has more haplotypes than the 128 kept and their scores tie, the ulp decides which are kept.",
+        "16 of 126 regions keep others in GATK as it is, the same ones twice; with the option GATK writes the",
+        "port's file of 5,947,392 bytes. The calls are the same in all three."
       ]
     },
     {
@@ -771,7 +794,7 @@
       ]
     }
   ],
-  "$comment": "The PORT_LIMITATION sites that stay, and why. A site stays only if GATK 4.7.0.0 gives no stable bytes for that run (an unseeded generator, an identity hash, a clock, a host name, memory the reference does not own), or if the run needs a service outside the machine (a Spark cluster, Google Cloud Storage, HDFS, a remote GenomicsDB workspace). Each entry names the file and a phrase of the port's message, which outlive line numbers. Every other site is a feature to port: see the inventory in the body of IPNP-BIPN/gatk-rs#1579.",
+  "$comment": "The PORT_LIMITATION sites that stay, and why. A site stays only if GATK 4.7.0.0 gives no stable bytes for that run (an unseeded generator, an identity hash, a clock, a host name, memory the reference does not own), or if the run needs a service outside the machine (a Spark cluster, Google Cloud Storage, HDFS, a remote GenomicsDB workspace). Three reasons are the port's own choice: lost-without-a-message, where GATK leaves out data and ends with 0 and the port refuses; kept-safe, where GATK deletes what it was not asked to; not-reproduced, where the bytes repeat and the port has not carried what decides them. Each entry names the file and a phrase of the port's message, which outlive line numbers. Every other site is a feature to port: see the inventory in the body of IPNP-BIPN/gatk-rs#1579.",
   "sites": [
     {
       "file": "crates/gatk-cli/src/runners_spark.rs",
@@ -788,14 +811,6 @@
       "arguments": "the tool",
       "reason": "external",
       "why": "The tool copies a gs:// directory into HDFS, two services outside the machine."
-    },
-    {
-      "file": "crates/gatk-cli/src/runners/funcotator.rs",
-      "match": "The Broad bucket (gs://) is not reachable",
-      "tools": "FuncotatorDataSourceDownloader",
-      "arguments": "the download from the Broad bucket",
-      "reason": "external",
-      "why": "The data sources live in a gs:// bucket."
     },
     {
       "file": "crates/gatk-cli/src/runners_genomicsdb_import.rs",
@@ -815,11 +830,19 @@
     },
     {
       "file": "crates/gatk-cli/src/runners/haplotype_caller.rs",
-      "match": "writes what its buffers flushed before the JVM",
+      "match": "on a Spark tool whose reads come in several partitions",
       "tools": "HaplotypeCallerSpark, ReadsPipelineSpark",
-      "arguments": "--graph-output, --debug-assembly-variants-out, --haplotype-debug-histogram-output, --pair-hmm-results-file, --pdhmm-results-file, --alm-path, --debug-assembly-region-state, --debug-genotyper-output",
+      "arguments": "--graph-output, --debug-assembly-variants-out, --pair-hmm-results-file, --pdhmm-results-file, --alm-path, --debug-assembly-region-state, --debug-genotyper-output, with reads in several partitions",
       "reason": "no-stable-bytes",
-      "why": "Each task writes through its own buffered stream and the file holds whatever the JVM flushed before it exited."
+      "why": "Each task makes its own evaluator (HaplotypeCallerSpark.java, assemblyFunction), which opens the same path from its start, so the tasks write over each other. HaplotypeCallerSpark run three times on the same reads with local[2] left --debug-assembly-region-state files of 1,171,456 bytes with SHA-256 e002f1c5, 9e9e45d1 and 350f791b; two runs each of --debug-genotyper-output (8ca67cd9, 7efe33a4), --pair-hmm-results-file (eb6a1f59, 005e8262) and --pdhmm-results-file (be44b258, fa1fabf8) differ too. In one partition the runs repeat, and the port writes the files (suite spark-caller-partitions)."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners/haplotype_caller.rs",
+      "match": "on a Spark tool: GATK never closes it",
+      "tools": "HaplotypeCallerSpark, ReadsPipelineSpark",
+      "arguments": "--debug-assembly-variants-out with a compressed or BCF name",
+      "reason": "not-reproduced",
+      "why": "The writer is never closed, so the file ends inside a deflate block that the JVM's own buffers cut. A plain .vcf is reproduced."
     },
     {
       "file": "crates/gatk-cli/src/runners_ground_truth_reads_builder.rs",
@@ -886,20 +909,100 @@
       "why": "MergingSamRecordIterator orders the records of such inputs by System.identityHashCode, so what a pileup or a region holds is the JVM's choice."
     },
     {
-     "file": "crates/gatk-cli/src/runners.rs",
-     "match": "over reads out of coordinate order",
-     "tools": "CalibrateDragstrModel",
-     "arguments": "several --input whose headers are not all coordinate sorted",
-     "reason": "no-stable-bytes",
-     "why": "An indexed file gives its reads in coordinate order, so they come out of order only from several inputs merged as unsorted, and GATK then takes them in the order of System.identityHashCode, another one at each run."
+      "file": "crates/gatk-cli/src/runners.rs",
+      "match": "over reads out of coordinate order",
+      "tools": "CalibrateDragstrModel",
+      "arguments": "several --input whose headers are not all coordinate sorted",
+      "reason": "no-stable-bytes",
+      "why": "An indexed file gives its reads in coordinate order, so they come out of order only from several inputs merged as unsorted, and GATK then takes them in the order of System.identityHashCode, another one at each run."
     },
     {
-     "file": "crates/gatk-cli/src/runners.rs",
-     "match": "GATK writes the address of an array",
-     "tools": "FlowFeatureMapper",
-     "arguments": "--copy-attr of a tag that is an array of anything but bytes",
-     "reason": "no-stable-bytes",
-     "why": "GATK writes Object.toString of the array, [S@ and an identity hash, another one at each run."
+      "file": "crates/gatk-cli/src/runners.rs",
+      "match": "GATK writes the address of an array",
+      "tools": "FlowFeatureMapper",
+      "arguments": "--copy-attr of a tag that is an array of anything but bytes",
+      "reason": "no-stable-bytes",
+      "why": "GATK writes Object.toString of the array, [S@ and an identity hash, another one at each run."
+    },
+    {
+      "file": "crates/gatk-cli/src/picard.rs",
+      "match": "where GATK takes a file without a tabix index to",
+      "tools": "the tools reading a block compressed VCF that has no index",
+      "arguments": "a .vcf.gz damaged at the start of a block, or with an end-of-file block in its middle",
+      "reason": "lost-without-a-message",
+      "why": "GZIPInputStream takes bytes that are no gzip header after a member for the end of the file, so GATK counts, selects or merges the records before the damage and ends with 0. Suite damaged-files, the runs whose answer in GATK is a digest of fewer records."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners_reads_input.rs",
+      "match": "is cut or damaged ({error}). GATK reads what is before the",
+      "tools": "the tools querying a CRAM",
+      "arguments": "-L with a .crai that is cut or altered",
+      "reason": "lost-without-a-message",
+      "why": "CRAIIndex reads the lines through a Scanner, which swallows a stream's IOException and answers that there is no next line. Suite side-files."
+    },
+    {
+      "file": "crates/gatk-engine/src/feature_index.rs",
+      "match": "the tabix index {index} is cut. GATK takes it for one that lists fewer lines",
+      "tools": "the tools querying a block compressed VCF or BED",
+      "arguments": "-L, or a feature argument, with a .tbi that is cut",
+      "reason": "lost-without-a-message",
+      "why": "TabixReader.readInt does not look at how many bytes it read, so the rest of the index is zeros. Suite side-files."
+    },
+    {
+      "file": "crates/gatk-engine/src/feature_index.rs",
+      "match": "the tabix index is damaged: it announces {count} entries",
+      "tools": "the tools querying a block compressed VCF or BED",
+      "arguments": "a .tbi whose counts are altered",
+      "reason": "lost-without-a-message",
+      "why": "The same loops over a length the file does not hold; GATK does not come back from some of them. Suite side-files."
+    },
+    {
+      "file": "crates/gatk-engine/src/read_utils.rs",
+      "match": "is an array, of which GATK writes",
+      "tools": "AddOriginalAlignmentTags, PrintDistantMates, TransferReadTags and the read group filters",
+      "arguments": "a tag whose value is an array, where a string is asked for",
+      "reason": "no-stable-bytes",
+      "why": "SAMRecordToGATKReadAdapter.getAttributeAsString calls toString() on the array, which prints its identity hash. Suite tag-types masks it in GATK's own lines."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners_spark.rs",
+      "match": "Disq would start one at bytes",
+      "tools": "the Spark tools",
+      "arguments": "a BAM read in several partitions whose split point is taken for a read",
+      "reason": "not-reproduced",
+      "why": "Disq's guesser accepts a virtual offset that no read starts at, and the partition's reads are then garbage or an exception by what follows."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners/haplotype_caller.rs",
+      "match": "ReadsPipelineSpark -ERC GVCF or --shuffle over reads that Spark sorts",
+      "tools": "ReadsPipelineSpark",
+      "arguments": "-ERC GVCF or --shuffle, with reads sorted into several partitions",
+      "reason": "not-reproduced",
+      "why": "A reference block ends where a partition of the calls ends, and the pipeline's come from Spark's RangePartitioner, which samples them."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners/haplotype_caller.rs",
+      "match": "HaplotypeCallerSpark -ERC GVCF or --shuffle over a SAM or CRAM",
+      "tools": "HaplotypeCallerSpark",
+      "arguments": "-ERC GVCF or --shuffle over a SAM or CRAM above --bam-partition-size",
+      "reason": "not-reproduced",
+      "why": "The blocks end where the input's splits end; the port knows those of a BAM."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners_spark.rs",
+      "match": "is an existing folder. GATK deletes it",
+      "tools": "the Spark tools writing one file",
+      "arguments": "an output that is a folder",
+      "reason": "kept-safe",
+      "why": "Disq deletes the folder with everything in it and puts the file there. The port leaves the user's folder alone."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners.rs",
+      "match": "cannot be read as its index says",
+      "tools": "HaplotypeCaller, Mutect2, FastaAlternateReferenceMaker, GenomicsDBImport, GroundTruthScorer",
+      "arguments": "a VCF edited after it was indexed",
+      "reason": "lost-without-a-message",
+      "why": "Tribble seeks to the offsets the index holds and reads what stands there, so records the edit moved are left out, or a line is read from its middle. Benjamin's decision, 2026-12-24: the port refuses and says to index the file again."
     }
   ]
 }

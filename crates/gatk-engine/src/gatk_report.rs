@@ -38,6 +38,8 @@
 use std::fmt::Write as _;
 
 use crate::java_format::{format_decimals, format_scientific};
+use crate::tsv_table::java_double_to_string;
+use crate::variant_getters::java_double;
 
 /// `GATKReport.GATKREPORT_HEADER_PREFIX` and the version this port writes.
 pub const REPORT_VERSION: &str = "v1.1";
@@ -243,14 +245,12 @@ fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
 }
 
 /// `Object.toString()` on a cell, which is not the column's rendering of it.
-fn java_to_string(value: &Value) -> String {
+pub(crate) fn java_to_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Int(number) => number.to_string(),
         // `Double.toString`, which the writer also reaches for a non-finite value.
-        Value::Double(number) => format_decimals(*number, 0)
-            .trim_end_matches('.')
-            .to_string(),
+        Value::Double(number) => java_double_to_string(*number),
         Value::Bool(flag) => flag.to_string(),
         Value::Char(character) => character.to_string(),
         Value::Str(text) => text.clone(),
@@ -737,8 +737,18 @@ pub enum ReportReadError {
     MissingTable,
     /// `GATKException("line is null")`: the header promised more rows than the file holds.
     MissingRow,
-    /// `NumberFormatException`, from a `%d` or a `%.Nf` column holding something else.
+    /// `NumberFormatException`, from a `%d` or a `%.Nf` column holding something else: its message.
     NotANumber(String),
+    /// `UserException`: a header of the first two versions.
+    Legacy,
+    /// `GATKException`: a table under a header of version 1.0.
+    OldTables,
+    /// `ArrayIndexOutOfBoundsException`: a header line with fewer fields than it is asked for.
+    NoSuchField { index: usize, length: usize },
+    /// `IllegalArgumentException`: a number of rows or of columns below zero.
+    IllegalCapacity(i32),
+    /// `GATKException` from `verifyEntry`, or `NullPointerException` for a column of no such name.
+    Java(&'static str, String),
     /// `StringIndexOutOfBoundsException` from the fixed-width cut. See [`split_fixed_width`].
     LineTooShort {
         begin: usize,
@@ -750,6 +760,27 @@ pub enum ReportReadError {
 }
 
 impl ReportReadError {
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            ReportReadError::Empty => "org.broadinstitute.hellbender.exceptions.UserException",
+            ReportReadError::UnknownVersion(_) => {
+                "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+            }
+            ReportReadError::MissingTable => "java.lang.NullPointerException",
+            ReportReadError::MissingRow
+            | ReportReadError::OldTables
+            | ReportReadError::NoSuchTable(_) => {
+                "org.broadinstitute.hellbender.exceptions.GATKException"
+            }
+            ReportReadError::Legacy => "org.broadinstitute.hellbender.exceptions.UserException",
+            ReportReadError::NoSuchField { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+            ReportReadError::IllegalCapacity(_) => "java.lang.IllegalArgumentException",
+            ReportReadError::Java(class, _) => class,
+            ReportReadError::NotANumber(_) => "java.lang.NumberFormatException",
+            ReportReadError::LineTooShort { .. } => "java.lang.StringIndexOutOfBoundsException",
+        }
+    }
+
     /// The exact message, which the golden compares character for character.
     pub fn message(&self) -> String {
         match self {
@@ -767,7 +798,19 @@ impl ReportReadError {
                     .to_string()
             }
             ReportReadError::MissingRow => "line is null".to_string(),
-            ReportReadError::NotANumber(text) => format!("For input string: \"{text}\""),
+            ReportReadError::NotANumber(message) | ReportReadError::Java(_, message) => {
+                message.clone()
+            }
+            ReportReadError::Legacy => "The GATK no longer supports reading legacy GATK Reports. \
+                                        Please use v1.0 or newer."
+                .to_string(),
+            ReportReadError::OldTables => {
+                "We no longer support older versions of the GATK Tables".to_string()
+            }
+            ReportReadError::NoSuchField { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
+            ReportReadError::IllegalCapacity(count) => format!("Illegal Capacity: {count}"),
             ReportReadError::LineTooShort {
                 begin,
                 end,
@@ -788,24 +831,28 @@ impl Report {
     pub fn parse(text: &str) -> Result<Report, ReportReadError> {
         let mut lines = text.lines();
         let header = lines.next().ok_or(ReportReadError::Empty)?;
-        // The reference's `GATKReportVersion.fromHeader`, which matches the whole prefix and then
-        // the version string. v0.1 and v0.2 are known and refused; anything else is unknown, and
-        // both come out of the same message here because only v1.1 is accepted.
-        let version = header
-            .strip_prefix("#:GATKReport.")
-            .and_then(|rest| rest.split(':').next())
-            .filter(|version| *version == REPORT_VERSION)
-            .ok_or_else(|| ReportReadError::UnknownVersion(header.to_string()))?;
-        let _ = version;
-        let count: usize = header
-            .split(':')
-            .nth(2)
-            .and_then(|count| count.parse().ok())
-            .ok_or_else(|| ReportReadError::UnknownVersion(header.to_string()))?;
+        // `GATKReportVersion.fromHeader`, which looks at how the line starts and no further.
+        if ["##:GATKReport.v0.1 ", "##:GATKReport.v0.2 "]
+            .iter()
+            .any(|legacy| header.starts_with(legacy))
+        {
+            return Err(ReportReadError::Legacy);
+        }
+        let old = header.starts_with("#:GATKReport.v1.0");
+        if !old && !header.starts_with(&format!("#:GATKReport.{REPORT_VERSION}")) {
+            return Err(ReportReadError::UnknownVersion(header.to_string()));
+        }
+        let count = java_int(field(&fields(header), 2)?)?;
 
         let mut report = Report::new();
         for _ in 0..count {
-            report.tables.push(Table::parse(&mut lines)?);
+            if old {
+                return Err(ReportReadError::OldTables);
+            }
+            // A map by name: a later table of the same name takes the place of the first.
+            let table = Table::parse(&mut lines)?;
+            report.tables.retain(|other| other.name != table.name);
+            report.tables.push(table);
         }
         Ok(report)
     }
@@ -824,16 +871,10 @@ impl Report {
     /// which is what makes two reports gathered together agree on their key numbering.
     pub fn read_groups(&self) -> Result<Vec<String>, ReportReadError> {
         let table = self.table_named("RecalTable0")?;
-        let column = table
-            .columns
-            .iter()
-            .position(|column| column.name == "ReadGroup")
-            .ok_or_else(|| ReportReadError::NoSuchTable("ReadGroup".to_string()))?;
-        let mut groups: Vec<String> = table
-            .rows
-            .iter()
-            .map(|row| java_to_string(&row[column]))
-            .collect();
+        let mut groups = Vec::with_capacity(table.rows.len());
+        for row in 0..table.rows.len() {
+            groups.push(java_to_string(table.get(row, "ReadGroup")?));
+        }
         groups.sort();
         groups.dedup();
         Ok(groups)
@@ -853,31 +894,31 @@ impl Table {
         let data_header = lines.next().ok_or(ReportReadError::MissingTable)?;
         let name_header = lines.next().ok_or(ReportReadError::MissingTable)?;
 
-        let data: Vec<&str> = data_header.split(':').collect();
-        let name_data: Vec<&str> = name_header.split(':').collect();
+        let data = fields(data_header);
+        let name_data = fields(name_header);
         // `TableNameHeaderFields.NAME` is index 2 and `DESCRIPTION` is 3, and a table may have no
         // description at all.
-        let name = name_data.get(2).copied().unwrap_or("").to_string();
-        let description = name_data.get(3).copied().unwrap_or("").to_string();
+        let name = field(&name_data, 2)?;
+        let description = name_data.get(3).copied().unwrap_or("");
 
         // `TableDataHeaderFields`: COLS is 2, ROWS is 3, FORMAT_START is 4.
-        let columns: usize = data
-            .get(2)
-            .and_then(|value| value.parse().ok())
-            .ok_or(ReportReadError::MissingTable)?;
-        let rows: usize = data
-            .get(3)
-            .and_then(|value| value.parse().ok())
-            .ok_or(ReportReadError::MissingTable)?;
+        let columns = java_int(field(&data, 2)?)?;
+        let rows = java_int(field(&data, 3)?)?;
+        // The lists the rows and the columns go to, in this order.
+        if let Some(count) = [rows, columns].into_iter().find(|count| *count < 0) {
+            return Err(ReportReadError::IllegalCapacity(count));
+        }
+        let columns = columns as usize;
 
         let column_line = lines.next().ok_or(ReportReadError::MissingRow)?;
         let starts = word_starts(column_line);
         let column_names = split_fixed_width(column_line, &starts)?;
 
-        let mut table = Table::new(&name, &description, Sorting::DoNotSort);
+        let mut table = Table::new(name, description, Sorting::DoNotSort);
+        let column_names: Vec<&str> = column_names.iter().map(String::as_str).collect();
         for index in 0..columns {
-            let format = data.get(4 + index).copied().unwrap_or("");
-            let name = column_names.get(index).map(String::as_str).unwrap_or("");
+            let format = field(&data, 4 + index)?;
+            let name = field(&column_names, index)?;
             table.columns.push(Column::new(name, format));
         }
 
@@ -886,8 +927,8 @@ impl Table {
             let fields = split_fixed_width(line, &starts)?;
             let mut row = Vec::with_capacity(columns);
             for (index, column) in table.columns.iter().enumerate() {
-                let text = fields.get(index).map(String::as_str).unwrap_or("");
-                row.push(parse_value(column.data_type, text)?);
+                // As many as there are column names, so there is one for each column.
+                row.push(parse_value(column.data_type, &fields[index])?);
             }
             // The widths of a parsed table are recomputed from its values, exactly as they are when
             // it is built by hand, which is why a second writing reproduces the first.
@@ -910,6 +951,61 @@ impl Table {
     }
 }
 
+impl Table {
+    /// `get(int, String)`, which looks the column up by its name.
+    pub fn get(&self, row: usize, column: &str) -> Result<&Value, ReportReadError> {
+        // The last column of a name is the one the map holds.
+        let index = self.columns.iter().rposition(|held| held.name == column);
+        let index = index.ok_or_else(|| {
+            ReportReadError::Java(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \
+                 \"java.util.Map.get(Object)\" is null"
+                    .to_string(),
+            )
+        })?;
+        Ok(&self.rows[row][index])
+    }
+}
+
+/// `String.split(":")`, which leaves out the empty fields at the end.
+fn fields(line: &str) -> Vec<&str> {
+    let mut fields: Vec<&str> = line.split(':').collect();
+    while fields.len() > 1 && fields.last() == Some(&"") {
+        fields.pop();
+    }
+    fields
+}
+
+/// One of the fields of a line, as an array gives it.
+fn field<'a>(fields: &[&'a str], index: usize) -> Result<&'a str, ReportReadError> {
+    let length = fields.len();
+    let held = fields.get(index).copied();
+    held.ok_or(ReportReadError::NoSuchField { index, length })
+}
+
+/// The words of a `NumberFormatException` for a whole number.
+fn not_whole(text: &str) -> ReportReadError {
+    ReportReadError::NotANumber(format!("For input string: \"{text}\""))
+}
+
+/// `Integer.parseInt`.
+pub fn java_int(text: &str) -> Result<i32, ReportReadError> {
+    text.parse().map_err(|_| not_whole(text))
+}
+
+/// `Long.parseLong`.
+pub fn java_long(text: &str) -> Result<i64, ReportReadError> {
+    text.parse().map_err(|_| not_whole(text))
+}
+
+/// `Byte.parseByte`, which reads an `int` and then looks at its range.
+pub fn java_byte(text: &str) -> Result<i8, ReportReadError> {
+    i8::try_from(java_int(text)?).map_err(|_| {
+        ReportReadError::NotANumber(format!("Value out of range. Value:\"{text}\" Radix:10"))
+    })
+}
+
 /// `GATKReportDataType.Parse(String)`, which is where the Java types of a parsed table come from.
 ///
 /// **An `Integer` column parses to a `Long`.** `Long.parseLong` is what the reference calls, which
@@ -918,16 +1014,20 @@ impl Table {
 /// included, is the string.
 fn parse_value(data_type: DataType, text: &str) -> Result<Value, ReportReadError> {
     match data_type {
-        DataType::Decimal => text
-            .parse::<f64>()
+        DataType::Decimal => java_double(text)
             .map(Value::Double)
-            .map_err(|_| ReportReadError::NotANumber(text.to_string())),
+            .map_err(|error| ReportReadError::NotANumber(error.message())),
         DataType::Boolean => Ok(Value::Bool(text.eq_ignore_ascii_case("true"))),
-        DataType::Integer => text
-            .parse::<i64>()
-            .map(Value::Int)
-            .map_err(|_| ReportReadError::NotANumber(text.to_string())),
-        DataType::Character => Ok(Value::Char(text.chars().next().unwrap_or('\0'))),
+        DataType::Integer => java_long(text).map(Value::Int),
+        // `toCharArray()[0]`.
+        DataType::Character => {
+            let first = text.chars().next();
+            let none = ReportReadError::NoSuchField {
+                index: 0,
+                length: 0,
+            };
+            first.map(Value::Char).ok_or(none)
+        }
         // `String` and `Unknown` both keep the text, which is why the `%.8f` an untyped double was
         // written with comes back as the characters `0.50000000`.
         DataType::String | DataType::Unknown => Ok(Value::Str(text.to_string())),

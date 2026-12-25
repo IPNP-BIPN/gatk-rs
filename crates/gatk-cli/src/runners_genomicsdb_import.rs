@@ -68,7 +68,25 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
             ),
         ));
     }
-    let (_, mut reader) = open_feature_stream(path)?;
+    claimed_codec(path)?;
+    if has_block_compressed_extension(path) {
+        // Its reader opens the index at once, and the other one where it is asked for.
+        gatk_engine::feature_index::refusal(path).map_err(|error| {
+            // What a walker's `FeatureDataSource` words another way.
+            if error.class.ends_with(".GATKException") {
+                let source = java_path_uri(path);
+                return Thrown::non_user(
+                    "htsjdk.tribble.TribbleException$MalformedFeatureFile",
+                    format!(
+                        "Unable to create BasicFeatureReader using feature file , for input \
+                         source: {source}"
+                    ),
+                );
+            }
+            error.into()
+        })?;
+    }
+    let mut reader = feature_lines(path)?;
     // Up to the `#CHROM` line, or up to the first record without one.
     let (mut text, mut line) = (String::new(), String::new());
     while reader.next_line(&mut line).map_err(|_| unreadable(path))? && line.starts_with('#') {
@@ -836,7 +854,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     while lower < samples.len() {
         let upper = (lower + batch_size).min(samples.len());
         for sample in &samples[lower..upper] {
-            assert_index_exists(sample)?;
+            assert_index(sample)?;
         }
         for partition in &partitions {
             let array = workspace_path.join(&partition.name);
@@ -1022,9 +1040,16 @@ fn is_tiledb_directory(path: &Path, marker: &str) -> bool {
     path.is_dir() && path.join(marker).is_file()
 }
 
-/// What `FeatureDataSource` refuses when it opens an input without an index: the one the sample map
-/// names, or the one beside the input.
-fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
+/// What `getReaderFromPath` refuses of an input's index, the one the sample map names or the one
+/// beside the input: that there is none, or what it holds.
+fn assert_index(sample: &Sample) -> Result<(), Thrown> {
+    let source = format!("file://{}", java_absolute_path(&sample.path));
+    let refused = |message: &str| {
+        Thrown::user(format!(
+            "Failed to create reader from {source} because of the following error:\n\t{message}, \
+             for input source: {source}"
+        ))
+    };
     let has = |ending: &str| Path::new(&format!("{}{ending}", sample.path)).exists();
     let indexed = if sample.path.ends_with(".gz") {
         has(".tbi")
@@ -1033,13 +1058,31 @@ fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
     };
     let named = |index: &String| Path::new(index).exists();
     if !indexed && !sample.index.as_ref().is_some_and(named) {
-        let source = format!("file://{}", java_absolute_path(&sample.path));
-        return Err(Thrown::user(format!(
-            "Failed to create reader from {source} because of the following error:\n\tAn index is \
-             required, but none found with file ending .idx, for input source: {source}"
-        )));
+        return Err(refused(
+            "An index is required, but none found with file ending .idx",
+        ));
     }
-    Ok(())
+    let index = index_of(sample);
+    if sample.path.ends_with(".gz") {
+        return match gatk_engine::feature_index::tabix(&index)? {
+            Some(_) => Ok(()),
+            None => Err(gatk_engine::feature_index::cut(&index).into()),
+        };
+    }
+    let bytes = std::fs::read(&index).map_err(|_| unreadable(&index))?;
+    match gatk_engine::feature_index::tribble(&bytes) {
+        Ok(_) => Ok(()),
+        Err(error) if error.class.starts_with("htsjdk.tribble.") => {
+            Err(refused(&error.message.unwrap_or_default()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The index the sample map names, or the one beside the input.
+fn index_of(sample: &Sample) -> String {
+    let beside = || gatk_tools::index_feature_file::default_output(&sample.path);
+    sample.index.clone().unwrap_or_else(beside)
 }
 
 /// Each sample's header.
@@ -1051,7 +1094,7 @@ fn open_samples(samples: &[Sample]) -> Result<Vec<htsjdk_vcf::reader::VcfFile>, 
 /// The contigs the `.tbi` at `index` lists, in the file's order: htsjdk and htslib both name a
 /// contig when they meet its first record.
 pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
-    let contigs = crate::index_places::tabix_contigs(index)?;
+    let contigs = gatk_engine::feature_index::tabix(index).ok()??;
     Some(contigs.into_iter().map(|(name, _)| name).collect())
 }
 
@@ -1085,12 +1128,7 @@ impl Row<'_> {
         &self,
         size: usize,
     ) -> Result<impl Iterator<Item = Result<Lines, Thrown>> + '_, Thrown> {
-        let sample = self.sample;
-        let index = sample
-            .index
-            .clone()
-            .unwrap_or_else(|| format!("{}.tbi", sample.path));
-        let places = Places::read(&index).map(Arc::new);
+        let places = Places::read(&index_of(self.sample)).map(Arc::new);
         let open = move |at: usize| self.lines_in(at, places.as_ref(), size);
         let first = (!self.intervals.is_empty()).then(|| open(0)).transpose()?;
         let later = (1..self.intervals.len()).flat_map(move |at| {

@@ -33,10 +33,9 @@ use std::io::Read;
 use gatk_engine::bgzf::decompress_all;
 use gatk_engine::lean_record::{Fields, Lean};
 use gatk_engine::read_validation::{decode_header, report, Validation};
-use gatk_engine::reads::{ask_for_cigar, decoded, ReadsError, SAM_FORMAT};
-use htsjdk_bam::build_index::BuildIndexError;
+use gatk_engine::reads::{ask_for_cigar, decoded, ends_early, ReadsError, SAM_FORMAT};
 use htsjdk_bam::index::{BamIndexer, Chunk};
-use htsjdk_bam::reader::{BamStreamError, BamStreamReader};
+use htsjdk_bam::reader::BamStreamReader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 
@@ -166,10 +165,7 @@ pub fn build(
         return Err(IndexError::NotBam);
     }
     let header = BamStreamReader::new(Read::chain(&magic[..], &mut reader))
-        .map_err(|error| match error {
-            BamStreamError::Read(error) => IndexError::Unreadable(format!("{error:?}")),
-            BamStreamError::Io(error) => IndexError::Unreadable(format!("{error:?}")),
-        })?
+        .map_err(|_| IndexError::Unreadable("the header of the BAM does not read".to_string()))?
         .header;
     let text = decode_header(&header.raw_text)
         .and_then(|(text, errors)| report(&errors, Some(name), stringency).map(|()| text))
@@ -179,13 +175,18 @@ pub fn build(
         return Err(IndexError::NotCoordinateSorted);
     }
     let validation = Validation::new(&text, stringency, false);
-    index_reads(&mut reader, header.binary_sequences, validation.as_deref())
+    index_reads(
+        &mut reader,
+        name,
+        header.binary_sequences,
+        validation.as_deref(),
+    )
 }
 
 fn refused(error: ReadsError) -> IndexError {
     match error {
         ReadsError::Thrown { class, message } => IndexError::Read(class, message),
-        error => IndexError::Unreadable(format!("{error:?}")),
+        error => IndexError::Unreadable(format!("{error}")),
     }
 }
 
@@ -193,11 +194,12 @@ fn refused(error: ReadsError) -> IndexError {
 /// [`htsjdk_bam::build_index::build_bam_index`] feeds it from a whole file, refusals included.
 fn index_reads(
     reader: &mut htsjdk_bgzf::BgzfReader<impl Read>,
+    name: &str,
     sequences: Vec<(String, i32)>,
     validation: Option<&Validation>,
 ) -> Result<Vec<u8>, IndexError> {
-    let unreadable = |error: BuildIndexError| IndexError::Unreadable(format!("{error:?}"));
-    let truncated = |_| unreadable(BuildIndexError::Truncated);
+    let unreadable = || IndexError::Unreadable("a read of the BAM is cut".to_string());
+    let truncated = |_| unreadable();
     let (names, lengths): (Vec<String>, Vec<i32>) = sequences.into_iter().unzip();
     let mut indexer = Indexer::new(lengths);
     let mut bytes = Vec::new();
@@ -217,6 +219,13 @@ fn index_reads(
             0 => break,
             read => reader.read_exact(&mut bytes[read..]).map_err(truncated)?,
         }
+        // The block that was next is not the one read: it was empty.
+        // shortcut: so is a block of the length's four bytes alone, which no writer makes.
+        let block = |pointer| htsjdk_bgzf::vfp::block_address(pointer);
+        if block(reader.virtual_pos()) != block(start) && htsjdk_bgzf::vfp::block_offset(start) == 0
+        {
+            return Err(refused(ends_early(name)));
+        }
         let size = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         // A negative length is `decode`'s to refuse.
         bytes.resize(4 + size.max(0) as usize, 0);
@@ -224,7 +233,7 @@ fn index_reads(
         let end = reader.virtual_pos();
         let whole = || match decoded(&bytes) {
             Ok(Some(record)) => Ok(record),
-            Ok(None) => Err(unreadable(BuildIndexError::Truncated)),
+            Ok(None) => Err(unreadable()),
             Err(error) => Err(refused(error)),
         };
         let decoded;

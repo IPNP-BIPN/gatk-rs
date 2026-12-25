@@ -238,8 +238,7 @@ fn required(parser: &Parser, name: &str) -> Result<String, Thrown> {
 }
 
 fn open(path: &str) -> Result<ReferenceFileSource, Thrown> {
-    ReferenceFileSource::open(std::path::Path::new(path))
-        .map_err(|error| Thrown::user(format!("{error:?}")))
+    open_reference(path)
 }
 
 fn query(
@@ -248,7 +247,7 @@ fn query(
     start: i32,
     end: i32,
 ) -> Result<Vec<u8>, Thrown> {
-    (source.query_windowed(contig, start, end)).map_err(|error| Thrown::user(format!("{error:?}")))
+    Ok(source.query(contig, start, end))
 }
 
 impl Translators {

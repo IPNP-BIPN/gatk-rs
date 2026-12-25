@@ -114,7 +114,8 @@ fn the_streamed_index_is_the_whole_files() {
         let file = compress(&plain[..end], 1).expect("a file");
         assert_eq!(
             build(&file[..], "x.bam", Strict).map_err(|error| error.message()),
-            htsjdk_bam::build_index::build_bam_index(&file).map_err(|error| format!("{error:?}")),
+            htsjdk_bam::build_index::build_bam_index(&file)
+                .map_err(|_| "a read of the BAM is cut".to_string()),
             "{end} bytes"
         );
     }

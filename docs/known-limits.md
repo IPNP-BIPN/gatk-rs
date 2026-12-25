@@ -15,7 +15,7 @@ Compressed BGZF and BAM bytes may differ. A limit is one of four kinds:
    later htsjdk release fixes it, htsjdk-rs takes the fix and differs from the reference on purpose.
    gatk-rs does not carry these yet (section 4).
 
-Counts are as of 2026-11-24 (`origin/main` `43faae30`), section 2's as of 2026-12-22.
+Section 1 is as of 2026-12-25, section 2's counts as of 2026-12-22.
 
 ## 1. Port limitations
 
@@ -24,25 +24,28 @@ A refusal is the exception `gatk_rs::PortLimitation`
 impossible to mistake for a Java class, and its message ends "This message is the port's own and
 not GATK's." The status is non-zero, so a pipeline stops rather than continuing on a guess.
 
-There are 107 construction sites over 20 files, and about 45 more reasons reach it through helpers
-(`crates/gatk-cli/src/runners.rs` alone holds 65). By kind:
+The sites that stay, each with its reason, are the `sites` of
+[limits.json](../tools/reports/limits.json). By kind:
 
 | kind | what is refused |
 |---|---|
-| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; an indexless `--features-file` |
-| engine features | some GATK read filters; `-L unmapped`; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
-| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); CpxVariantInterpreter |
-| DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
-| JavaScript | Nashorn JavaScript in FilterVcf |
-| optional programs | R draws every plot (docs/plots.md); MUMmer 4 aligns for CompareReferences `--base-comparison FULL_ALIGNMENT` (section 2). Without them the run says what to install |
-| unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1 with a normal sample; GroundTruthReadsBuilder `--subsampling-ratio`: two runs of GATK differ (174 and 162 records, 11,682 and 11,702 lines) |
-| unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
-| JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
-| remote storage | HDFS, remote GenomicsDB workspaces (`gendb.gs://`) and Funcotator's remote data sources (its bundle's gnomAD, which is a `gs://` name in a config). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
+| another machine | a Spark master other than `local`; HDFS, remote GenomicsDB workspaces (`gendb.gs://`) and Funcotator's remote data sources (its bundle's gnomAD, which is a `gs://` name in a config). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
+| no stable answer in GATK | Mutect2 `--genotype-germline-sites-fraction` below 1 with a normal sample; GroundTruthReadsBuilder `--subsampling-ratio`: two runs of GATK differ (174 and 162 records, 11,682 and 11,702 lines). An object's address printed where a value is expected: a tag that is an array, a BED feature in Pileup `--metadata`. Several inputs whose headers are not all coordinate sorted. The debug files of the Spark callers over several partitions |
+| data GATK loses without a message | a BAM or a block compressed VCF with an end-of-file block in its middle; a `.vcf.gz` without an index damaged at a block's start; a `.tbi` or `.crai` that is cut or altered; a VCF edited after it was indexed (section 5) |
+| hash order past what was measured | a bucket of eight entries or more in a Java `HashMap` whose order decides the answer |
+| JEXL | a map or a block literal (`size({"a":1})`), an array's text, a method the port has not measured |
 | GenomicsDBImport | an input or a workspace on a remote file system; a GT that is empty, starts with its phase (`\|0/1`) or holds letters (GATK 4.7.0.0 ends with SIGSEGV, status 134); a sample column htslib cannot parse, which is letters in a number, more values than FORMAT has keys, or a FORMAT key the header does not declare (GATK 4.7.0.0 leaves the record out of the workspace, says nothing and exits 0); the update of a workspace whose arrays are not laid out as its `vidmap.json` says, or whose `callset.json` does not number its rows from 0 on |
+| flow reads | the `kr`/`ti` layouts, a `tp` that is no byte array, a `t0` that is no string |
+| Spark over several partitions | ReadsPipelineSpark `-ERC GVCF` or `--shuffle`; a SAM or CRAM read in several partitions, where they show in the output |
+| optional programs | R draws every plot (docs/plots.md); MUMmer 4 aligns for CompareReferences `--base-comparison FULL_ALIGNMENT` (section 2). Without them the run says what to install |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
+
+**A message is GATK's or names the port.** `tools/audit/internal_messages.py` lists the places that
+put a Rust value's Debug text in a message, and CI fails when a function gains one. 337 places had one
+when the count began (2026-12-23); 17 are left, each with the reason it cannot be read as GATK's, in
+`tools/audit/internal_messages.json`.
 
 picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped` ("not ported"),
 about 52 sites in picard-rs and 9 in htsjdk-rs.
@@ -53,8 +56,8 @@ through its codecs' rules, with these gaps, none of them silent:
 - `VariantFiltration --mask`, BaseRecalibrator `--known-sites` and VariantEval `--strat-intervals` and
   `--known-cnvs` read VCF, BCF, BED, interval_list, table, GFF3, pileup, counts and SV evidence
   as text, through the index as GATK does. The other codecs' files (RefSeq, SEG, MAF, GTF, `.config`,
-  binary evidence) are a `PortLimitation`: `VariantFiltration --mask g.seg` and `--mask g.refseq` are
-  exit 0 in GATK 4.7.0.0 and exit 3 in the port. Pileup `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
+  binary evidence) with their index are a `PortLimitation`: `VariantFiltration --mask g.seg` and
+  `--mask g.refseq` are exit 0 in GATK 4.7.0.0 and exit 3 in the port. Pileup `--metadata` reads the same and prints a VCF's records: a feature of another format over a locus is
   a `PortLimitation`, since GATK prints it as `htsjdk.tribble.bed.FullBEDFeature@6b14e7fb`, a number
   that changes from run to run.
 - A BCF given to VariantEval's `--eval` or `--comparison` counts for nothing: the report is all zeros and
@@ -84,7 +87,7 @@ where GATK's `IndexFeatureFile` and the Picard tools are exit 3 ("Start must be 
 
 **`IndexFeatureFile` indexes VCF, BCF, BED, GTF, pileup, `.counts.tsv` and SV evidence.** GATK
 4.7.0.0 also indexes an interval_list, a `.table`, a GFF3, a RefSeq table and a `.seg` (exit 0 on
-each); the port refuses them, exit 2, "no suitable codecs found".
+each); the port refuses them by name, exit 3, a `PortLimitation`.
 
 **Odd values and malformed files that end otherwise.** Measured on GATK 4.7.0.0, with the exit codes
 of GATK and of the port:
@@ -370,6 +373,33 @@ result that is short without a word is not one to copy.
 
 The other inputs of features (`--known-sites`, `--mask`, `--dbsnp`, `--resource`, `-V` with `-L`) are read
 through the index and answer as GATK does, the missed records included.
+
+**A damaged file that GATK takes for a shorter one is refused.** The port gives GATK's answer to a file
+that is cut or altered, its exception or its result (suites `damaged-files`, `side-files` and
+`reference-files`, run on GATK itself), but for the cases where GATK leaves out the rest, says nothing and
+exits 0. There it ends 3, and the message says at which byte, or to index the file again:
+
+| the file | what GATK 4.7.0.0 does |
+|---|---|
+| a BAM or a block-compressed VCF with an end-of-file block in its middle, as `cat a.bam b.bam` makes | stops at that block |
+| a `.vcf.gz` read without its index, whose next block does not begin as a gzip member does | takes the damage for the end of the file (`GZIPInputStream`) |
+| a `.tbi` that is cut or whose counts are altered | reads zeros past its end (`TabixReader`), and never returns from some |
+| a `.crai` that is cut or altered | takes what is before the damage for the whole index (`Scanner` drops the `IOException`) |
+
+GenomicsDBImport reads each sample through its index as GATK does. Where the index, a `.tbi` or a `.idx`,
+does not lead to the lines, GATK imports fewer records without a message, and the port refuses the import
+and leaves no workspace.
+
+GATK also says nothing of a BAM or VCF cut between two blocks, or between two records of its last one, when
+no index says how long it was. Nothing in such a file tells it from a whole one but the missing
+end-of-file block; the port answers as GATK does.
+
+**The reference is read in pieces of 256 kb** by HaplotypeCaller, Mutect2 and GenotypeGVCFs, where GATK's
+cache takes 1 Mb. The bases are the same; a damaged FASTA is met at the piece that holds the damage, so
+such a run can have written a few more records when it ends. Eight tools (CountReads, CountVariants,
+LeftAlignIndels, SplitNCigarReads, LeftAlignAndTrimVariants, SelectVariants, ReblockGVCF,
+UpdateVCFSequenceDictionary) exit 0 on an empty or cut FASTA whose index is sound, in GATK and in the
+port, as long as no base is asked for.
 
 ## 6. Covering arrays that compare refusals only
 

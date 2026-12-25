@@ -135,9 +135,12 @@ pub fn original_alignment_value(read: &BamRecord, header: &SamHeader) -> String 
     } else {
         "+"
     };
-    let edit_distance = match read.tags.get(Tag::new(EDIT_DISTANCE_TAG)) {
-        Some(TagValue::Int(value)) => value.to_string(),
-        Some(other) => format!("{other:?}"),
+    let edit_distance = match gatk_readfilter::attribute_as_integer(read, EDIT_DISTANCE_TAG) {
+        Some(Some(value)) => value.to_string(),
+        Some(None) => gatk_engine::java_exception::throw(
+            "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch",
+            "Attribute NM not of (or convertible to) type integer".to_string(),
+        ),
         None => String::new(),
     };
     format!(

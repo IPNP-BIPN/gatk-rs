@@ -71,8 +71,8 @@ fn replay(text: &str, root: &std::path::Path) {
                 let path = format!("genomicsdb-query-dump/{name}");
                 std::fs::write(&path, corpus::decode_base64(encoded)).expect("a fixture");
                 if name.ends_with(".g.vcf") {
-                    // The importer reads the whole input and asks only that its index be there.
-                    std::fs::write(format!("{path}.idx"), b"").expect("an index");
+                    let ran = gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(String::from));
+                    assert_eq!(ran.status, 0, "{}", ran.stderr);
                 }
             }
             ["argv", label, _] => labels.push(label.to_string()),
@@ -328,7 +328,8 @@ fn a_query_on_threads_is_the_query() {
         }
         let path = root.join(format!("s{sample}.g.vcf")).display().to_string();
         std::fs::write(&path, text).expect("a fixture");
-        std::fs::write(format!("{path}.idx"), b"").expect("an index");
+        let ran = gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(String::from));
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
         import.extend(["-V".to_string(), path]);
     }
     let rest = ["-L", "chr1", "-L", "chr2", "--genomicsdb-workspace-path"];
@@ -416,11 +417,7 @@ fn plain_records_are_inert(workspace: &str, reference: &str) -> (usize, usize) {
     struct Reference(gatk_engine::reference::ReferenceFileSource);
     impl gatk_tools::gvcf_blocks::ReferenceBase for Reference {
         fn base(&mut self, contig: &str, position: i64) -> u8 {
-            self.0
-                .query_windowed(contig, position as i32, position as i32)
-                .ok()
-                .and_then(|bases| bases.first().copied())
-                .unwrap_or(b'N')
+            self.0.base(contig, position as i32)
         }
     }
     let mut reference = Reference(

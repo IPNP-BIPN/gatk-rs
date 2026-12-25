@@ -156,9 +156,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             "Null object is not allowed here.".to_string(),
         ));
     };
-    let mut reference =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let mut reference = open_reference(&reference_path)?;
     let output = scalar(parser, "matrix-file-csv").unwrap_or_default();
     write_file(&output, b"")?;
     let alleles_path = scalar(parser, "alleles-file-vcf").unwrap_or_default();
@@ -292,9 +290,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                 start: span.start,
                 end: span.end,
             };
-            let ref_bases = reference
-                .query(&span.contig, span.start, span.end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let ref_bases = reference.query(&span.contig, span.start, span.end);
 
             if collapse_hmer_size > 0
                 && gatk_tools::haplotype_collapsing::needs_collapsing(
@@ -315,13 +311,13 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             let mut index_of_member: Vec<usize> = Vec::new();
             for member in &members {
                 let mut haplotype = Haplotype::new(&member.read_bases, false)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
                 let at = match distinct.iter().position(|known| *known == haplotype) {
                     Some(at) => at,
                     None => {
                         haplotype.set_genome_location(span_interval.clone());
-                        haplotype.set_cigar(&member.cigar).map_err(|error| {
-                            Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
+                        haplotype.set_cigar(&member.cigar).map_err(|_| {
+                            Thrown::non_user(PORT_FAILURE, "a haplotype and its CIGAR disagree")
                         })?;
                         distinct.push(haplotype);
                         distinct.len() - 1
@@ -395,14 +391,14 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                         Some(header),
                         0,
                     )
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+                    .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
                     let clipped = gatk_engine::clipping::hard_clip_to_region(
                         &clipped,
                         Some(header),
                         span.start,
                         span.end,
                     )
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+                    .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
                     if clipped.flags & 0x4 != 0 || clipped.cigar.elements.is_empty() {
                         continue;
                     }

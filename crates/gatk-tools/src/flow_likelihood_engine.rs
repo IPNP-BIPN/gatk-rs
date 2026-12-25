@@ -14,6 +14,8 @@
 //! modelled reads dropped against a threshold of their own: at most three errors at the expected
 //! rate per base and two at the filling value, both base-ten.
 
+use gatk_engine::caller_errors::{class_and_message, AsException};
+use gatk_engine::java_exception::{PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
@@ -60,6 +62,12 @@ impl Default for FlowEngineArguments {
     }
 }
 
+/// The two halves of a `class: message`.
+fn named(text: &str) -> (String, String) {
+    let (class, message) = class_and_message(text).expect("class: message");
+    (class.to_string(), message.to_string())
+}
+
 /// `FlowBasedAlignmentLikelihoodEngine`.
 #[derive(Debug, Clone)]
 pub struct FlowLikelihoodEngine {
@@ -82,16 +90,20 @@ pub enum FlowEngineError {
 }
 
 impl FlowEngineError {
-    /// A reference exception as `class: message`; anything else as the port describes it.
+    /// The failure as `class: message`.
     pub fn render(&self) -> String {
         match self {
             FlowEngineError::Read(error) if !error.port_limitation && !error.class.is_empty() => {
                 format!("{}: {}", error.class, error.message)
             }
+            FlowEngineError::Read(error) => format!("{PORT_LIMITATION}: {}", error.message),
             FlowEngineError::Thrown(class, message) => {
                 format!("{}: {message}", crate::hc_region::qualified_class(class))
             }
-            other => format!("{other:?}"),
+            FlowEngineError::Likelihoods(message) => match class_and_message(message) {
+                Some(_) => message.clone(),
+                None => format!("{PORT_FAILURE}: {message}"),
+            },
         }
     }
 }
@@ -137,10 +149,10 @@ impl FlowLikelihoodEngine {
             reads.to_vec(),
             values,
         )
-        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         if !self.filter_poorly_modeled {
             return Ok(result);
         }
@@ -165,7 +177,7 @@ impl FlowLikelihoodEngine {
                     fixed(true)
                 }
             })
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         Ok(result)
     }
 
@@ -393,7 +405,7 @@ impl ReadLikelihoodEngine {
         match self {
             ReadLikelihoodEngine::PairHmm(engine) => engine
                 .compute_read_likelihoods(haplotypes, samples, reads)
-                .map_err(|e| format!("{e:?}")),
+                .map_err(|e| e.exception()),
             ReadLikelihoodEngine::FlowBased(engine) => engine
                 .compute_read_likelihoods(haplotypes, header, samples, reads)
                 .map_err(|e| e.render()),
@@ -414,7 +426,7 @@ impl ReadLikelihoodEngine {
         match self {
             ReadLikelihoodEngine::PairHmm(engine) => engine
                 .compute_read_likelihoods_owned(haplotypes, samples, reads)
-                .map_err(|e| format!("{e:?}")),
+                .map_err(|e| e.exception()),
             _ => self.compute_read_likelihoods(haplotypes, header, samples, &reads),
         }
     }
@@ -450,10 +462,7 @@ impl ReadLikelihoodEngine {
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
                 filter_poorly_modeled: true,
             };
-            engine.check().map_err(|e| match e {
-                FlowEngineError::Thrown(class, message) => (class.to_string(), message),
-                other => ("GATKException".to_string(), format!("{other:?}")),
-            })?;
+            engine.check().map_err(|e| named(&e.render()))?;
             return Ok(ReadLikelihoodEngine::FlowBasedHmm(engine));
         }
         if let Some(flow) = flow {
@@ -468,7 +477,7 @@ impl ReadLikelihoodEngine {
         }
         gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine::new(likelihoods.clone())
             .map(ReadLikelihoodEngine::PairHmm)
-            .map_err(|e| ("IllegalArgumentException".to_string(), format!("{e:?}")))
+            .map_err(|e| named(&e.exception()))
     }
 }
 
@@ -547,10 +556,10 @@ impl FlowHmmEngine {
             reads.to_vec(),
             values,
         )
-        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         if !self.filter_poorly_modeled {
             return Ok(result);
         }
@@ -578,7 +587,7 @@ impl FlowHmmEngine {
                     maximum
                 }
             })
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         Ok(result)
     }
 
@@ -632,7 +641,7 @@ impl FlowHmmEngine {
             {
                 Some(params) => {
                     let (gop, gcp) = gatk_engine::dragstr::dragstr_impute(params, bases)
-                        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+                        .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
                     let signed = |v: Vec<u8>| v.into_iter().map(|q| q as i8).collect::<Vec<_>>();
                     (signed(gop.clone()), signed(gop), signed(gcp))
                 }

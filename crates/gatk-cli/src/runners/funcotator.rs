@@ -746,7 +746,7 @@ fn create_factories(
         if gencode.is_some_and(|version| version < 19) {
             return Err(uninitialized(&gtf_uri));
         }
-        missing_companion_refusal(&fasta_path.display().to_string())?;
+        fasta_dictionary(&fasta_path.display().to_string())?;
         let genes = over_lines(gtf_path, |lines| fe::parse_gtf(lines, gencode))?;
         let genes = genes.map_err(engine_thrown)?;
         let name = source.properties["name"].clone();
@@ -1086,8 +1086,7 @@ struct ReferenceBases {
 
 impl ReferenceBases {
     fn open(path: &str, b37: bool) -> Result<Self, Thrown> {
-        let source = gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let source = open_reference(path)?;
         Ok(ReferenceBases {
             source: source.into(),
             b37,
@@ -1107,11 +1106,7 @@ impl fe::Reference for ReferenceBases {
             return Vec::new();
         }
         let contig = queried_contig(self.b37, contig);
-        let read = (self.source.borrow_mut()).query_windowed(&contig, start as i32, end as i32);
-        read.unwrap_or_else(|error| {
-            (self.refused).replace(Some(Thrown::user(format!("{error:?}"))));
-            Vec::new()
-        })
+        (self.source.borrow_mut()).query(&contig, start as i32, end as i32)
     }
     fn length(&self, contig: &str) -> i64 {
         let contig = queried_contig(self.b37, contig);
@@ -1719,9 +1714,9 @@ pub fn funcotate_segments(parser: &Parser) -> Outcome {
                     i64::from(segment.start),
                     vec![
                         htsjdk_vcf::allele::Allele::from_str(&reference_allele.0, true)
-                            .map_err(|e| Thrown::user(format!("{e:?}")))?,
+                            .map_err(|e| Thrown::user(format!("{e}")))?,
                         htsjdk_vcf::allele::Allele::from_str(&alternate.0, false)
-                            .map_err(|e| Thrown::user(format!("{e:?}")))?,
+                            .map_err(|e| Thrown::user(format!("{e}")))?,
                     ],
                 );
                 record.stop = i64::from(segment.end);
@@ -1791,7 +1786,7 @@ fn segment_attribute_order(
     attributes: &[(String, String)],
 ) -> Result<Vec<String>, Thrown> {
     use gatk_engine::java_hash::JavaHashMap;
-    let crowded = |error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}"));
+    let crowded = |error| Thrown::non_user(PORT_LIMITATION, format!("{error}"));
     let mut converted: JavaHashMap<String, ()> = JavaHashMap::new();
     converted.insert("END".to_string(), ());
     for key in annotations.keys() {

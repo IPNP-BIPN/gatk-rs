@@ -1224,6 +1224,13 @@ impl BlockCombiner {
     pub fn end_of_input(&mut self) {
         self.emit_current_block();
     }
+
+    /// The end of a Spark partition: the next record comes to a combiner of its own.
+    pub fn next_partition(&mut self) {
+        self.emit_current_block();
+        self.next_available_start = -1;
+        self.contig_of_next_available_start = None;
+    }
 }
 
 /// `ReblockingGVCFBlockCombiner.isHomRef`: "consider ./. with no PL a GQ0 hom ref".
