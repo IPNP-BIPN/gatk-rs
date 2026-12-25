@@ -12,6 +12,7 @@
   "tools": {
     "IndexFeatureFile": {
       "rows": 10,
+      "array": "894d4329d90934d0",
       "accepted": 7,
       "rejected": 3,
       "distinct_outputs": 7,
@@ -22,6 +23,7 @@
     },
     "PrintBGZFBlockInformation": {
       "rows": 6,
+      "array": "93147e4042954d7c",
       "accepted": 4,
       "rejected": 2,
       "distinct_outputs": 2,
@@ -32,6 +34,7 @@
     },
     "CountReads": {
       "rows": 21,
+      "array": "a35e9c4b1b20bfba",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 3,
@@ -42,6 +45,7 @@
     },
     "CountVariants": {
       "rows": 32,
+      "array": "3e36ab0818da5808",
       "accepted": 15,
       "rejected": 17,
       "distinct_outputs": 4,
@@ -52,6 +56,7 @@
     },
     "CreateHadoopBamSplittingIndex": {
       "rows": 11,
+      "array": "8df318bce0aa1d07",
       "accepted": 8,
       "rejected": 3,
       "distinct_outputs": 7,
@@ -62,6 +67,7 @@
     },
     "PrintReads": {
       "rows": 21,
+      "array": "8bed18248753b594",
       "accepted": 6,
       "rejected": 15,
       "distinct_outputs": 6,
@@ -74,6 +80,7 @@
     },
     "GatherVcfsCloud": {
       "rows": 11,
+      "array": "5478e251c896da73",
       "accepted": 5,
       "rejected": 6,
       "distinct_outputs": 2,
@@ -84,6 +91,7 @@
     },
     "ApplyBQSR": {
       "rows": 26,
+      "array": "004ac1e69c6d31da",
       "accepted": 11,
       "rejected": 15,
       "distinct_outputs": 11,
@@ -96,6 +104,7 @@
     },
     "CountBases": {
       "rows": 21,
+      "array": "948bf6539a378b06",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 3,
@@ -106,6 +115,7 @@
     },
     "FlagStat": {
       "rows": 21,
+      "array": "d6e2b513dcf439ad",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 3,
@@ -116,6 +126,7 @@
     },
     "CountReadsSpark": {
       "rows": 20,
+      "array": "325bb9dd031ac9e9",
       "accepted": 11,
       "rejected": 9,
       "distinct_outputs": 6,
@@ -126,6 +137,7 @@
     },
     "CountBasesSpark": {
       "rows": 20,
+      "array": "4102762ced7203f2",
       "accepted": 11,
       "rejected": 9,
       "distinct_outputs": 6,
@@ -136,6 +148,7 @@
     },
     "FlagStatSpark": {
       "rows": 20,
+      "array": "c494ae9b92a48793",
       "accepted": 11,
       "rejected": 9,
       "distinct_outputs": 6,
@@ -146,6 +159,7 @@
     },
     "CountVariantsSpark": {
       "rows": 21,
+      "array": "fd7f84a8a640efac",
       "accepted": 12,
       "rejected": 9,
       "distinct_outputs": 5,
@@ -156,6 +170,7 @@
     },
     "PrintReadsSpark": {
       "rows": 25,
+      "array": "a59d926b0a3a4325",
       "accepted": 14,
       "rejected": 11,
       "distinct_outputs": 9,
@@ -166,6 +181,7 @@
     },
     "PileupSpark": {
       "rows": 25,
+      "array": "dc33203273580ae7",
       "accepted": 17,
       "rejected": 8,
       "distinct_outputs": 6,
@@ -179,6 +195,7 @@
     },
     "BaseRecalibratorSpark": {
       "rows": 27,
+      "array": "6b1b2cd50afc792a",
       "accepted": 17,
       "rejected": 10,
       "distinct_outputs": 4,
@@ -192,6 +209,7 @@
     },
     "ApplyBQSRSpark": {
       "rows": 26,
+      "array": "69facfd83bb40d4e",
       "accepted": 17,
       "rejected": 9,
       "distinct_outputs": 12,
@@ -202,6 +220,7 @@
     },
     "BQSRPipelineSpark": {
       "rows": 24,
+      "array": "9d9e7aae8e6687c8",
       "accepted": 13,
       "rejected": 11,
       "distinct_outputs": 11,
@@ -215,6 +234,7 @@
     },
     "SortSamSpark": {
       "rows": 26,
+      "array": "b4dca4adc0529095",
       "accepted": 17,
       "rejected": 9,
       "distinct_outputs": 12,
@@ -225,6 +245,7 @@
     },
     "PrintVariantsSpark": {
       "rows": 27,
+      "array": "a4b71696167e7bde",
       "accepted": 19,
       "rejected": 8,
       "distinct_outputs": 5,
@@ -238,6 +259,7 @@
     },
     "RevertSamSpark": {
       "rows": 29,
+      "array": "e7745598d6d28adf",
       "accepted": 16,
       "rejected": 13,
       "distinct_outputs": 15,
@@ -251,6 +273,7 @@
     },
     "CollectInsertSizeMetricsSpark": {
       "rows": 22,
+      "array": "1f3f58122f5f18de",
       "accepted": 14,
       "rejected": 8,
       "distinct_outputs": 14,
@@ -263,6 +286,7 @@
     },
     "CompareDuplicatesSpark": {
       "rows": 21,
+      "array": "646806ba79826d7b",
       "accepted": 15,
       "rejected": 6,
       "distinct_outputs": 11,
@@ -273,6 +297,7 @@
     },
     "CollectMultipleMetricsSpark": {
       "rows": 23,
+      "array": "a619ce3405a259b3",
       "accepted": 23,
       "rejected": 0,
       "distinct_outputs": 23,
@@ -285,6 +310,7 @@
     },
     "MarkDuplicatesSpark": {
       "rows": 29,
+      "array": "7f811512e54cf5f9",
       "accepted": 22,
       "rejected": 7,
       "distinct_outputs": 22,
@@ -299,6 +325,7 @@
     },
     "CollectAllelicCountsSpark": {
       "rows": 28,
+      "array": "5896a34dffc81301",
       "accepted": 15,
       "rejected": 13,
       "distinct_outputs": 6,
@@ -312,6 +339,7 @@
     },
     "BwaSpark": {
       "rows": 15,
+      "array": "80d2f96fd1b91aee",
       "accepted": 12,
       "rejected": 3,
       "distinct_outputs": 6,
@@ -325,6 +353,7 @@
     },
     "BwaAndMarkDuplicatesPipelineSpark": {
       "rows": 19,
+      "array": "4586a15f7d472593",
       "accepted": 11,
       "rejected": 8,
       "distinct_outputs": 6,
@@ -335,6 +364,7 @@
     },
     "ParallelCopyGCSDirectoryIntoHDFSSpark": {
       "rows": 15,
+      "array": "163b4107cb74aaba",
       "accepted": 0,
       "rejected": 15,
       "distinct_outputs": 0,
@@ -345,6 +375,7 @@
     },
     "PathSeqBwaSpark": {
       "rows": 17,
+      "array": "da6ef4ad59bcb8e0",
       "accepted": 12,
       "rejected": 5,
       "distinct_outputs": 9,
@@ -355,6 +386,7 @@
     },
     "PathSeqPipelineSpark": {
       "rows": 21,
+      "array": "214b22945438e002",
       "accepted": 13,
       "rejected": 8,
       "distinct_outputs": 13,
@@ -367,6 +399,7 @@
     },
     "FindBadGenomicKmersSpark": {
       "rows": 18,
+      "array": "01c88cce4ef446e0",
       "accepted": 12,
       "rejected": 6,
       "distinct_outputs": 5,
@@ -377,6 +410,7 @@
     },
     "CalcMetadataSpark": {
       "rows": 22,
+      "array": "85b74ae1d0fd47b9",
       "accepted": 20,
       "rejected": 2,
       "distinct_outputs": 16,
@@ -387,6 +421,7 @@
     },
     "ExtractSVEvidenceSpark": {
       "rows": 27,
+      "array": "db9fbd62697bdc61",
       "accepted": 17,
       "rejected": 10,
       "distinct_outputs": 12,
@@ -399,45 +434,53 @@
       ]
     },
     "DiscoverVariantsFromContigAlignmentsSAMSpark": {
-      "rows": 19,
-      "accepted": 13,
-      "rejected": 6,
-      "distinct_outputs": 5,
-      "matched": 19,
-      "t": 2,
-      "share": 1.0,
-      "normalised": [
-        "error-log-time",
-        "error-spark-task"
-      ]
-    },
-    "SvDiscoverFromLocalAssemblyContigAlignmentsSpark": {
       "rows": 20,
-      "accepted": 12,
-      "rejected": 8,
-      "distinct_outputs": 6,
+      "array": "6c3de17334869e73",
+      "accepted": 14,
+      "rejected": 6,
+      "distinct_outputs": 14,
       "matched": 20,
       "t": 2,
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task"
+        "error-spark-task",
+        "start-time"
       ]
     },
-    "CpxVariantReInterpreterSpark": {
-      "rows": 18,
-      "accepted": 13,
-      "rejected": 5,
-      "distinct_outputs": 6,
-      "matched": 18,
+    "SvDiscoverFromLocalAssemblyContigAlignmentsSpark": {
+      "rows": 20,
+      "array": "9c0b086125746539",
+      "accepted": 11,
+      "rejected": 9,
+      "distinct_outputs": 11,
+      "matched": 20,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time"
+        "error-log-time",
+        "error-spark-task",
+        "start-time"
+      ]
+    },
+    "CpxVariantReInterpreterSpark": {
+      "rows": 19,
+      "array": "c02a799dda473e5d",
+      "accepted": 16,
+      "rejected": 3,
+      "distinct_outputs": 16,
+      "matched": 19,
+      "t": 2,
+      "share": 1.0,
+      "normalised": [
+        "error-log-time",
+        "error-spark-task",
+        "start-time"
       ]
     },
     "HtsgetReader": {
       "rows": 12,
+      "array": "428355a47d736599",
       "accepted": 9,
       "rejected": 3,
       "distinct_outputs": 3,
@@ -447,11 +490,12 @@
       "normalised": []
     },
     "HaplotypeCallerSpark": {
-      "rows": 57,
-      "accepted": 27,
-      "rejected": 30,
-      "distinct_outputs": 19,
-      "matched": 57,
+      "rows": 53,
+      "array": "21d0a70918976695",
+      "accepted": 20,
+      "rejected": 33,
+      "distinct_outputs": 18,
+      "matched": 53,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -460,11 +504,12 @@
       ]
     },
     "ReadsPipelineSpark": {
-      "rows": 57,
-      "accepted": 24,
-      "rejected": 33,
-      "distinct_outputs": 15,
-      "matched": 57,
+      "rows": 58,
+      "array": "17b73cb3b157ab9c",
+      "accepted": 22,
+      "rejected": 36,
+      "distinct_outputs": 13,
+      "matched": 58,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -474,6 +519,7 @@
     },
     "PathSeqFilterSpark": {
       "rows": 22,
+      "array": "a3f9c52aa1e2f8b0",
       "accepted": 15,
       "rejected": 7,
       "distinct_outputs": 15,
@@ -486,6 +532,7 @@
     },
     "PathSeqScoreSpark": {
       "rows": 18,
+      "array": "3409ac80c280b154",
       "accepted": 10,
       "rejected": 8,
       "distinct_outputs": 10,
@@ -498,6 +545,7 @@
     },
     "PlotDenoisedCopyRatios": {
       "rows": 11,
+      "array": "30d8f0841fbb01bb",
       "accepted": 6,
       "rejected": 5,
       "distinct_outputs": 3,
@@ -511,6 +559,7 @@
     },
     "PlotModeledSegments": {
       "rows": 11,
+      "array": "1688a24135054632",
       "accepted": 5,
       "rejected": 6,
       "distinct_outputs": 3,
@@ -524,6 +573,7 @@
     },
     "DetermineGermlineContigPloidy": {
       "rows": 18,
+      "array": "0ed93d52f0a7797c",
       "accepted": 8,
       "rejected": 10,
       "distinct_outputs": 5,
@@ -534,6 +584,7 @@
     },
     "GermlineCNVCaller": {
       "rows": 19,
+      "array": "4135fc030535bd5d",
       "accepted": 12,
       "rejected": 7,
       "distinct_outputs": 12,
@@ -543,31 +594,36 @@
       "normalised": []
     },
     "PostprocessGermlineCNVCalls": {
-      "rows": 20,
-      "accepted": 6,
+      "rows": 21,
+      "array": "e154d30ae4ec8506",
+      "accepted": 7,
       "rejected": 14,
-      "distinct_outputs": 2,
-      "matched": 20,
+      "distinct_outputs": 7,
+      "matched": 21,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "ScoreVariantAnnotations": {
-      "rows": 30,
-      "accepted": 8,
-      "rejected": 22,
-      "distinct_outputs": 11,
-      "matched": 30,
+      "rows": 32,
+      "array": "a3b54607ae4b234d",
+      "accepted": 9,
+      "rejected": 23,
+      "distinct_outputs": 15,
+      "matched": 32,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "hdf5-tree"
+        "hdf5-tree",
+        "start-time"
       ]
     },
     "TrainVariantAnnotationsModel": {
       "rows": 11,
+      "array": "1bf6d564611d7819",
       "accepted": 3,
       "rejected": 8,
       "distinct_outputs": 3,
@@ -581,6 +637,7 @@
     },
     "NVScoreVariants": {
       "rows": 10,
+      "array": "7f1998f492c4261d",
       "accepted": 0,
       "rejected": 10,
       "distinct_outputs": 0,
@@ -590,39 +647,46 @@
       "normalised": []
     },
     "FindBreakpointEvidenceSpark": {
-      "rows": 27,
-      "accepted": 24,
-      "rejected": 3,
-      "distinct_outputs": 19,
-      "matched": 27,
+      "rows": 31,
+      "array": "011a0a53e97dbd74",
+      "accepted": 27,
+      "rejected": 4,
+      "distinct_outputs": 16,
+      "matched": 31,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "StructuralVariationDiscoveryPipelineSpark": {
-      "rows": 30,
-      "accepted": 26,
-      "rejected": 4,
-      "distinct_outputs": 20,
-      "matched": 30,
-      "t": 2,
-      "share": 1.0,
-      "normalised": []
-    },
-    "GenomicsDBImport": {
-      "rows": 22,
-      "accepted": 19,
-      "rejected": 3,
-      "distinct_outputs": 19,
-      "matched": 22,
+      "rows": 29,
+      "array": "a59d8c395af32abb",
+      "accepted": 24,
+      "rejected": 5,
+      "distinct_outputs": 22,
+      "matched": 29,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "genomicsdb-names"
+        "start-time"
+      ]
+    },
+    "GenomicsDBImport": {
+      "rows": 24,
+      "array": "913ee20041b25835",
+      "accepted": 18,
+      "rejected": 6,
+      "distinct_outputs": 18,
+      "matched": 24,
+      "t": 2,
+      "share": 1.0,
+      "normalised": [
+        "genomicsdb-names",
+        "genomicsdb-tiles"
       ]
     },
     "ExtractOriginalAlignmentRecordsByNameSpark": {
       "rows": 25,
+      "array": "a116dc607b8c00f2",
       "accepted": 18,
       "rejected": 7,
       "distinct_outputs": 8,
@@ -632,34 +696,39 @@
       "normalised": []
     },
     "MeanQualityByCycleSpark": {
-      "rows": 23,
-      "accepted": 16,
-      "rejected": 7,
-      "distinct_outputs": 16,
-      "matched": 23,
+      "rows": 25,
+      "array": "327b750ee4adba0f",
+      "accepted": 17,
+      "rejected": 8,
+      "distinct_outputs": 17,
+      "matched": 25,
       "t": 2,
       "share": 1.0,
       "normalised": [
+        "pdf-shape",
         "start-time"
       ]
     },
     "QualityScoreDistributionSpark": {
-      "rows": 23,
+      "rows": 26,
+      "array": "082ddc03c855b898",
       "accepted": 17,
-      "rejected": 6,
+      "rejected": 9,
       "distinct_outputs": 17,
-      "matched": 23,
+      "matched": 26,
       "t": 2,
       "share": 1.0,
       "normalised": [
+        "pdf-shape",
         "start-time"
       ]
     },
     "CollectBaseDistributionByCycleSpark": {
       "rows": 22,
-      "accepted": 15,
-      "rejected": 7,
-      "distinct_outputs": 15,
+      "array": "ad3a04b4bf573678",
+      "accepted": 17,
+      "rejected": 5,
+      "distinct_outputs": 17,
       "matched": 22,
       "t": 2,
       "share": 1.0,
@@ -669,6 +738,7 @@
     },
     "CollectQualityYieldMetricsSpark": {
       "rows": 20,
+      "array": "2449039f65c9c2f2",
       "accepted": 14,
       "rejected": 6,
       "distinct_outputs": 14,
@@ -681,6 +751,7 @@
     },
     "CountBasesInReference": {
       "rows": 19,
+      "array": "ff7d979e90ae788d",
       "accepted": 8,
       "rejected": 11,
       "distinct_outputs": 4,
@@ -691,6 +762,7 @@
     },
     "SplitIntervals": {
       "rows": 25,
+      "array": "30ed4334b86f8ac5",
       "accepted": 13,
       "rejected": 12,
       "distinct_outputs": 8,
@@ -701,6 +773,7 @@
     },
     "Pileup": {
       "rows": 18,
+      "array": "afd0cf12d879d3dc",
       "accepted": 12,
       "rejected": 6,
       "distinct_outputs": 7,
@@ -711,6 +784,7 @@
     },
     "PreprocessIntervals": {
       "rows": 20,
+      "array": "0a94460d81317477",
       "accepted": 10,
       "rejected": 10,
       "distinct_outputs": 4,
@@ -721,6 +795,7 @@
     },
     "GetSampleName": {
       "rows": 21,
+      "array": "3bb7e49d3c622205",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 2,
@@ -731,6 +806,7 @@
     },
     "PrintDistantMates": {
       "rows": 19,
+      "array": "5bc662b23b39f78d",
       "accepted": 10,
       "rejected": 9,
       "distinct_outputs": 10,
@@ -743,6 +819,7 @@
     },
     "CompareIntervalLists": {
       "rows": 7,
+      "array": "72e3f02ee9a2117e",
       "accepted": 3,
       "rejected": 4,
       "distinct_outputs": 1,
@@ -753,6 +830,7 @@
     },
     "FixMisencodedBaseQualityReads": {
       "rows": 21,
+      "array": "a616438930945aad",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 9,
@@ -765,6 +843,7 @@
     },
     "AnnotateIntervals": {
       "rows": 19,
+      "array": "b4788eea86d94b49",
       "accepted": 10,
       "rejected": 9,
       "distinct_outputs": 4,
@@ -775,6 +854,7 @@
     },
     "CheckPileup": {
       "rows": 21,
+      "array": "c93e3648ade9ecf8",
       "accepted": 10,
       "rejected": 11,
       "distinct_outputs": 4,
@@ -785,6 +865,7 @@
     },
     "FastaReferenceMaker": {
       "rows": 21,
+      "array": "a58208ef378908e9",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 6,
@@ -795,6 +876,7 @@
     },
     "CollectReadCounts": {
       "rows": 21,
+      "array": "bc0a510b6a7785ed",
       "accepted": 8,
       "rejected": 13,
       "distinct_outputs": 5,
@@ -807,6 +889,7 @@
     },
     "GetPileupSummaries": {
       "rows": 19,
+      "array": "f49b3cc96d4e7748",
       "accepted": 7,
       "rejected": 12,
       "distinct_outputs": 3,
@@ -817,6 +900,7 @@
     },
     "UnmarkDuplicates": {
       "rows": 19,
+      "array": "950692c3b4bf5fdd",
       "accepted": 10,
       "rejected": 9,
       "distinct_outputs": 10,
@@ -829,6 +913,7 @@
     },
     "CalculateContamination": {
       "rows": 8,
+      "array": "ca1a38e218c57d33",
       "accepted": 8,
       "rejected": 0,
       "distinct_outputs": 6,
@@ -839,6 +924,7 @@
     },
     "PrintReadsHeader": {
       "rows": 19,
+      "array": "6263c9f640edd501",
       "accepted": 11,
       "rejected": 8,
       "distinct_outputs": 3,
@@ -849,6 +935,7 @@
     },
     "RevertBaseQualityScores": {
       "rows": 19,
+      "array": "33b4cdc2300c13f6",
       "accepted": 10,
       "rejected": 9,
       "distinct_outputs": 10,
@@ -861,6 +948,7 @@
     },
     "AddOriginalAlignmentTags": {
       "rows": 26,
+      "array": "e884507b59591226",
       "accepted": 16,
       "rejected": 10,
       "distinct_outputs": 16,
@@ -873,6 +961,7 @@
     },
     "LeftAlignIndels": {
       "rows": 19,
+      "array": "3076a182b881d088",
       "accepted": 10,
       "rejected": 9,
       "distinct_outputs": 10,
@@ -885,6 +974,7 @@
     },
     "DumpTabixIndex": {
       "rows": 7,
+      "array": "f3105b387e7f1851",
       "accepted": 3,
       "rejected": 4,
       "distinct_outputs": 2,
@@ -895,6 +985,7 @@
     },
     "ReadAnonymizer": {
       "rows": 22,
+      "array": "a6cbf562ef4d93f1",
       "accepted": 6,
       "rejected": 16,
       "distinct_outputs": 6,
@@ -906,17 +997,19 @@
       ]
     },
     "PrintFileDiagnostics": {
-      "rows": 6,
-      "accepted": 4,
-      "rejected": 2,
-      "distinct_outputs": 2,
-      "matched": 6,
+      "rows": 15,
+      "array": "ea00fd0c58088831",
+      "accepted": 12,
+      "rejected": 3,
+      "distinct_outputs": 10,
+      "matched": 15,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "SplitReads": {
       "rows": 20,
+      "array": "91beb8158e21d562",
       "accepted": 10,
       "rejected": 10,
       "distinct_outputs": 10,
@@ -929,6 +1022,7 @@
     },
     "ClipReads": {
       "rows": 24,
+      "array": "22e994617035866b",
       "accepted": 10,
       "rejected": 14,
       "distinct_outputs": 10,
@@ -941,6 +1035,7 @@
     },
     "SplitNCigarReads": {
       "rows": 21,
+      "array": "f8b4f0368e6eb1be",
       "accepted": 13,
       "rejected": 8,
       "distinct_outputs": 13,
@@ -952,17 +1047,21 @@
       ]
     },
     "MethylationTypeCaller": {
-      "rows": 21,
-      "accepted": 11,
+      "rows": 20,
+      "array": "184916d0a351a4c1",
+      "accepted": 10,
       "rejected": 10,
-      "distinct_outputs": 4,
-      "matched": 21,
+      "distinct_outputs": 10,
+      "matched": 20,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "BaseRecalibrator": {
       "rows": 24,
+      "array": "8e6f8ff75279ad2a",
       "accepted": 13,
       "rejected": 11,
       "distinct_outputs": 9,
@@ -972,17 +1071,19 @@
       "normalised": []
     },
     "GtfToBed": {
-      "rows": 20,
-      "accepted": 10,
-      "rejected": 10,
-      "distinct_outputs": 4,
-      "matched": 20,
+      "rows": 19,
+      "array": "be4098f70173f726",
+      "accepted": 11,
+      "rejected": 8,
+      "distinct_outputs": 7,
+      "matched": 19,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "CallableLoci": {
       "rows": 18,
+      "array": "efb6efe847ac00b0",
       "accepted": 10,
       "rejected": 8,
       "distinct_outputs": 9,
@@ -993,6 +1094,7 @@
     },
     "ShiftFasta": {
       "rows": 20,
+      "array": "6d6bb7977086841e",
       "accepted": 7,
       "rejected": 13,
       "distinct_outputs": 4,
@@ -1003,6 +1105,7 @@
     },
     "TransferReadTags": {
       "rows": 21,
+      "array": "20a668762f3fb1ed",
       "accepted": 7,
       "rejected": 14,
       "distinct_outputs": 7,
@@ -1015,6 +1118,7 @@
     },
     "PostProcessReadsForRSEM": {
       "rows": 19,
+      "array": "249f82b2e8bac8a0",
       "accepted": 10,
       "rejected": 9,
       "distinct_outputs": 10,
@@ -1027,6 +1131,7 @@
     },
     "VariantsToTable": {
       "rows": 25,
+      "array": "61a5912833f2fc57",
       "accepted": 13,
       "rejected": 12,
       "distinct_outputs": 7,
@@ -1037,6 +1142,7 @@
     },
     "CompareBaseQualities": {
       "rows": 11,
+      "array": "fdd3db8dbac59a47",
       "accepted": 4,
       "rejected": 7,
       "distinct_outputs": 3,
@@ -1047,36 +1153,46 @@
     },
     "RemoveNearbyIndels": {
       "rows": 24,
-      "accepted": 16,
-      "rejected": 8,
-      "distinct_outputs": 10,
+      "array": "16348edc45bb9c6f",
+      "accepted": 17,
+      "rejected": 7,
+      "distinct_outputs": 17,
       "matched": 24,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "UpdateVCFSequenceDictionary": {
       "rows": 26,
-      "accepted": 13,
-      "rejected": 13,
-      "distinct_outputs": 7,
+      "array": "951cff8596f92da5",
+      "accepted": 14,
+      "rejected": 12,
+      "distinct_outputs": 14,
       "matched": 26,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "SelectVariants": {
       "rows": 53,
-      "accepted": 28,
-      "rejected": 25,
-      "distinct_outputs": 10,
+      "array": "0b832f1e9aec3c88",
+      "accepted": 27,
+      "rejected": 26,
+      "distinct_outputs": 27,
       "matched": 53,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "CheckReferenceCompatibility": {
       "rows": 21,
+      "array": "009232139c9ed341",
       "accepted": 10,
       "rejected": 11,
       "distinct_outputs": 4,
@@ -1087,6 +1203,7 @@
     },
     "CalculateMixingFractions": {
       "rows": 30,
+      "array": "550eddea74f6f5da",
       "accepted": 15,
       "rejected": 15,
       "distinct_outputs": 4,
@@ -1097,6 +1214,7 @@
     },
     "AnnotateVcfWithExpectedAlleleFraction": {
       "rows": 27,
+      "array": "e46eb393c4be218f",
       "accepted": 13,
       "rejected": 14,
       "distinct_outputs": 5,
@@ -1106,17 +1224,21 @@
       "normalised": []
     },
     "AnnotateVcfWithBamDepth": {
-      "rows": 25,
-      "accepted": 10,
-      "rejected": 15,
-      "distinct_outputs": 6,
-      "matched": 25,
+      "rows": 29,
+      "array": "a4ef241ef04c416b",
+      "accepted": 12,
+      "rejected": 17,
+      "distinct_outputs": 12,
+      "matched": 29,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "CountFalsePositives": {
       "rows": 23,
+      "array": "d715a2413c494568",
       "accepted": 15,
       "rejected": 8,
       "distinct_outputs": 7,
@@ -1127,6 +1249,7 @@
     },
     "EvaluateInfoFieldConcordance": {
       "rows": 20,
+      "array": "0e463ff6c062b98e",
       "accepted": 6,
       "rejected": 14,
       "distinct_outputs": 2,
@@ -1137,6 +1260,7 @@
     },
     "CallCopyRatioSegments": {
       "rows": 8,
+      "array": "dd566be852ef57bf",
       "accepted": 5,
       "rejected": 3,
       "distinct_outputs": 3,
@@ -1146,19 +1270,22 @@
       "normalised": []
     },
     "VariantFiltration": {
-      "rows": 23,
-      "accepted": 19,
+      "rows": 24,
+      "array": "755ac7d4ee7f87c7",
+      "accepted": 20,
       "rejected": 4,
-      "distinct_outputs": 15,
-      "matched": 23,
+      "distinct_outputs": 20,
+      "matched": 24,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "CollectAllelicCounts": {
       "rows": 22,
+      "array": "2824a416f4037d76",
       "accepted": 7,
       "rejected": 15,
       "distinct_outputs": 5,
@@ -1169,6 +1296,7 @@
     },
     "FilterIntervals": {
       "rows": 11,
+      "array": "5f30d7a46d169374",
       "accepted": 5,
       "rejected": 6,
       "distinct_outputs": 4,
@@ -1179,6 +1307,7 @@
     },
     "GetNormalArtifactData": {
       "rows": 19,
+      "array": "40be942f2f0d46ca",
       "accepted": 11,
       "rejected": 8,
       "distinct_outputs": 3,
@@ -1189,6 +1318,7 @@
     },
     "ValidateVariants": {
       "rows": 35,
+      "array": "654177f0694deb4d",
       "accepted": 21,
       "rejected": 14,
       "distinct_outputs": 1,
@@ -1199,16 +1329,20 @@
     },
     "LeftAlignAndTrimVariants": {
       "rows": 22,
-      "accepted": 14,
-      "rejected": 8,
-      "distinct_outputs": 9,
+      "array": "3ee9efe04fff504b",
+      "accepted": 15,
+      "rejected": 7,
+      "distinct_outputs": 15,
       "matched": 22,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "GatherBQSRReports": {
       "rows": 6,
+      "array": "0b2761c53da3307e",
       "accepted": 6,
       "rejected": 0,
       "distinct_outputs": 4,
@@ -1218,17 +1352,21 @@
       "normalised": []
     },
     "Concordance": {
-      "rows": 16,
-      "accepted": 12,
-      "rejected": 4,
-      "distinct_outputs": 9,
-      "matched": 16,
+      "rows": 18,
+      "array": "d6512803a82f2e4f",
+      "accepted": 17,
+      "rejected": 1,
+      "distinct_outputs": 17,
+      "matched": 18,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "DepthOfCoverage": {
       "rows": 20,
+      "array": "c550bcb84ad07cce",
       "accepted": 8,
       "rejected": 12,
       "distinct_outputs": 4,
@@ -1238,17 +1376,21 @@
       "normalised": []
     },
     "CalculateGenotypePosteriors": {
-      "rows": 25,
-      "accepted": 19,
+      "rows": 24,
+      "array": "9b789925f05db818",
+      "accepted": 18,
       "rejected": 6,
-      "distinct_outputs": 12,
-      "matched": 25,
+      "distinct_outputs": 18,
+      "matched": 24,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "DenoiseReadCounts": {
       "rows": 20,
+      "array": "c237009a8e06d559",
       "accepted": 17,
       "rejected": 3,
       "distinct_outputs": 12,
@@ -1259,6 +1401,7 @@
     },
     "ModelSegments": {
       "rows": 19,
+      "array": "a0b6d1da04975db1",
       "accepted": 13,
       "rejected": 6,
       "distinct_outputs": 13,
@@ -1269,16 +1412,20 @@
     },
     "ValidateBasicSomaticShortMutations": {
       "rows": 24,
-      "accepted": 16,
-      "rejected": 8,
-      "distinct_outputs": 8,
+      "array": "97d52a8b0caa5f5d",
+      "accepted": 15,
+      "rejected": 9,
+      "distinct_outputs": 15,
       "matched": 24,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "ConvertCountsToDepthFile": {
       "rows": 22,
+      "array": "acc4b2542b509258",
       "accepted": 10,
       "rejected": 12,
       "distinct_outputs": 6,
@@ -1289,8 +1436,9 @@
     },
     "PrintReadCounts": {
       "rows": 18,
-      "accepted": 13,
-      "rejected": 5,
+      "array": "42181f8b5f27b7f0",
+      "accepted": 11,
+      "rejected": 7,
       "distinct_outputs": 4,
       "matched": 18,
       "t": 2,
@@ -1299,6 +1447,7 @@
     },
     "CollectSVEvidence": {
       "rows": 21,
+      "array": "3347944c5062c783",
       "accepted": 12,
       "rejected": 9,
       "distinct_outputs": 4,
@@ -1309,6 +1458,7 @@
     },
     "FastaAlternateReferenceMaker": {
       "rows": 21,
+      "array": "ef433003f0aa70ea",
       "accepted": 9,
       "rejected": 12,
       "distinct_outputs": 7,
@@ -1319,6 +1469,7 @@
     },
     "CompareReferences": {
       "rows": 24,
+      "array": "26690cbd8129c9b5",
       "accepted": 7,
       "rejected": 17,
       "distinct_outputs": 5,
@@ -1329,6 +1480,7 @@
     },
     "PathSeqBuildReferenceTaxonomy": {
       "rows": 9,
+      "array": "ecc615f002869a4b",
       "accepted": 8,
       "rejected": 1,
       "distinct_outputs": 7,
@@ -1338,39 +1490,43 @@
       "normalised": []
     },
     "PathSeqBuildKmers": {
-      "rows": 8,
-      "accepted": 8,
+      "rows": 9,
+      "array": "52e7df4ec60a3237",
+      "accepted": 9,
       "rejected": 0,
-      "distinct_outputs": 7,
-      "matched": 8,
+      "distinct_outputs": 8,
+      "matched": 9,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "CondenseDepthEvidence": {
-      "rows": 29,
-      "accepted": 24,
-      "rejected": 5,
-      "distinct_outputs": 7,
-      "matched": 29,
+      "rows": 28,
+      "array": "3559a050172fdb4e",
+      "accepted": 22,
+      "rejected": 6,
+      "distinct_outputs": 11,
+      "matched": 28,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "PrintSVEvidence": {
-      "rows": 17,
-      "accepted": 7,
-      "rejected": 10,
-      "distinct_outputs": 3,
-      "matched": 17,
+      "rows": 21,
+      "array": "5fbb597c46537fef",
+      "accepted": 17,
+      "rejected": 4,
+      "distinct_outputs": 9,
+      "matched": 21,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "SiteDepthtoBAF": {
       "rows": 19,
-      "accepted": 17,
-      "rejected": 2,
+      "array": "7e90654b6a033ca7",
+      "accepted": 14,
+      "rejected": 5,
       "distinct_outputs": 7,
       "matched": 19,
       "t": 2,
@@ -1379,6 +1535,7 @@
     },
     "MergeMutectStats": {
       "rows": 7,
+      "array": "d3a3e1ab9bdfd688",
       "accepted": 5,
       "rejected": 2,
       "distinct_outputs": 4,
@@ -1389,6 +1546,7 @@
     },
     "GatherPileupSummaries": {
       "rows": 6,
+      "array": "dca8412e5f550697",
       "accepted": 4,
       "rejected": 2,
       "distinct_outputs": 4,
@@ -1399,6 +1557,7 @@
     },
     "GatherNormalArtifactData": {
       "rows": 6,
+      "array": "4ba64568a79e8182",
       "accepted": 6,
       "rejected": 0,
       "distinct_outputs": 4,
@@ -1409,6 +1568,7 @@
     },
     "MergeAnnotatedRegions": {
       "rows": 26,
+      "array": "f133ef8cdb8d0e2b",
       "accepted": 17,
       "rejected": 9,
       "distinct_outputs": 4,
@@ -1419,6 +1579,7 @@
     },
     "MergeAnnotatedRegionsByAnnotation": {
       "rows": 27,
+      "array": "183e6df6a1274aaf",
       "accepted": 16,
       "rejected": 11,
       "distinct_outputs": 7,
@@ -1429,6 +1590,7 @@
     },
     "TagGermlineEvents": {
       "rows": 24,
+      "array": "65ca29c07b372529",
       "accepted": 15,
       "rejected": 9,
       "distinct_outputs": 4,
@@ -1439,6 +1601,7 @@
     },
     "GatherTranches": {
       "rows": 8,
+      "array": "a8abc9c4b9407ed0",
       "accepted": 6,
       "rejected": 2,
       "distinct_outputs": 5,
@@ -1449,6 +1612,7 @@
     },
     "NuMTFilterTool": {
       "rows": 26,
+      "array": "8a2c6d9bddd7bd84",
       "accepted": 18,
       "rejected": 8,
       "distinct_outputs": 8,
@@ -1461,6 +1625,7 @@
     },
     "MTLowHeteroplasmyFilterTool": {
       "rows": 26,
+      "array": "f4f441756ec67b42",
       "accepted": 18,
       "rejected": 8,
       "distinct_outputs": 9,
@@ -1472,17 +1637,19 @@
       ]
     },
     "ExampleMultiFeatureWalker": {
-      "rows": 28,
-      "accepted": 20,
-      "rejected": 8,
-      "distinct_outputs": 2,
-      "matched": 28,
+      "rows": 30,
+      "array": "c688008e372d253a",
+      "accepted": 26,
+      "rejected": 4,
+      "distinct_outputs": 7,
+      "matched": 30,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "CalculateAverageCombinedAnnotations": {
       "rows": 27,
+      "array": "35ef779f1ea4ff2e",
       "accepted": 20,
       "rejected": 7,
       "distinct_outputs": 7,
@@ -1494,34 +1661,39 @@
       ]
     },
     "FilterVariantTranches": {
-      "rows": 19,
+      "rows": 17,
+      "array": "a49489cc0badc728",
       "accepted": 9,
-      "rejected": 10,
-      "distinct_outputs": 4,
-      "matched": 19,
+      "rejected": 8,
+      "distinct_outputs": 9,
+      "matched": 17,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "ApplyVQSR": {
       "rows": 24,
-      "accepted": 9,
-      "rejected": 15,
-      "distinct_outputs": 7,
+      "array": "49e28bab7fb831b7",
+      "accepted": 10,
+      "rejected": 14,
+      "distinct_outputs": 10,
       "matched": 24,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "SVStratify": {
       "rows": 17,
-      "accepted": 11,
-      "rejected": 6,
-      "distinct_outputs": 9,
+      "array": "e132f5603f3e224f",
+      "accepted": 9,
+      "rejected": 8,
+      "distinct_outputs": 6,
       "matched": 17,
       "t": 2,
       "share": 1.0,
@@ -1530,11 +1702,12 @@
       ]
     },
     "SVConcordance": {
-      "rows": 23,
+      "rows": 24,
+      "array": "ad232814bfdc715f",
       "accepted": 15,
-      "rejected": 8,
-      "distinct_outputs": 9,
-      "matched": 23,
+      "rejected": 9,
+      "distinct_outputs": 10,
+      "matched": 24,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -1542,11 +1715,12 @@
       ]
     },
     "SVCluster": {
-      "rows": 24,
-      "accepted": 15,
-      "rejected": 9,
-      "distinct_outputs": 11,
-      "matched": 24,
+      "rows": 28,
+      "array": "790ecbe0f8e7cc54",
+      "accepted": 20,
+      "rejected": 8,
+      "distinct_outputs": 16,
+      "matched": 28,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -1555,9 +1729,10 @@
     },
     "GroupedSVCluster": {
       "rows": 24,
-      "accepted": 18,
-      "rejected": 6,
-      "distinct_outputs": 13,
+      "array": "f436e41cf6513150",
+      "accepted": 15,
+      "rejected": 9,
+      "distinct_outputs": 10,
       "matched": 24,
       "t": 2,
       "share": 1.0,
@@ -1566,23 +1741,26 @@
       ]
     },
     "JointGermlineCNVSegmentation": {
-      "rows": 23,
-      "accepted": 23,
+      "rows": 29,
+      "array": "cea4884fa3487991",
+      "accepted": 29,
       "rejected": 0,
-      "distinct_outputs": 17,
-      "matched": 23,
+      "distinct_outputs": 29,
+      "matched": 29,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "SVAnnotate": {
-      "rows": 22,
-      "accepted": 17,
+      "rows": 20,
+      "array": "ed8546bd3b906cb4",
+      "accepted": 15,
       "rejected": 5,
       "distinct_outputs": 11,
-      "matched": 22,
+      "matched": 20,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -1591,6 +1769,7 @@
     },
     "ReferenceBlockConcordance": {
       "rows": 28,
+      "array": "3c602245e1f456ad",
       "accepted": 20,
       "rejected": 8,
       "distinct_outputs": 20,
@@ -1603,6 +1782,7 @@
     },
     "CombineSegmentBreakpoints": {
       "rows": 27,
+      "array": "7c56194a50ead645",
       "accepted": 14,
       "rejected": 13,
       "distinct_outputs": 6,
@@ -1612,41 +1792,46 @@
       "normalised": []
     },
     "MergeMutect2CallsWithMC3": {
-      "rows": 26,
-      "accepted": 18,
+      "rows": 27,
+      "array": "ce13959573bee797",
+      "accepted": 19,
       "rejected": 8,
-      "distinct_outputs": 5,
-      "matched": 26,
+      "distinct_outputs": 19,
+      "matched": 27,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "FilterFuncotations": {
-      "rows": 18,
-      "accepted": 11,
-      "rejected": 7,
+      "rows": 19,
+      "array": "87cb1e470a94ef4a",
+      "accepted": 14,
+      "rejected": 5,
       "distinct_outputs": 7,
-      "matched": 18,
-      "t": 2,
-      "share": 1.0,
-      "normalised": [
-        "md5-of-compressed"
-      ]
-    },
-    "AnalyzeCovariates": {
-      "rows": 11,
-      "accepted": 7,
-      "rejected": 4,
-      "distinct_outputs": 5,
-      "matched": 11,
+      "matched": 19,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
+    "AnalyzeCovariates": {
+      "rows": 11,
+      "array": "803e6446ae16d508",
+      "accepted": 8,
+      "rejected": 3,
+      "distinct_outputs": 7,
+      "matched": 11,
+      "t": 2,
+      "share": 1.0,
+      "normalised": [
+        "pdf-shape"
+      ]
+    },
     "CollectF1R2Counts": {
       "rows": 27,
+      "array": "317ef178713db40e",
       "accepted": 26,
       "rejected": 1,
       "distinct_outputs": 11,
@@ -1660,18 +1845,21 @@
     },
     "CreateSomaticPanelOfNormals": {
       "rows": 21,
+      "array": "62406a667f42366e",
       "accepted": 14,
       "rejected": 7,
-      "distinct_outputs": 8,
+      "distinct_outputs": 14,
       "matched": 21,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "SplitCRAM": {
       "rows": 11,
+      "array": "ed02e4d4f3b81f96",
       "accepted": 5,
       "rejected": 6,
       "distinct_outputs": 4,
@@ -1681,19 +1869,22 @@
       "normalised": []
     },
     "FilterMutectCalls": {
-      "rows": 25,
-      "accepted": 19,
-      "rejected": 6,
-      "distinct_outputs": 15,
-      "matched": 25,
+      "rows": 27,
+      "array": "3e6016ea060e9dc7",
+      "accepted": 20,
+      "rejected": 7,
+      "distinct_outputs": 20,
+      "matched": 27,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-dated",
+        "start-time"
       ]
     },
     "ComposeSTRTableFile": {
       "rows": 23,
+      "array": "44807940859d6d24",
       "accepted": 21,
       "rejected": 2,
       "distinct_outputs": 21,
@@ -1706,6 +1897,7 @@
     },
     "CalibrateDragstrModel": {
       "rows": 21,
+      "array": "f77794f3a8dd6f95",
       "accepted": 10,
       "rejected": 11,
       "distinct_outputs": 10,
@@ -1716,6 +1908,7 @@
     },
     "LearnReadOrientationModel": {
       "rows": 12,
+      "array": "b733fd96b29337e4",
       "accepted": 9,
       "rejected": 3,
       "distinct_outputs": 8,
@@ -1728,6 +1921,7 @@
     },
     "GeneExpressionEvaluation": {
       "rows": 20,
+      "array": "e307ee05c3d11309",
       "accepted": 14,
       "rejected": 6,
       "distinct_outputs": 11,
@@ -1738,6 +1932,7 @@
     },
     "AddFlowBaseQuality": {
       "rows": 30,
+      "array": "9a8701dcc42ebaa6",
       "accepted": 29,
       "rejected": 1,
       "distinct_outputs": 29,
@@ -1750,6 +1945,7 @@
     },
     "AddFlowSNVQuality": {
       "rows": 28,
+      "array": "dac8fed23ea9e5ec",
       "accepted": 25,
       "rejected": 3,
       "distinct_outputs": 25,
@@ -1762,6 +1958,7 @@
     },
     "FlowPairHMMAlignReadsToHaplotypes": {
       "rows": 38,
+      "array": "3cc2e836e852287e",
       "accepted": 28,
       "rejected": 10,
       "distinct_outputs": 15,
@@ -1771,17 +1968,21 @@
       "normalised": []
     },
     "FlowFeatureMapper": {
-      "rows": 26,
-      "accepted": 20,
-      "rejected": 6,
-      "distinct_outputs": 16,
-      "matched": 26,
+      "rows": 28,
+      "array": "8290086fc7504e02",
+      "accepted": 24,
+      "rejected": 4,
+      "distinct_outputs": 24,
+      "matched": 28,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "CRAMIssue8768Detector": {
       "rows": 11,
+      "array": "032933bb055aeceb",
       "accepted": 10,
       "rejected": 1,
       "distinct_outputs": 6,
@@ -1791,61 +1992,75 @@
       "normalised": []
     },
     "CombineGVCFs": {
-      "rows": 30,
+      "rows": 29,
+      "array": "a659afa2eaee1014",
       "accepted": 17,
-      "rejected": 13,
-      "distinct_outputs": 13,
-      "matched": 30,
+      "rejected": 12,
+      "distinct_outputs": 17,
+      "matched": 29,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "GenotypeGVCFs": {
-      "rows": 54,
-      "accepted": 33,
-      "rejected": 21,
-      "distinct_outputs": 17,
-      "matched": 54,
+      "rows": 60,
+      "array": "bf80a4a3f91956cf",
+      "accepted": 40,
+      "rejected": 20,
+      "distinct_outputs": 40,
+      "matched": 60,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "ReblockGVCF": {
-      "rows": 62,
-      "accepted": 27,
-      "rejected": 35,
-      "distinct_outputs": 11,
-      "matched": 62,
+      "rows": 60,
+      "array": "78801edfe19bd461",
+      "accepted": 26,
+      "rejected": 34,
+      "distinct_outputs": 26,
+      "matched": 60,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "GnarlyGenotyper": {
       "rows": 37,
-      "accepted": 22,
-      "rejected": 15,
-      "distinct_outputs": 13,
+      "array": "a4766538b60bb517",
+      "accepted": 20,
+      "rejected": 17,
+      "distinct_outputs": 20,
       "matched": 37,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "VariantEval": {
-      "rows": 83,
-      "accepted": 39,
-      "rejected": 44,
-      "distinct_outputs": 37,
-      "matched": 83,
+      "rows": 82,
+      "array": "2d6784133d13939f",
+      "accepted": 42,
+      "rejected": 40,
+      "distinct_outputs": 39,
+      "matched": 82,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "VariantAnnotator": {
-      "rows": 132,
-      "accepted": 76,
-      "rejected": 56,
-      "distinct_outputs": 74,
-      "matched": 132,
+      "rows": 135,
+      "array": "44194dd13eea2458",
+      "accepted": 80,
+      "rejected": 55,
+      "distinct_outputs": 76,
+      "matched": 135,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -1853,27 +2068,30 @@
       ]
     },
     "GroundTruthScorer": {
-      "rows": 35,
-      "accepted": 24,
-      "rejected": 11,
-      "distinct_outputs": 12,
-      "matched": 35,
+      "rows": 33,
+      "array": "d538739777c32634",
+      "accepted": 17,
+      "rejected": 16,
+      "distinct_outputs": 15,
+      "matched": 33,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "GroundTruthReadsBuilder": {
-      "rows": 35,
-      "accepted": 24,
-      "rejected": 11,
+      "rows": 40,
+      "array": "4e8b6ad062c4af7b",
+      "accepted": 31,
+      "rejected": 9,
       "distinct_outputs": 13,
-      "matched": 35,
+      "matched": 40,
       "t": 2,
       "share": 1.0,
       "normalised": []
     },
     "HaplotypeBasedVariantRecaller": {
       "rows": 46,
+      "array": "e5951ff064e896a9",
       "accepted": 26,
       "rejected": 20,
       "distinct_outputs": 17,
@@ -1886,6 +2104,7 @@
     },
     "CreateReadCountPanelOfNormals": {
       "rows": 23,
+      "array": "00f9bc5ceb76a621",
       "accepted": 15,
       "rejected": 8,
       "distinct_outputs": 15,
@@ -1898,11 +2117,12 @@
       ]
     },
     "AlleleFrequencyQC": {
-      "rows": 32,
+      "rows": 30,
+      "array": "0f9709aa90ecbd10",
       "accepted": 11,
-      "rejected": 21,
+      "rejected": 19,
       "distinct_outputs": 4,
-      "matched": 32,
+      "matched": 30,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -1912,6 +2132,7 @@
     },
     "AnalyzeSaturationMutagenesis": {
       "rows": 21,
+      "array": "fd8ba960c0c275d7",
       "accepted": 12,
       "rejected": 9,
       "distinct_outputs": 8,
@@ -1922,6 +2143,7 @@
     },
     "LocalAssembler": {
       "rows": 20,
+      "array": "fce9f226edb5ad00",
       "accepted": 12,
       "rejected": 8,
       "distinct_outputs": 11,
@@ -1934,6 +2156,7 @@
     },
     "BwaMemIndexImageCreator": {
       "rows": 15,
+      "array": "7af1cac44f30ed51",
       "accepted": 5,
       "rejected": 10,
       "distinct_outputs": 5,
@@ -1945,17 +2168,21 @@
       ]
     },
     "StructuralVariantDiscoverer": {
-      "rows": 34,
-      "accepted": 9,
-      "rejected": 25,
-      "distinct_outputs": 5,
-      "matched": 34,
+      "rows": 32,
+      "array": "daedc24f4a1ed32e",
+      "accepted": 11,
+      "rejected": 21,
+      "distinct_outputs": 11,
+      "matched": 32,
       "t": 2,
       "share": 1.0,
-      "normalised": []
+      "normalised": [
+        "start-time"
+      ]
     },
     "DownsampleByDuplicateSet": {
       "rows": 28,
+      "array": "60cb08be08670c77",
       "accepted": 7,
       "rejected": 21,
       "distinct_outputs": 7,
@@ -1968,6 +2195,7 @@
     },
     "ASEReadCounter": {
       "rows": 21,
+      "array": "58fca81954f58fb6",
       "accepted": 13,
       "rejected": 8,
       "distinct_outputs": 8,
@@ -1978,6 +2206,7 @@
     },
     "ConvertHeaderlessHadoopBamShardToBam": {
       "rows": 15,
+      "array": "ecfc2c94e4b5d62c",
       "accepted": 8,
       "rejected": 7,
       "distinct_outputs": 6,
@@ -1988,6 +2217,7 @@
     },
     "VCFComparator": {
       "rows": 55,
+      "array": "4341f0400da33465",
       "accepted": 22,
       "rejected": 33,
       "distinct_outputs": 1,
@@ -1998,6 +2228,7 @@
     },
     "FuncotatorDataSourceDownloader": {
       "rows": 18,
+      "array": "63617c8a3e4329ce",
       "accepted": 3,
       "rejected": 15,
       "distinct_outputs": 2,
@@ -2009,23 +2240,40 @@
       ]
     },
     "FuncotateSegments": {
-      "rows": 25,
-      "accepted": 11,
+      "rows": 24,
+      "array": "739435eadd85befe",
+      "accepted": 10,
       "rejected": 14,
-      "distinct_outputs": 9,
-      "matched": 25,
+      "distinct_outputs": 6,
+      "matched": 24,
       "t": 2,
       "share": 1.0,
       "normalised": [
+        "maf-header-order",
         "start-time"
       ]
     },
     "Funcotator": {
-      "rows": 32,
-      "accepted": 22,
-      "rejected": 10,
-      "distinct_outputs": 21,
-      "matched": 32,
+      "rows": 28,
+      "array": "d562cefba64f2c05",
+      "accepted": 16,
+      "rejected": 12,
+      "distinct_outputs": 16,
+      "matched": 28,
+      "t": 2,
+      "share": 1.0,
+      "normalised": [
+        "maf-header-order",
+        "start-time"
+      ]
+    },
+    "VariantRecalibrator": {
+      "rows": 31,
+      "array": "09d3d0eb6f6e151b",
+      "accepted": 25,
+      "rejected": 6,
+      "distinct_outputs": 25,
+      "matched": 31,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -2033,78 +2281,75 @@
         "start-time"
       ]
     },
-    "VariantRecalibrator": {
-      "rows": 27,
-      "accepted": 21,
-      "rejected": 6,
-      "distinct_outputs": 21,
-      "matched": 27,
-      "t": 2,
-      "share": 1.0,
-      "normalised": [
-        "md5-of-compressed"
-      ]
-    },
     "ExtractVariantAnnotations": {
-      "rows": 27,
-      "accepted": 22,
+      "rows": 28,
+      "array": "fec3012e7056e190",
+      "accepted": 23,
       "rejected": 5,
-      "distinct_outputs": 20,
-      "matched": 27,
+      "distinct_outputs": 23,
+      "matched": 28,
       "t": 2,
       "share": 1.0,
       "normalised": [
         "hdf5-tree",
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "FilterAlignmentArtifacts": {
       "rows": 24,
+      "array": "c46d4745fc61f17c",
       "accepted": 19,
       "rejected": 5,
-      "distinct_outputs": 15,
+      "distinct_outputs": 19,
       "matched": 24,
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed"
+        "md5-of-compressed",
+        "start-time"
       ]
     },
     "HaplotypeCaller": {
-      "rows": 56,
-      "accepted": 30,
+      "rows": 54,
+      "array": "3bf712b79b326108",
+      "accepted": 28,
       "rejected": 26,
-      "distinct_outputs": 27,
+      "distinct_outputs": 28,
+      "matched": 54,
+      "t": 2,
+      "share": 1.0,
+      "normalised": [
+        "identity-hashes",
+        "md5-of-compressed",
+        "start-time",
+        "tribble-mtime"
+      ]
+    },
+    "RampedHaplotypeCaller": {
+      "rows": 56,
+      "array": "e461c46471b76357",
+      "accepted": 33,
+      "rejected": 23,
+      "distinct_outputs": 33,
       "matched": 56,
       "t": 2,
       "share": 1.0,
       "normalised": [
         "identity-hashes",
         "md5-of-compressed",
-        "tribble-mtime"
-      ]
-    },
-    "RampedHaplotypeCaller": {
-      "rows": 58,
-      "accepted": 38,
-      "rejected": 20,
-      "distinct_outputs": 35,
-      "matched": 58,
-      "t": 2,
-      "share": 1.0,
-      "normalised": [
-        "identity-hashes",
-        "md5-of-compressed",
+        "start-time",
         "tribble-mtime",
         "zip-members"
       ]
     },
     "Mutect2": {
-      "rows": 39,
-      "accepted": 25,
-      "rejected": 14,
-      "distinct_outputs": 23,
-      "matched": 39,
+      "rows": 44,
+      "array": "2eee4474f4048ad8",
+      "accepted": 27,
+      "rejected": 17,
+      "distinct_outputs": 27,
+      "matched": 44,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -2112,12 +2357,14 @@
         "histogram-columns",
         "identity-hashes",
         "md5-of-compressed",
+        "start-time",
         "tar-members",
         "tribble-mtime"
       ]
     },
     "AddCommentsToBam": {
       "rows": 14,
+      "array": "71ba00e276f0cba7",
       "accepted": 11,
       "rejected": 3,
       "distinct_outputs": 8,
@@ -2130,6 +2377,7 @@
     },
     "BuildBamIndex": {
       "rows": 18,
+      "array": "05626c3458308ad4",
       "accepted": 9,
       "rejected": 9,
       "distinct_outputs": 3,
@@ -2140,6 +2388,7 @@
     },
     "CheckTerminatorBlock": {
       "rows": 12,
+      "array": "ef425be938dfc223",
       "accepted": 6,
       "rejected": 6,
       "distinct_outputs": 2,
@@ -2150,6 +2399,7 @@
     },
     "FilterVcf": {
       "rows": 22,
+      "array": "4add7fd8c18e5f3b",
       "accepted": 13,
       "rejected": 9,
       "distinct_outputs": 13,
@@ -2162,6 +2412,7 @@
     },
     "FixVcfHeader": {
       "rows": 19,
+      "array": "183f20f29bc6c5f1",
       "accepted": 7,
       "rejected": 12,
       "distinct_outputs": 7,
@@ -2174,6 +2425,7 @@
     },
     "GatherBamFiles": {
       "rows": 11,
+      "array": "2715c240a9befa7e",
       "accepted": 11,
       "rejected": 0,
       "distinct_outputs": 6,
@@ -2186,6 +2438,7 @@
     },
     "GatherVcfs": {
       "rows": 34,
+      "array": "9dfff2d43056ca64",
       "accepted": 16,
       "rejected": 18,
       "distinct_outputs": 8,
@@ -2199,6 +2452,7 @@
     },
     "MakeSitesOnlyVcf": {
       "rows": 16,
+      "array": "943f274cdfdd332c",
       "accepted": 13,
       "rejected": 3,
       "distinct_outputs": 7,
@@ -2211,6 +2465,7 @@
     },
     "MergeVcfs": {
       "rows": 27,
+      "array": "69b5a4eccc2d06b6",
       "accepted": 14,
       "rejected": 13,
       "distinct_outputs": 13,
@@ -2223,6 +2478,7 @@
     },
     "RenameSampleInVcf": {
       "rows": 15,
+      "array": "d774c693d23ff72f",
       "accepted": 8,
       "rejected": 7,
       "distinct_outputs": 4,
@@ -2235,6 +2491,7 @@
     },
     "SetNmAndUqTags": {
       "rows": 16,
+      "array": "a11f17fa7e9729f8",
       "accepted": 10,
       "rejected": 6,
       "distinct_outputs": 8,
@@ -2247,6 +2504,7 @@
     },
     "SetNmMdAndUqTags": {
       "rows": 16,
+      "array": "a11f17fa7e9729f8",
       "accepted": 10,
       "rejected": 6,
       "distinct_outputs": 8,
@@ -2259,6 +2517,7 @@
     },
     "SortVcf": {
       "rows": 16,
+      "array": "e78f8dc59ee89d23",
       "accepted": 11,
       "rejected": 5,
       "distinct_outputs": 7,
@@ -2271,6 +2530,7 @@
     },
     "SplitVcfs": {
       "rows": 34,
+      "array": "b4c1032340f3df74",
       "accepted": 16,
       "rejected": 18,
       "distinct_outputs": 16,
@@ -2283,6 +2543,7 @@
     },
     "UpdateVcfSequenceDictionary": {
       "rows": 18,
+      "array": "67579ad2cf0cf6ea",
       "accepted": 14,
       "rejected": 4,
       "distinct_outputs": 7,
@@ -2295,6 +2556,7 @@
     },
     "VcfFormatConverter": {
       "rows": 31,
+      "array": "042b40ca2b0544d0",
       "accepted": 14,
       "rejected": 17,
       "distinct_outputs": 12,
@@ -2307,6 +2569,7 @@
     },
     "VcfToIntervalList": {
       "rows": 12,
+      "array": "8be5750ccb441a40",
       "accepted": 8,
       "rejected": 4,
       "distinct_outputs": 5,
