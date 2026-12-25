@@ -1047,6 +1047,13 @@ const KNOWN: &[(&str, &str, &str)] = &[
          checkCrcs is false), and htsjdk-bgzf does as htsjdk does",
     ),
     (
+        "bgzf: pathseq_kmers.txt.gz:",
+        "htsjdk-rs Err(IncorrectHeaderSize), noodles Ok(39)",
+        "a file cut nine bytes into a block's header on purpose (`bgzf-cut`): noodles takes that \
+         for the end of the file, and GATK, whose answer the golden holds, refuses it as \
+         htsjdk-bgzf does",
+    ),
+    (
         "vcf: apply_vqsr_site_filtering.txt.gz:",
         "InvalidValue(\"VQSLOD\", InvalidFloat",
         "an input made malformed on purpose (VQSLOD=nonsense); htsjdk decodes INFO lazily and \
