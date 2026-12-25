@@ -81,6 +81,10 @@ same `Tool returned` value**. Those include what `create_output_vcf.py` does on 
 returned 1 with a truncated VCF on a symbolic allele without `END`, on an undefined INFO, FILTER, FORMAT
 or contig, on a breakend and on an empty file, and six-digit floats through htslib everywhere else.
 
+GATK's own `test2DModel` has one row on a rounding boundary: 20:110980 scores 1.755499840 at four
+threads and 1.755498886 at one under Rosetta, and GATK on the CI's x86-64 runner prints 1.756 where the
+port and GATK under Rosetta print 1.755.
+
 ## What #73 can claim, and what it cannot
 
 It can claim, under Rosetta at AVX2: encoding and all convolutions bit-identical at one thread, the

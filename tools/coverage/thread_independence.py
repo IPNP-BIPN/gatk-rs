@@ -25,6 +25,7 @@ sides there and counts as a refusal, so only the x86-64 run is the measurement.
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -94,8 +95,12 @@ def sample(rows, count):
 def digest(path):
     """A file's digest, with the wall clocks the arrays also mask taken out: a metrics file's
     start time, the date in a VCF's `##GATKCommandLine`, a Tribble index's last-modified time, a
-    tar.gz's entry times."""
+    tar.gz's entry times. A compressed VCF that has that date is taken as its text; any other as it is."""
     raw = path.read_bytes()
+    if path.name.endswith(".vcf.gz"):
+        text = gzip.decompress(raw)
+        if run_array.COMMAND_LINE_DATE.search(text.decode("latin-1")):
+            raw = text
     if raw.startswith(b"## htsjdk.samtools.metrics"):
         raw = run_array.without_start_time(raw.decode("utf-8")).encode()
     elif raw.startswith(b"##fileformat=VCF"):

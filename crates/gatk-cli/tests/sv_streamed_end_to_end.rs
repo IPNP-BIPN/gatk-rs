@@ -210,3 +210,53 @@ fn a_streamed_run_writes_what_a_whole_one_does() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GATK names the record it stopped at with its genotypes: the streamed run, which hands them to the
+/// cluster, must too. With `--fast-mode` too, where they are gone from the cluster itself.
+#[test]
+fn a_refused_record_is_named_with_its_genotypes() {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-sv-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(name).display().to_string();
+    let write = |name: &str, text: &str| std::fs::write(at(name), text).expect("an input");
+    calls(Path::new(&at("calls.vcf")), "call", 20, 0);
+    let bases = "A".repeat(600_000);
+    write("ref.fa", &format!(">chr1\n{bases}\n>chr2\n{bases}\n"));
+    write(
+        "ref.fa.fai",
+        "chr1\t600000\t6\t600000\t600001\nchr2\t600000\t600013\t600000\t600001\n",
+    );
+    write(
+        "ref.dict",
+        "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:600000\n@SQ\tSN:chr2\tLN:600000\n",
+    );
+    // No ploidy for `b`, which the clusters only `a` carries need.
+    write("ploidy.tsv", "SAMPLE\tchr1\tchr2\na\t2\t2\n");
+    for mode in ["true", "false"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+            .args(["SVCluster", "-R", &at("ref.fa"), "-V", &at("calls.vcf")])
+            .args(["--ploidy-table", &at("ploidy.tsv"), "--fast-mode", mode])
+            .args(["--algorithm", "SINGLE_LINKAGE", "-O", &at("out.vcf")])
+            .args([
+                "--pesr-breakend-window",
+                "0",
+                "--depth-breakend-window",
+                "0",
+            ])
+            .output()
+            .expect("the tool runs");
+        let said = String::from_utf8_lossy(&output.stderr);
+        if mode == "false" {
+            // Every sample is there: nothing is asked of the ploidy table.
+            assert!(output.status.success(), "{said}");
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(3), "{said}");
+        let named = said
+            .split(" GT=[[a ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{said}"));
+        assert!(named.contains("],[b "), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

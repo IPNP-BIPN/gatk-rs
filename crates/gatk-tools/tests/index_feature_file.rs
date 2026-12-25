@@ -417,3 +417,15 @@ fn a_line_without_a_feature_counts_with_the_next() {
         assert_eq!(blocks[0].start, bed.find(line).unwrap() as i64, "{contig}");
     }
 }
+
+/// `IndexFeatureFileIntegrationTest#testCompressedBCF2_2Index`: no codec, whatever the output's name.
+#[test]
+fn a_compressed_bcf_has_no_codec() {
+    let refusal =
+        gatk_tools::index_feature_file::check_codec("a.bcf.blockgz.gz", "/a.bcf.blockgz.gz");
+    assert_eq!(
+        refusal.unwrap_err().message(),
+        "Cannot read file:///a.bcf.blockgz.gz because no suitable codecs found"
+    );
+    assert!(gatk_tools::index_feature_file::check_codec("a.vcf.gz", "/a.vcf.gz").is_ok());
+}
