@@ -1053,6 +1053,17 @@ pub fn build_from(
     })
 }
 
+/// The codec of a block compressed name is looked for before [`check_output`], and none reads a BCF
+/// there: its codec takes the file's first bytes as they are.
+pub fn check_codec(file_name: &str, path: &str) -> Result<(), Refusal> {
+    if index_kind(file_name) == IndexKind::Tabix && IndexCodec::for_file(file_name).is_none() {
+        return Err(Refusal::NoSuitableCodecs {
+            path: path.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// The two lists a caller needs when it holds an explicit output: a block compressed input refuses
 /// anything that does not end `.tbi`, and a plain one takes whatever it is given.
 pub fn check_output(file_name: &str, output_name: &str, path: &str) -> Result<(), Refusal> {

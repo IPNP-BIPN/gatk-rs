@@ -201,6 +201,7 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     } else {
         decode(&bytes, &input).map_err(refused)?
     };
+    index_feature_file::check_codec(&input, &input).map_err(refused)?;
     index_feature_file::check_output(&input, &name, &input).map_err(refused)?;
     // A block compressed input gets a tabix index, whose positions are the pointers a BGZF reader
     // reports rather than offsets into the text, so it is handed the FILE and not what is in it.
