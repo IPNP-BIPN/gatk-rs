@@ -974,13 +974,16 @@ mod tests {
             "vc.getReference().length() == 1",
             "AF.0 > 0.4",
             "size(ALLELES) == 2",
-            "vc.genotype.A.isHet() and vc.genotype.0.isHet() and vc.genotype['A'].dp == 12",
+            "vc.genotype.A.isHet() and vc.genotype.0.isHet() and vc.genotype['A'].DP == 12",
             "vc.genotype.Z == null and vc.alternateAllele.0.length() == 2",
             "vc.attribute.QD > 5.0",
             "vc.getSource() == 'Unknown' and vc.source == 'Unknown'",
         ] {
             assert_eq!(answer(text, None, false), Ok(true), "{text}");
         }
+        // A property no getter has is null after an element, where after a name it is refused.
+        assert_eq!(answer("vc.genotype['A'].dp == 12", None, false), Ok(false));
+        assert!(answer("vc.genotype.A.dp > 5", None, false).is_err());
         // The genotype's names come first, and a filter's name is any part of their text.
         for (text, sample) in [
             ("isHet == 1 and GQ > 20 and DP == 12", 0),
