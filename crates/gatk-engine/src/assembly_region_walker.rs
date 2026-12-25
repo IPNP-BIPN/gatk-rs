@@ -126,6 +126,7 @@ impl WalkerError {
                 "java.lang.IllegalStateException"
             }
             WalkerError::ReadState(ReadStateError::Malformed(_)) => MALFORMED_READ,
+            WalkerError::ReadState(ReadStateError::NoContig) => "java.lang.NullPointerException",
             WalkerError::Region(error) => error.class(),
             WalkerError::Reads(_) => "UserException",
             _ => "java.lang.IllegalStateException",
@@ -141,6 +142,11 @@ impl WalkerError {
             ),
             WalkerError::Region(error) => error.message(),
             WalkerError::ReadState(ReadStateError::Malformed(message)) => message.clone(),
+            WalkerError::ReadState(ReadStateError::NoContig) => {
+                "Cannot invoke \"String.equals(Object)\" because the return value of \
+                 \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null"
+                    .to_string()
+            }
             WalkerError::ReadState(other) => format!("{other:?}"),
             WalkerError::Reads(message) => message.clone(),
             WalkerError::Unsorted => "reads out of coordinate order under a window".to_string(),
@@ -383,20 +389,24 @@ impl Window {
     /// The reads in the order a pileup holds them, one of the samples after the other: at each
     /// locus it has what [`locus_iterator::elements_of`] gives of each.
     ///
-    /// `None` if they are not in the order of their starts, or one is of none of the samples or lacks
-    /// its bases or qualities: only [`Self::walk`] tells what becomes of these.
+    /// `None` if they are not in the order of their starts, or one is unmapped, of none of the samples
+    /// or lacks its bases or qualities, or the window has no locus: only [`Self::walk`] tells what
+    /// becomes of these.
     pub fn reads_as_piled_up(
         &self,
         samples: &[Option<String>],
         header: &SamHeader,
     ) -> Option<Vec<&BamRecord>> {
         let start = |read: &BamRecord| (read.reference_index, read.alignment_start);
-        if !self.reads.is_sorted_by_key(start) {
+        if self.loci.is_empty() || !self.reads.is_sorted_by_key(start) {
             return None;
         }
         let mut by_sample = vec![Vec::new(); samples.len()];
         for read in &self.reads {
-            if read.read_bases.is_empty() || read.base_qualities.len() != read.read_bases.len() {
+            if crate::read::is_unmapped(read)
+                || read.read_bases.is_empty()
+                || read.base_qualities.len() != read.read_bases.len()
+            {
                 return None;
             }
             let sample = crate::read_group::attribute(read, header, "SM");
@@ -430,6 +440,10 @@ impl Window {
     /// else, whose contexts before the window are dropped. A sorted stream makes that the same
     /// pileups: every read is taken in at its own start, so the states at a locus are the reads
     /// overlapping it in stream order, whatever came before.
+    ///
+    /// The window without a locus, a shard's last, has the reads from its last locus on: upstream
+    /// pulls their contexts too, and is refused what they refuse. All of them are before the
+    /// window here, and the first draw goes through them.
     pub fn walk<A: PartialEq>(
         self,
         samples: &[Option<String>],
@@ -439,7 +453,7 @@ impl Window {
         let (first, last) = self.bounds;
         let mut answers: Vec<(u32, bool, A)> = Vec::new();
         let mut failure = None;
-        if !self.loci.is_empty() {
+        if !self.reads.is_empty() || !self.loci.is_empty() {
             match ReadStateManager::new(samples.to_vec(), DownsamplingInfo::NONE) {
                 Err(error) => failure = Some(error),
                 Ok(states) => {
@@ -501,6 +515,8 @@ struct Gated<'r> {
     held_back: Option<Vec<BamRecord>>,
     /// The starts of the last two reads handed out.
     last: [Option<i32>; 2],
+    /// Whether the tool has a downsampler at all: [`needs_downsampler`].
+    downsamples: bool,
 }
 
 enum Pulled {
@@ -558,6 +574,10 @@ impl Gated<'_> {
                         .expect("just peeked"),
                 );
             }
+            if self.downsamples && matches!(self.input.peek(), Some(Err(_))) {
+                // The downsampler hands out nothing of a batch it has not seen the end of.
+                continue;
+            }
             if stop_at_draws {
                 // Whether a batch draws is its reads' doing, not the generator's.
                 let mut trial = JavaRandom::new(0);
@@ -606,6 +626,9 @@ pub struct RegionWalk<'a, 'r> {
     header: &'a SamHeader,
     downsampler: Downsampler<'a>,
     stop_at_draws: bool,
+    /// The activity alone is walked for, as `ActivityProfileStateIterator` does: nothing pulls a
+    /// context after the one at a shard's last locus, or the first past it where that has none.
+    pub activity_alone: bool,
     /// The shards begun and not yet out of regions: the last is the one being read.
     open: std::collections::VecDeque<ShardWalk<'a, 'r>>,
 }
@@ -622,6 +645,10 @@ struct ShardWalk<'a, 'r> {
     order: Rc<std::cell::Cell<((i32, i32), bool)>>,
     /// Every read is in a window.
     read: bool,
+    /// Where the window past the last locus looks for a first context.
+    past: i32,
+    /// What the stream was refused, while a window of the loci before it is out.
+    failed: Option<String>,
     /// The windows handed out and not taken back.
     out: usize,
     /// `None` once the last window is back.
@@ -650,6 +677,7 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
             header,
             downsampler,
             stop_at_draws,
+            activity_alone: false,
             open: Default::default(),
         }
     }
@@ -666,8 +694,11 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
             let Some(shard) = self.shards.next() else {
                 return Ok(Step::Done);
             };
-            self.open
-                .push_back(ShardWalk::new(self.reads, &shard, self.args, self.header));
+            let mut walk = ShardWalk::new(self.reads, &shard, self.args, self.header);
+            if let (true, Some(last)) = (self.activity_alone, shard.intervals.last()) {
+                walk.past = last.end;
+            }
+            self.open.push_back(walk);
         }
     }
 
@@ -773,11 +804,14 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
                 out: Default::default(),
                 held_back: None,
                 last: [None, None],
+                downsamples: needs_downsampler(args),
             },
             gathered: Vec::new(),
             carried: 0,
             order,
             read: false,
+            past: i32::MAX,
+            failed: None,
             out: 0,
             cutter: Some(RegionCutter::new(shard, args, header)),
             covered_after: Default::default(),
@@ -795,8 +829,11 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         if self.read {
             return Ok(Step::Done);
         }
-        // Past the last locus, the reads left are the padding's.
-        let (mut loci, (first, mut last)) = match self.windows.front_mut() {
+        if let Some(error) = self.failed.take() {
+            return Err(WalkerError::Reads(error));
+        }
+        // Past the last locus, the reads left are the padding's, and those over that locus.
+        let (mut loci, (mut first, mut last)) = match self.windows.front_mut() {
             Some((loci, bounds)) => (std::mem::take(loci), *bounds),
             None => (Vec::new(), (i32::MAX, i32::MAX)),
         };
@@ -804,12 +841,34 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             match (self.stream).pull(last, downsampler, random, stop_at_draws) {
                 Pulled::Read(read) => self.gathered.push(read),
                 Pulled::Beyond => break None,
-                Pulled::Failed(error) => return Err(WalkerError::Reads(error)),
+                Pulled::Failed(error) => {
+                    self.failed = Some(error);
+                    break None;
+                }
                 Pulled::Draws(start) => break Some(start),
             }
         };
         if self.order.get().1 {
             return Err(WalkerError::Unsorted);
+        }
+        if let Some(error) = self.failed.take() {
+            // The loci before the read whose taking in has the refused one read are walked first:
+            // the last handed out, or the one before it, as for the draws of a downsampler.
+            // shortcut: where that read is in the window before, that one was walked to its end.
+            let from = self.stream.last[usize::from(!self.stream.downsamples)];
+            let Some(from) = from.filter(|from| *from > first) else {
+                return Err(WalkerError::Reads(error));
+            };
+            self.failed = Some(error);
+            loci.retain(|interval| interval.start < from);
+            for interval in &mut loci {
+                interval.end = interval.end.min(from - 1);
+            }
+            let taken_in = (self.gathered.iter())
+                .take_while(|read| read_utils::start(read) < from)
+                .count();
+            self.gathered.truncate(taken_in);
+            last = from - 1;
         }
         match draws {
             // A batch that draws ends the window before its start: its reads are needed only
@@ -837,11 +896,18 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
                 }
                 return Ok(Step::Draws);
             }
+            None if self.failed.is_some() => {}
             None => self.read = self.windows.pop_front().is_none(),
         }
-        let next = self.windows.front().map_or(i32::MAX, |window| window.1 .0);
+        if self.read {
+            first = self.past;
+        }
+        let next = (self.windows.front().map(|window| window.1 .0))
+            .or(loci.last().map(|interval| interval.end))
+            .unwrap_or(i32::MAX);
         let shared: Vec<BamRecord> = (self.gathered.iter())
-            .filter(|read| read_utils::end(read) >= next)
+            // An unmapped read is before every place, and waits for the reads ahead of it to end.
+            .filter(|read| read_utils::end(read) >= next || crate::read::is_unmapped(read))
             .cloned()
             .collect();
         self.out += 1;
@@ -884,7 +950,8 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         if let Some(error) = walked.failure {
             return Err(error);
         }
-        (self.regions).add_reads(walked.window.reads.into_iter().skip(walked.window.carried));
+        let reads = walked.window.reads.into_iter().skip(walked.window.carried);
+        (self.regions).add_reads(reads.filter(|read| !crate::read::is_unmapped(read)));
         if self.read && self.out == 0 {
             let cutter = self.cutter.take().expect("just used");
             self.regions.add_regions(cutter.finish()?);

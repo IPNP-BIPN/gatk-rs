@@ -58,8 +58,8 @@ use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 #[derive(Debug, Clone)]
 pub struct HaplotypeCallerArguments {
     pub region: AssemblyRegionArgs,
-    /// Each traversal interval is a shard of its own, called as if the others were not there, as
-    /// HaplotypeCallerSpark cuts them; else a contig's intervals are one shard.
+    /// Each traversal interval is a shard of its own, its regions cut as if the others were not
+    /// there, as HaplotypeCallerSpark cuts them; else a contig's intervals are one shard.
     pub intervals_apart: bool,
     pub is_active: IsActiveArguments,
     /// `--ploidy-regions`: each interval with the ploidy its name gives.
@@ -113,6 +113,8 @@ pub struct HaplotypeCallerArguments {
     pub sample_name: Option<String>,
     /// `--disable-optimizations`.
     pub disable_optimizations: bool,
+    /// HaplotypeCallerSpark `--strict`, which works the activity out before it cuts a region.
+    pub strict: bool,
     /// What HaplotypeCallerSpark `--strict` cut its activity from and found no read for: their loci
     /// are inactive whatever the regions find there.
     pub shards_without_reads: Vec<SimpleInterval>,
@@ -256,12 +258,18 @@ fn thrown_class(message: &str) -> Option<&str> {
     (qualified && !class.contains(' ')).then_some(class)
 }
 
+/// The genotyping engine, and the one of each `--ploidy-regions` ploidy.
+pub type Engines = (
+    GenotypingEngine,
+    std::collections::BTreeMap<usize, GenotypingEngine>,
+);
+
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
 /// intervals, and `reference` has their contigs. What `digest` makes of each
 /// region's calls, on any thread, goes to `sink` in the regions' order as they are made, so that a
 /// writer can take them without the run's calls ever being held together (#1452). Hom-ref sites
 /// come as [`RefRecord::Sites`], for the GVCF block combiner to fold without building their
-/// records.
+/// records. `engines` are left as the run leaves them, for the next one to go on with.
 #[allow(clippy::too_many_arguments)]
 pub fn call_variants_to<T: Send>(
     reads: &WalkerReads<'_>,
@@ -272,6 +280,7 @@ pub fn call_variants_to<T: Send>(
     resources: &VariantResources,
     reference: &SharedReference,
     random: &mut JavaRandom,
+    engines: &mut Option<Engines>,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     digest: &(dyn Fn(Vec<RefRecord>) -> T + Sync),
     sink: &mut dyn FnMut(T),
@@ -348,6 +357,7 @@ pub fn call_variants_to<T: Send>(
         resources,
         reference,
         random,
+        engines,
         pd_engine.as_ref(),
         results.as_ref(),
         bamout.as_ref(),
@@ -397,6 +407,7 @@ fn call_variants_into<T: Send>(
     resources: &VariantResources,
     reference: &SharedReference,
     random: &mut JavaRandom,
+    engines: &mut Option<Engines>,
     pd_engine: Option<&gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine>,
     pd_results: Option<&std::sync::Mutex<String>>,
     bamout: Option<&std::sync::Mutex<crate::haplotype_bam_writer::HaplotypeBamWriter>>,
@@ -462,6 +473,9 @@ fn call_variants_into<T: Send>(
             arguments.calling.annotate_all_sites_with_pls,
         );
         custom_evaluators.insert(ploidy, local);
+    }
+    if let Some(before) = engines.take() {
+        (engine, custom_engines) = before;
     }
     let mut assembler = assembler_from(
         &arguments.assembler,
@@ -812,13 +826,12 @@ fn call_variants_into<T: Send>(
         } else {
             shards_of(&group)
         };
-        // With the intervals apart, the one the last region is in.
-        let mut interval = 0;
         // How far the loci and the reads seen were last dropped.
         let mut forgotten = 0;
         // The walk stops before each draw the downsampler makes, until the regions the reference
         // calls before it are called: their `QD` draws come from the same generator.
         let mut walk = RegionWalk::new(reads, shards, &arguments.region, header, downsampler, true);
+        walk.activity_alone = arguments.strict;
         call_regions(
             &mut walk,
             threads,
@@ -881,15 +894,11 @@ fn call_variants_into<T: Send>(
                         span.start,
                         span.end,
                     );
-                    let mut first = false;
-                    while arguments.intervals_apart && group[interval].end < span.start {
-                        (interval, first) = (interval + 1, true);
-                    }
                     // Only an active region's calls ask for features.
                     let records = (region.is_active())
                         .then(|| resources.of(region.padded_span()))
                         .flatten();
-                    Some(Ok((traversed, region_loci, local, records, (rows, first))))
+                    Some(Ok((traversed, region_loci, local, records, rows)))
                 },
                 prepare: |(mut traversed, region_loci, local, records, rows): (
                     TraversedRegion,
@@ -928,20 +937,15 @@ fn call_variants_into<T: Send>(
                     });
                     (prepared, local, records, rows)
                 },
-                finish: |(prepared, local, records, (rows, first)): (
+                finish: |(prepared, local, records, rows): (
                     Result<_, HaplotypeCallerError>,
                     _,
                     _,
-                    (Option<String>, bool),
+                    Option<String>,
                 ),
                          random: &mut JavaRandom| {
                     if let (Some(out), Some(rows)) = (region_out, rows) {
                         out.lock().expect("a sink").push_str(&rows);
-                    }
-                    if first {
-                        // Another shard's engine: it has emitted no deletion.
-                        engine = engine.apart();
-                        custom_engines.values_mut().for_each(|e| *e = e.apart());
                     }
                     let local_engine = match local {
                         Some(ploidy) => custom_engines
@@ -981,6 +985,7 @@ fn call_variants_into<T: Send>(
             },
         )?;
     }
+    *engines = Some((engine, custom_engines));
     // `tearRamps`: the zip is written as the engine shuts down.
     if let (Some(ramp), Some((_, path))) = (&off_ramp, &arguments.off_ramp) {
         ramp.lock()

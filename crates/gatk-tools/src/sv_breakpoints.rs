@@ -238,7 +238,7 @@ fn partitioned_key_hash(partition: i32, key_hash: i32) -> i32 {
 }
 
 /// `HashPartitioner.getPartition`: `Utils.nonNegativeMod`.
-fn hash_partition(key_hash: i32, partitions: usize) -> usize {
+pub(crate) fn hash_partition(key_hash: i32, partitions: usize) -> usize {
     i64::from(key_hash).rem_euclid(partitions as i64) as usize
 }
 

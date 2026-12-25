@@ -147,6 +147,19 @@ looks complete, is not, and costs the user the one they had. In 164 failed runs 
 the port left a file in one, which is GATK's: `VariantFiltration` of a record with a `FILTER` the
 header does not declare. `FilterVariantTranches` leaves GATK's too when its resources overlap nothing.
 
+**After a walk that fails, the port leaves no output: the Spark tools and the tools that read reads.**
+A Spark job makes a folder before its tasks run, `OUTPUT.parts/` for reads and variants and the
+output's own name for text, and a job that fails leaves it there, empty. In 201 refused runs with the
+same exit code on both sides, GATK leaves:
+
+| What GATK leaves | Runs | The port |
+|---|---|---|
+| the empty folder | 144 | nothing |
+| the empty folder and `MarkDuplicatesSpark`'s metrics file | 3 | nothing |
+| a walker's output up to the refusal, which looks complete and is not | 34 | nothing |
+| an index of `BuildBamIndex` or `CreateHadoopBamSplittingIndex`, empty or cut short | 11 | nothing |
+| the records of `HaplotypeCaller`, `Mutect2`, `Pileup` or `DepthOfCoverage` before the read | 9 | these too, up to another record: section 5 |
+
 ## 2. The reference's own tests
 
 `tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's tests make, on both sides:
@@ -255,7 +268,8 @@ contig, and refuses any other. So `HaplotypeCallerSpark`, `ReadsPipelineSpark` a
 `PrintVariantsSpark` do all the work, end 3 ("Sequence … added out of order") and leave no VCF when
 a contig without a variant lies between two that have one. Contigs before the first variant or after
 the last may be empty. GATK 4.7.0.0 does so for the three tools (measured), and the port does the
-same (`DisqTabix` in `index_feature_file.rs`).
+same (`DisqTabix` in `index_feature_file.rs`), except that its message names the variant by its
+place, where GATK prints the whole record.
 
 - **To avoid it.** `--create-output-variant-index false`, then `IndexFeatureFile` on the file.
 - **Upstream.** Fixed in htsjdk 6.0.0: samtools/htsjdk#1806 rewrites the class without the refusal,
@@ -308,6 +322,11 @@ its own and gives it the output's name, so in GATK 4.7.0.0 a file takes the pipe
 pipe's reader receives nothing (`PrintVariantsSpark` and `PrintReadsSpark`, measured). The port
 writes into the pipe, as both do in the other tools. Over an old file or a link it does as GATK: a
 new file has the name, and what the link led to is left alone.
+
+**A folder that has the output's name is not deleted.** When a Spark tool writes reads to
+`-O out.bam` and `out.bam` is a folder, GATK 4.7.0.0 deletes the folder with everything in it, puts the
+file there and ends 0 (`PrintReadsSpark` to `.bam`, `.sam` and `.cram`, measured). The port leaves the
+folder as it is and ends 3, and says that the output is an existing folder.
 
 **What a failed HaplotypeCaller or Mutect2 run leaves can end elsewhere.** The refusal and the exit
 status are GATK's, but the port drops the whole window of loci in which the walk failed, where GATK has

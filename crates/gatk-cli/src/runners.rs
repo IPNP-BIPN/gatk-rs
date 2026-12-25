@@ -597,18 +597,11 @@ fn walk_queried<O>(
             records
                 .map(move |read| prepare(read.map_err(reads_traversal_error)?))
                 .filter_map(Result::transpose)
-                .map(|read| match read {
-                    // It has no contig, whatever its record says, and `ReadStateManager` asks.
-                    Ok(read) if gatk_engine::read::is_unmapped(&read) => Err(Thrown::non_user(
-                        "java.lang.NullPointerException",
-                        "Cannot invoke \"String.equals(Object)\" because the return value of \
-                         \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null",
-                    )),
-                    read => read,
-                })
                 .filter(move |read| {
-                    read.as_ref()
-                        .map_or(true, |read| overlaps_shard(read, &shard, header))
+                    // The query hands over an unmapped read by its record's place.
+                    read.as_ref().map_or(true, |read| {
+                        gatk_engine::read::is_unmapped(read) || overlaps_shard(read, &shard, header)
+                    })
                 }),
         )
     };
@@ -2829,7 +2822,9 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     // user error.
     let output = argument(parser, "output").unwrap_or_else(|| sbi::default_output(&input));
     let not_created = || Thrown::user("Couldn't create splitting index");
-    let mut file = std::fs::File::create(&output).map_err(|_| not_created())?;
+    let place = std::path::Path::new(&output);
+    let scratch = gatk_tools::output_file::Scratch::create(place);
+    let (scratch, mut file) = scratch.map_err(|_| not_created())?;
     let (mut entries, records, next_start) = record_offsets(bam, granularity as u64)?;
     entries.push(next_start);
     let index = sbi::write(bytes, records, granularity as u64, &entries);
@@ -2858,6 +2853,9 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
             )
         })?;
     }
+    // A run that is refused the other index leaves neither.
+    drop(file);
+    scratch.put_in_place(place).map_err(|_| not_created())?;
     // The tool returns nothing, so `handleResult` prints nothing.
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("0".to_string()))
@@ -3931,7 +3929,8 @@ pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalker
         }
         // A read of a group the header does not declare, which `WellformedReadFilter` lets through.
         gatk_tools::locus_walker::LocusWalkerError::States(
-            error @ gatk_engine::read_states::ReadStateError::UndeclaredSample(_),
+            error @ (gatk_engine::read_states::ReadStateError::UndeclaredSample(_)
+            | gatk_engine::read_states::ReadStateError::NoContig),
         ) => {
             let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
             Thrown::non_user(error.class(), error.message())
@@ -7712,8 +7711,26 @@ fn unread_line(
     message: &str,
     place: &str,
 ) -> Thrown {
+    let alternates = line.split('\t').nth(4).unwrap_or_default().split(',');
+    let alleles = 1 + alternates.filter(|allele| *allele != ".").count();
+    if let Some(thrown) = negative_allele_index(message, alleles) {
+        return thrown;
+    }
     let (class, message) = feature_reader::unread(source, line, class, message, place);
     Thrown::of_class(class, message)
+}
+
+/// The refusal of a genotype whose allele index is negative, which htsjdk leaves to the list of the
+/// record's `alleles`; `None` when `message` is another refusal.
+fn negative_allele_index(message: &str, alleles: usize) -> Option<Thrown> {
+    let index: i32 = message
+        .strip_prefix("The following invalid GT allele index was encountered in the file: ")?
+        .parse()
+        .ok()?;
+    Some(Thrown::non_user(
+        "java.lang.IndexOutOfBoundsException",
+        format!("Index {index} out of bounds for length {alleles}"),
+    ))
 }
 
 /// What a tool throws that reads the genotypes of `record` once the reader has handed it over.
@@ -33069,7 +33086,7 @@ pub fn local_assembler(parser: &Parser) -> Outcome {
 /// `VariantRecalibrator`, whose runner is long enough to live in a file of its own.
 /// The Spark tools (X.1), whose startup is `GATKSparkTool`'s rather than a walker's.
 #[path = "runners_spark.rs"]
-mod spark_runners;
+pub(crate) mod spark_runners;
 /// `HtsgetReader.doWork`: the request, its answer, and each block of the answer in turn.
 ///
 /// `HttpUtils.getClient` retries a 5xx four times, and that retry is here because a server that

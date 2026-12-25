@@ -156,9 +156,9 @@ limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDi
 a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, and
 Disq's CRAM writer. `--chart` and `--produce-plot` draw with R (docs/plots.md).
 
-6 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, the variant that a
-refusal names by its interval alone, every locus of `PileupSpark` in `part-00000`, the sharder's one
-partition, and the whole-file index where Disq merges parts.
+5 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, the variant that a
+refusal names by its interval alone, the sharder's one partition, and the whole-file index where Disq
+merges parts.
 
 Silent, and found by running GATK 4.7.0.0 beside the port on small files:
 
@@ -169,10 +169,4 @@ Silent, and found by running GATK 4.7.0.0 beside the port on small files:
     partitions where a cut falls between them, and there marks as a duplicate the unmapped mate of a read
     that is not one: at most one name at each cut. Without that option, or with such a header, it puts the
     reads of a name together first, and the port's answer is the same.
-  - `PathSeqFilterSpark`: the unpaired output has the same reads in another order. The paired output and
-    the metrics are the same.
-  - `PileupSpark`: joined in their order, the parts are the same text. A line can be in another part.
   - Any BAM output: the port's `.sbi` has fewer offsets.
-- `HaplotypeCallerSpark --strict --shuffle` over several shards. GATK takes them in the order of their
-  hashes, and none without a read, so its regions end elsewhere and a GVCF's blocks with them.
-- `PrintReadsSpark --sharded-output true` writes reads whose header says `SO:duplicate`. GATK ends 3.

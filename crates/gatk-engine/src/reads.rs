@@ -1005,6 +1005,8 @@ pub struct ReadsDataSource {
     /// Whether the CIGAR of each read is asked for, which is when htsjdk refuses one of a BAM that
     /// its `CG` tag belies.
     asks_for_cigars: bool,
+    /// [`Self::read_by_disq`] was called.
+    by_disq: bool,
     /// What [`Self::validating`] asked for.
     validation: Option<Arc<Validation>>,
     /// The other inputs when `--input` named more than one: this source is the first, its header
@@ -1135,6 +1137,7 @@ impl ReadsDataSource {
             traverse_unmapped: false,
             sorts_tags: false,
             asks_for_cigars: true,
+            by_disq: false,
             validation: None,
             merge: None,
         })
@@ -1166,6 +1169,7 @@ impl ReadsDataSource {
             traverse_unmapped: false,
             sorts_tags: false,
             asks_for_cigars: false,
+            by_disq: false,
             validation: None,
             merge: None,
         }
@@ -1232,6 +1236,15 @@ impl ReadsDataSource {
     /// decode validates those it gives.
     pub fn validated_by(self, validation: Option<Arc<Validation>>) -> Self {
         ReadsDataSource { validation, ..self }
+    }
+
+    /// The reads come through Disq's iterators, which hold one read fewer under a query, and the file
+    /// is called `input` in the refusals of its blocks, as the command line has it.
+    pub fn read_by_disq(&mut self, input: &str) {
+        self.by_disq = true;
+        if let Some(bam) = self.bam.get_mut() {
+            bam.compressed.name = input.into();
+        }
     }
 
     /// The reads are for a caller that asks for the CIGAR of none.
@@ -2168,12 +2181,14 @@ impl<'a> Records<'a> {
     }
 
     /// How many records are read before the first is handed out: `BAMFileIterator.mNextRecord`, and
-    /// under a query the two iterators around it that hold a record too. A merge holds one of each
+    /// under a query the two iterators around it that hold a record too, one of which Disq does
+    /// without. A merge holds one of each
     /// input, and a CRAM or SAM text none.
     pub fn held(&self) -> usize {
         match self.kind {
             Kind::Stream(_) | Kind::Tail(_) => 1,
             Kind::Chunks { filter: None, .. } => 1,
+            Kind::Chunks { .. } if self.source.by_disq => 2,
             Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
             Kind::Decoded { .. } | Kind::Scan { .. } | Kind::Merge(_) | Kind::Done => 0,
         }

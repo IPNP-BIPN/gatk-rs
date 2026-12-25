@@ -390,6 +390,30 @@ fn a_malformed_site_ahead_of_the_reads_stops_the_task() {
     assert!(stderr.starts_with(refusal), "{stderr}");
 }
 
+/// Recorded for `in/trunc.bam`: the file is named as the command line has it.
+#[test]
+fn a_bam_cut_short_is_named_as_it_was_given() {
+    let sam = HEADER.to_string() + &format!("a\t0\t{READ}\n").repeat(3000);
+    let (header, records) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header).expect("a writer");
+    for record in &records {
+        writer.write(record).expect("a record");
+    }
+    let bytes = writer.finish().expect("the BAM");
+    let bam = scratch("cut").with_extension("bam");
+    std::fs::write(&bam, &bytes[..bytes.len() - 100]).expect("the BAM file");
+    let here = std::env::current_dir().expect("a working directory");
+    let mut relative: std::path::PathBuf = here.components().skip(1).map(|_| "..").collect();
+    relative.push(bam.strip_prefix("/").expect("an absolute path"));
+    let relative = relative.to_string_lossy();
+    let (status, stderr, _) = run("cut-short", "", &["CountReadsSpark", "-I", &relative]);
+    let _ = std::fs::remove_file(&bam);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal =
+        format!("htsjdk.samtools.FileTruncatedException: Premature end of file: {relative}\n");
+    assert!(stderr.contains(&refusal), "{stderr}");
+}
+
 #[test]
 fn a_pileup_refuses_reads_it_cannot_place_as_a_task() {
     for (case, sam) in [
@@ -563,6 +587,88 @@ fn the_regions_of_a_strict_caller_are_not_shuffled() {
     }
 }
 
+/// The regions of `--strict --shuffle` end where the shuffle has no shard: only those that a read
+/// falls in have an activity.
+#[test]
+fn a_shuffled_strict_caller_has_the_shards_with_reads_alone() {
+    let sam = matching(120, "10M", 10, "RG:Z:g1");
+    let args = "HaplotypeCallerSpark -I {in} -R {ref} -O {vcf} -ERC GVCF --strict true \
+                --read-shard-size 100 --read-shard-padding 0";
+    let args: Vec<_> = args.split_whitespace().collect();
+    let shuffled = [&args[..], &["--shuffle", "true"]].concat();
+    for (args, first, last) in [(&args, 1, 600), (&shuffled, 101, 200)] {
+        let (status, stderr, output) = run_bam("runs", &sam, |_| {}, args);
+        assert_eq!(status, 0, "{stderr}");
+        let records: Vec<_> = output
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        let start = format!("chr1\t{first}\t");
+        assert!(
+            records.first().is_some_and(|one| one.starts_with(&start)),
+            "{records:?}"
+        );
+        let end = format!("END={last}\t");
+        assert!(
+            records.last().is_some_and(|one| one.contains(&end)),
+            "{records:?}"
+        );
+    }
+}
+
+/// `saveAsTextFile` writes a file for each partition, which has the loci of the shards that begin
+/// in it.
+#[test]
+fn a_pileup_is_written_in_the_parts_of_its_partitions() {
+    let mut random = gatk_engine::java_random::JavaRandom::new(7);
+    let sam = (0..4000).fold(HEADER.to_string(), |sam, at| {
+        let mut any = |of: &[u8]| of[random.next_int_bound(of.len() as i32) as usize] as char;
+        let bases: String = (0..100).map(|_| any(b"ACGT")).collect();
+        let qualities: String = (0..100).map(|_| any(b"5:?DI")).collect();
+        let start = 1 + at * 20;
+        sam + &format!(
+            "r{at}\t0\tchr1\t{start}\t60\t100M\t*\t0\t0\t{bases}\t{qualities}\tRG:Z:g1\n"
+        )
+    });
+    let pile = |more: &[&str]| -> Vec<String> {
+        let out = scratch("parts");
+        let output = out.to_string_lossy();
+        let args = [&["PileupSpark", "-I", "{in}", "-O", &output], more].concat();
+        let (status, stderr, _) = run_bam("parts", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{more:?}: {stderr}");
+        let texts = (0..)
+            .map(|part| out.join(format!("part-{part:05}")))
+            .take_while(|path| path.exists())
+            .map(|path| std::fs::read_to_string(path).expect("a part"))
+            .collect();
+        let _ = std::fs::remove_dir_all(&out);
+        texts
+    };
+    let whole = pile(&[]);
+    assert_eq!(whole.len(), 1);
+    let cut = ["--read-shard-size", "1000", "--bam-partition-size", "70000"];
+    let parts = pile(&cut);
+    assert!(parts.len() > 2, "{}", parts.len());
+    assert!(parts.iter().filter(|part| !part.is_empty()).count() > 2);
+    assert_eq!(parts.concat(), whole[0]);
+    let two = pile(&[&cut[..], &["--num-reducers", "2"]].concat());
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0], parts[..parts.len() / 2].concat());
+    // A shuffle gives the shards out by their hash.
+    let shuffled = pile(&[&cut[..], &["--shuffle", "true"]].concat());
+    assert_eq!(shuffled.len(), parts.len());
+    let sorted = |parts: &[String]| {
+        let mut lines: Vec<_> = parts
+            .iter()
+            .flat_map(|part| part.lines())
+            .map(String::from)
+            .collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(sorted(&shuffled), sorted(&whole));
+}
+
 /// A read whose CIGAR starts with a deletion, once no filter is there to drop it, is GATK's
 /// `MalformedRead`: a user error, but for a failed Spark job. Only HaplotypeCallerSpark throws the
 /// task's own exception again, and only outside the job that writes the calls. Recorded, but for
@@ -577,6 +683,8 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
                 Although the SAM spec technically permits such reads, this is often indicative of \
                 malformed files.";
     let unlike = "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    let belied = "b\t0\tchr1\t500\t60\t10S10N\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\t\
+                  CG:B:I,80,80\n";
     let strict = "HaplotypeCallerSpark -O {vcf} --strict true --read-shard-size 100";
     let coverage = "DepthOfCoverage -O {out} -L chr1";
     for (tool, after, expected, words) in [
@@ -590,6 +698,14 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
         // The shard of the malformed read is over once a read past it comes, and only then is it
         // piled up: a refusal met before that is the job's.
         (strict, &(good.to_string() + unmapped), 2, said),
+        // Disq's reader is two reads ahead under a query.
+        (
+            strict,
+            &(good.repeat(2) + belied),
+            3,
+            "Only Cigar with > 65535",
+        ),
+        (strict, &(good.repeat(3) + belied), 2, said),
         (strict, unmapped, 3, unlike),
     ] {
         let sam = bad.clone() + after;
@@ -598,6 +714,31 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
         let (status, stderr, _) = run_bam("leading", &sam, |_| {}, &args);
         assert_eq!(status, expected, "{tool} {after}: {stderr}");
         assert!(stderr.contains(words), "{tool} {after}: {stderr}");
+    }
+}
+
+/// A walk by region takes its reads in as its loci come: one that cannot be read is met after the
+/// loci before it, and ends nothing that an earlier read ended.
+#[test]
+fn the_first_of_two_damaged_reads_ends_a_walk_by_region() {
+    let read = |start, cigar| matching(start, cigar, 10, "RG:Z:g1")[SHORT.len()..].to_string();
+    let good: String = (200..500).step_by(50).map(|at| read(at, "10M")).collect();
+    let sam = SHORT.to_string() + &read(120, "2D10M") + &good + &read(550, "10M");
+    // A mate beyond the dictionary: the index still leads to the read.
+    let beyond = |read: &mut BamRecord| {
+        if read.alignment_start == 550 {
+            read.mate_reference_index = 7;
+        }
+    };
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let args = format!(
+            "{tool} -I {{in}} -R {{ref}} -O {{vcf}} --disable-tool-default-read-filters true"
+        );
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run_bam("far", &sam, beyond, &args);
+        assert_eq!(status, 2, "{tool}: {stderr}");
+        let said = "Read a chr1:120-131 is malformed: read starts with deletion.";
+        assert!(stderr.contains(said), "{tool}: {stderr}");
     }
 }
 
@@ -617,21 +758,137 @@ fn a_record_beyond_the_dictionary_is_an_illegal_argument() {
     }
 }
 
-/// Nor an unmapped read that has a place, which no filter dropped: the walk ends there.
+/// Nor an unmapped read that has a place, which no filter dropped: a walk by locus ends there, once
+/// the reads before it have been walked. A walker by locus can be over by then; one by region goes
+/// on to the last read.
 #[test]
-fn an_unmapped_read_ends_the_regions() {
-    let sam = matching(100, "10M", 10, "RG:Z:g1")
-        + "u\t4\tchr1\t300\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
-    for tool in ["HaplotypeCaller", "Mutect2"] {
-        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", "{vcf}"];
-        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+fn an_unmapped_read_ends_a_walk_by_locus() {
+    let unmapped = |place: i32| {
+        let read = format!("u\t4\tchr1\t{place}\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n");
+        matching(100, "10M", 10, "RG:Z:g1") + &read
+    };
+    let said = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\"";
+    for tool in [
+        "HaplotypeCaller -O {vcf}",
+        "Mutect2 -O {vcf}",
+        "Pileup -O {out}",
+        "CollectAllelicCounts -O {out} -L chr1",
+        "DepthOfCoverage -O {out} -L chr1",
+    ] {
+        let args = format!("{tool} -I {{in}} -R {{ref}}");
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run_bam("unmapped", &unmapped(300), |_| {}, &args);
         assert_eq!(status, 0, "{tool}: {stderr}");
         let args = [&args[..], &["--disable-tool-default-read-filters", "true"]].concat();
-        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+        let (status, stderr, _) = run_bam("unmapped", &unmapped(300), |_| {}, &args);
         assert_eq!(status, 3, "{tool}: {stderr}");
-        let said = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\"";
         assert!(stderr.contains(said), "{tool}: {stderr}");
     }
+    for (tool, expected) in [
+        ("Pileup -L chr1:100-105 -O {out}", 0),
+        ("Pileup -L chr1:100-109 -O {out}", 3),
+        ("HaplotypeCaller -L chr1:100-105 -O {vcf}", 3),
+        ("Mutect2 -L chr1:100-105 -O {vcf}", 3),
+    ] {
+        let args = format!("{tool} -I {{in}} -R {{ref}} --disable-tool-default-read-filters true");
+        let args: Vec<_> = args.split(' ').collect();
+        let (status, stderr, _) = run_bam("unmapped", &unmapped(104), |_| {}, &args);
+        assert_eq!(status, expected, "{tool}: {stderr}");
+    }
+}
+
+/// A walker by region pulls the reads of the padding past its last locus, and those over it to their
+/// end, and is refused there.
+#[test]
+fn a_malformed_read_past_the_last_locus_ends_the_regions() {
+    let after = matching(120, "2D10M", 10, "RG:Z:g1");
+    let over = matching(95, "10M2D", 10, "RG:Z:g1");
+    for (tool, expected) in [
+        ("HaplotypeCaller -O {vcf}", 2),
+        ("Mutect2 -O {vcf}", 2),
+        ("HaplotypeCallerSpark -O {vcf}", 3),
+        ("HaplotypeCallerSpark --strict true -O {vcf}", 0),
+        ("Pileup -O {out}", 0),
+    ] {
+        let args = format!(
+            "{tool} -I {{in}} -R {{ref}} -L chr1:50-100 --disable-tool-default-read-filters true"
+        );
+        let args: Vec<_> = args.split(' ').collect();
+        for sam in [&after, &over] {
+            let (status, stderr, _) = run_bam("past", sam, |_| {}, &args);
+            assert_eq!(status, expected, "{tool}: {stderr}");
+        }
+    }
+}
+
+/// One engine calls the shards of a partition, and knows in each the deletions of those before it:
+/// the allele a deletion from 4996 to 5005 spans is kept past the shard's end, at 5000. Recorded
+/// for a file like this one, with the same alleles from HaplotypeCaller.
+#[test]
+fn a_deletion_reaches_into_the_next_shard() {
+    let dir = scratch("span");
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let mut seed = 1u64;
+    let mut bases = String::new();
+    for _ in 0..10_000 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        bases.push(char::from(b"ACGT"[(seed >> 60) as usize & 3]));
+    }
+    let header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:10000\n@RG\tID:g1\tSM:s\n";
+    let snp = if &bases[5002..5003] == "A" { "C" } else { "A" };
+    let mut sam = header.to_string();
+    for i in 0..60 {
+        let start = 4900 + i;
+        let (from, before) = (start - 1, 4996 - start);
+        let (cigar, read) = match i % 2 {
+            0 => (
+                format!("{before}M10D{}M", 150 - before),
+                bases[from..4995].to_string() + &bases[5005..from + 160],
+            ),
+            _ => (
+                "150M".to_string(),
+                bases[from..5002].to_string() + snp + &bases[5003..from + 150],
+            ),
+        };
+        let qualities = "I".repeat(150);
+        sam += &format!(
+            "r{i}\t0\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\t{read}\t{qualities}\tRG:Z:g1\n"
+        );
+    }
+    for (name, text) in [
+        ("in.sam", sam),
+        ("ref.fasta", format!(">chr1\n{bases}\n")),
+        (
+            "ref.fasta.fai",
+            "chr1\t10000\t6\t10000\t10001\n".to_string(),
+        ),
+        (
+            "ref.dict",
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:10000\n".to_string(),
+        ),
+    ] {
+        std::fs::write(path(name), text).expect("an input");
+    }
+    for extra in [
+        &[][..],
+        &["--shuffle", "true"],
+        &["--pileup-detection", "true"],
+    ] {
+        let [reads, reference, calls] = ["in.sam", "ref.fasta", "out.vcf"].map(path);
+        let mut args = vec!["HaplotypeCallerSpark", "-I", &reads, "-R", &reference];
+        args.extend(["-O", &calls]);
+        args.extend(extra);
+        let (status, stderr, _) = run("span-run", "", &args);
+        assert_eq!(status, 0, "{extra:?}: {stderr}");
+        let text = std::fs::read_to_string(&calls).expect("the calls");
+        let site = text.lines().find(|line| line.starts_with("chr1\t5003\t"));
+        let alternates = site.and_then(|site| site.split('\t').nth(4));
+        assert_eq!(alternates, Some(&*format!("*,{snp}")), "{extra:?}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
@@ -1068,6 +1325,42 @@ fn a_sharded_output_is_held_to_its_order() {
     }
 }
 
+/// The order of duplicates too, by what `SAMRecordDuplicateComparator` compares of a file: a reverse
+/// read stands at its end. Recorded for PrintReads and PrintReadsSpark.
+#[test]
+fn a_sharded_output_is_held_to_the_duplicate_order() {
+    let read = |name: &str, flag: i32, start: usize| {
+        matching(start, "10M", 10, "RG:Z:g1")[SHORT.len()..].replacen(
+            "a\t0\t",
+            &format!("{name}\t{flag}\t"),
+            1,
+        )
+    };
+    let header = SHORT.replace("SO:coordinate", "SO:duplicate");
+    // A job's failure leaves its cause in the log.
+    for (args, said) in [
+        (
+            "PrintReadsSpark -I {in} -O {out} --sharded-output true",
+            WRITING,
+        ),
+        ("PrintReads -I {in} -O {bam}", "Sort order is duplicate."),
+    ] {
+        let args: Vec<_> = args.split(' ').collect();
+        for (reads, expected) in [
+            ([read("a", 0, 100), read("b", 0, 200)], 0),
+            ([read("a", 0, 200), read("b", 0, 100)], 3),
+            // Its end, 109, is after 105.
+            ([read("a", 16, 100), read("b", 0, 105)], 3),
+            ([read("a", 0, 105), read("b", 16, 100)], 0),
+        ] {
+            let sam = header.clone() + &reads.concat();
+            let (status, stderr, _) = run_bam("duplicates", &sam, |_| {}, &args);
+            assert_eq!(status, expected, "{reads:?}: {stderr}");
+            assert_eq!(stderr.contains(said), expected == 3, "{stderr}");
+        }
+    }
+}
+
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
 #[test]
 fn a_bam_whose_references_go_back_is_not_indexed() {
@@ -1078,8 +1371,10 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
     let back = format!("{HEADER}{}{}", read("chr2", 500), read("chr1", 1000));
     let (status, stderr, _) = run("references", &back, &args);
     assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.contains(WRITING), "{stderr}");
     let refusal = "Exception creating BAM index for record a";
-    assert!(stderr.contains(refusal), "{stderr}");
+    let cause = "\nCaused by: htsjdk.samtools.SAMException: Unexpected reference 0 when \
+                 constructing index for 1 for record a";
     let positions = format!("{HEADER}{}{}", read("chr1", 1200), read("chr1", 1000));
     let (status, stderr, _) = run("positions", &positions, &args);
     assert_eq!(status, 0, "{stderr}");
@@ -1093,25 +1388,27 @@ fn a_bam_whose_references_go_back_is_not_indexed() {
             writer.write(record).expect("a record");
         }
         std::fs::write(&bam, writer.finish().expect("the BAM")).expect("the BAM file");
+        let index = scratch("index").with_extension("sbi");
+        let output = index.to_string_lossy();
         for args in [
-            &["BuildBamIndex", "-I", &bam, "-O", "{out}"][..],
+            &["BuildBamIndex", "-I", &bam, "-O", &output][..],
             &[
                 "CreateHadoopBamSplittingIndex",
                 "-I",
                 &bam,
                 "-O",
-                "{out}",
+                &output,
                 "--create-bai",
             ],
         ] {
             let (status, stderr, _) = run("index", sam, args);
+            assert_eq!(index.exists(), expected == 0, "{}", args[0]);
+            let _ = std::fs::remove_file(&index);
+            let _ = std::fs::remove_file(index.with_extension("bai"));
             assert_eq!(status, expected, "{}: {stderr}", args[0]);
-            assert_eq!(
-                stderr.contains(refusal),
-                expected == 3,
-                "{}: {stderr}",
-                args[0]
-            );
+            for words in [refusal, cause] {
+                assert_eq!(stderr.contains(words), expected == 3, "{args:?}: {stderr}");
+            }
         }
     }
     let _ = std::fs::remove_file(&bam);
@@ -1478,6 +1775,84 @@ fn a_read_short_of_a_quality_is_not_shuffled() {
         assert_eq!(status, expected, "{tool}: {stderr}");
         assert!(stderr.contains(words), "{tool}: {stderr}");
     }
+}
+
+/// Nor a base that BAM has no code for, which a write without a shuffle turns into `N`.
+#[test]
+fn a_read_with_a_base_of_no_code_is_not_shuffled() {
+    let sam = format!("{HEADER}a\t0\t{READ}\n").replace("ACGTACGTAC", "AEGTACGTAC");
+    let refusal =
+        "java.lang.IllegalArgumentException: Bad base passed to charToCompressedBaseLow: \
+                   E(69)";
+    for (command, expected, words) in [
+        ("PrintReadsSpark", 0, ""),
+        ("RevertSamSpark", 0, ""),
+        ("RevertSamSpark --sanitize true", 3, refusal),
+        ("SortSamSpark -SO queryname", 3, WRITING),
+        ("MarkDuplicatesSpark", 3, refusal),
+    ] {
+        let args = format!("{command} -I {{in}} -O {{sam}}");
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run("base", &sam, &args);
+        assert_eq!(status, expected, "{command}: {stderr}");
+        assert!(stderr.contains(words), "{command}: {stderr}");
+    }
+}
+
+/// GATK deletes a folder that has the output's name, with what is in it. This port does not.
+#[test]
+fn a_folder_with_the_name_of_the_output_is_left_alone() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let folder = scratch("folder").with_extension("bam");
+    let kept = folder.join("kept");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(&kept, "kept").expect("a file");
+    let output = folder.to_string_lossy();
+    let (status, stderr, _) = run(
+        "exists",
+        &sam,
+        &["PrintReadsSpark", "-I", "{in}", "-O", &output],
+    );
+    let left = std::fs::read_to_string(&kept);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(status, 3, "{stderr}");
+    let said = format!("The output {output} is an existing folder.");
+    assert!(stderr.contains(&said), "{stderr}");
+    assert_eq!(left.ok().as_deref(), Some("kept"));
+}
+
+/// Hadoop makes the folders a joined output lacks.
+#[test]
+fn a_spark_tool_makes_the_folder_of_its_reads() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let dir = scratch("folder");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    for (name, more) in [
+        ("no/such/o.bam", &[][..]),
+        ("nor/such/o.sam", &[]),
+        ("neither/such/o.cram", &["-R", "{ref}"]),
+    ] {
+        let output = path(name);
+        let args = [&["PrintReadsSpark", "-I", "{in}", "-O", &output], more].concat();
+        let (status, stderr, _) = run("folder", &sam, &args);
+        assert_eq!(status, 0, "{name}: {stderr}");
+        assert!(std::path::Path::new(&output).exists(), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `BucketUtils.createFile` makes no folder: a file that cannot be created is a user's error.
+#[test]
+fn a_metrics_file_in_no_folder_is_a_users_error() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1");
+    let metrics = scratch("nowhere").join("m.txt");
+    let metrics = metrics.to_string_lossy();
+    let args = "MarkDuplicatesSpark -I {in} -O {bam} -M";
+    let args: Vec<_> = args.split(' ').chain([&*metrics]).collect();
+    let (status, stderr, _) = run("metrics", &sam, &args);
+    assert_eq!(status, 2, "{stderr}");
+    let said = format!("Could not create file at path:{metrics}");
+    assert!(stderr.contains(&said), "{stderr}");
 }
 
 /// The second BAM is traversed under the first's intervals, `unmapped` among them.

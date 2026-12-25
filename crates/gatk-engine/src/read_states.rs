@@ -57,6 +57,8 @@ pub enum ReadStateError {
     UndeclaredSample(Option<String>),
     /// A cigar `AlignmentStateMachine` refuses, in the words of its `UserException.MalformedRead`.
     Malformed(String),
+    /// An unmapped read, which has no contig, come to when no read is being walked.
+    NoContig,
     /// Downsampling, which this port does not reproduce. See the module doc.
     DownsamplingUnsupported,
     /// The leveling downsampler's permutation refused, which is a bug rather than a bad input.
@@ -281,6 +283,11 @@ impl<'a> ReadStateManager<'a> {
         let Some(next) = pending.front() else {
             return Ok(0);
         };
+        // Its start is 0 upstream, which only the empty system asks for: until then it keeps the reads
+        // behind it waiting, and then its contig is asked for.
+        if self.is_empty() && crate::read::is_unmapped(next) {
+            return Err(ReadStateError::NoContig);
+        }
         let (contig_index, alignment_start) = if self.is_empty() {
             (next.reference_index, next.alignment_start)
         } else {
@@ -289,12 +296,13 @@ impl<'a> ReadStateManager<'a> {
         };
         // Nothing starts here, the case at almost every base: the loop below would admit nothing
         // and draw nothing, so skip building its downsamplers and buckets.
-        if next.alignment_start != alignment_start || next.reference_index != contig_index {
+        let at = (contig_index, alignment_start);
+        if !starts_at(next, at) {
             return Ok(0);
         }
 
         if !self.info.performing {
-            return self.admit(pending, header, (contig_index, alignment_start), leveling);
+            return self.admit(pending, header, at, leveling);
         }
 
         // `SamplePartitioner`: one downsampler per sample, and WHICH one is the whole of the
@@ -312,11 +320,7 @@ impl<'a> ReadStateManager<'a> {
                 downsampler
             })
             .collect();
-        while let Some(read) = pending.front() {
-            if read.alignment_start != alignment_start || read.reference_index != contig_index {
-                break;
-            }
-            let read = pending.pop_front().expect("peeked");
+        while let Some(read) = pending.pop_front_if(|read| starts_at(read, at)) {
             let index = self.sample_index(read, header)?;
             let mut slots = SlotSource::Random(random);
             reservoirs[index].submit(read, &read.read_name, &mut slots);
@@ -348,9 +352,7 @@ impl<'a> ReadStateManager<'a> {
         // The partitioner has seen every read before the first state is made: a sample it does not
         // know is refused first, then the first malformed read in the samples' order.
         let mut malformed: Option<(usize, ReadStateError)> = None;
-        while let Some(read) =
-            pending.pop_front_if(|read| (read.reference_index, read.alignment_start) == at)
-        {
+        while let Some(read) = pending.pop_front_if(|read| starts_at(read, at)) {
             let index = self.sample_index(read, header)?;
             match state_of(read, header) {
                 Ok(state) => admitted += self.by_sample[index].add_states(state, leveling)?,
@@ -374,6 +376,11 @@ impl<'a> ReadStateManager<'a> {
             .position(|declared| declared.as_deref() == sample)
             .ok_or_else(|| ReadStateError::UndeclaredSample(sample.map(str::to_string)))
     }
+}
+
+/// `readStartsAtCurrentPosition`.
+fn starts_at(read: &BamRecord, at: (i32, i32)) -> bool {
+    (read.reference_index, read.alignment_start) == at && !crate::read::is_unmapped(read)
 }
 
 /// The read's state at its first base on the genome. A read without one, all insertions and soft
