@@ -6275,7 +6275,7 @@
         {
           "dump": "FlowFeatureMapperDump",
           "golden": "crates/gatk-tools/tests/data/flow_feature_mapper.txt.gz",
-          "why": "Ten runs over one BAM of seven reads: the defaults, two surround settings, the duplicate read in, three score bounds, a copied attribute, an interval, and the mode that reports every base."
+          "why": "Ten runs over one BAM of seven reads: the defaults, two surround settings, the duplicate read in, three score bounds, a copied attribute, an interval, and the mode that reports every base. Ten more in GVCF mode: with a feature, which ends the run, and without, in both compressions, and the GQ bands it takes and refuses."
         }
       ]
     },

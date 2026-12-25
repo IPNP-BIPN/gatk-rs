@@ -38,6 +38,8 @@
  *     out\t<label>=<the whole output vcf without its `##` lines, escaped>
  *     header\t<label>\t<one `##INFO` or `##FILTER` line>
  *     none\t<label>=<what was not written>
+ *     gvcf\t<label>=<the names of the files a GVCF run left, then the VCF's lines but its command
+ *                    line, escaped>
  *     error\t<label>\t<exception class>:<message>
  *
  * Usage: FlowFeatureMapperDump
@@ -118,6 +120,48 @@ public class FlowFeatureMapperDump {
         // Every base reported rather than only the mismatched ones, which also turns the
         // surround off.
         run(dir, "report-all-alts", bam, fasta, List.of("--report-all-alts", "true"));
+
+        // GVCF mode. A feature's record has no genotype and the block writer refuses it, so the
+        // first one ends the run. Only a run that finds nothing ends well.
+        final List<String> none = List.of("--max-score", "0.0");
+        gvcf(dir, "feature", ".g.vcf", bam, fasta, List.of());
+        gvcf(dir, "feature-gz", ".g.vcf.gz", bam, fasta, List.of());
+        gvcf(dir, "nothing", ".g.vcf", bam, fasta, none);
+        gvcf(dir, "nothing-gz", ".g.vcf.gz", bam, fasta, none);
+        gvcf(dir, "bands", ".g.vcf", bam, fasta,
+                List.of("--max-score", "0.0", "-GQB", "20", "-GQB", "100", "--floor-blocks", "true"));
+        gvcf(dir, "bands-zero", ".g.vcf", bam, fasta, List.of("-GQB", "0", "-GQB", "20"));
+        gvcf(dir, "bands-twice", ".g.vcf", bam, fasta, List.of("-GQB", "20", "-GQB", "20"));
+        gvcf(dir, "bands-order", ".g.vcf", bam, fasta, List.of("-GQB", "60", "-GQB", "20"));
+        gvcf(dir, "bands-high", ".g.vcf", bam, fasta, List.of("-GQB", "101"));
+        gvcf(dir, "bands-negative", ".g.vcf", bam, fasta, List.of("-GQB", "-1"));
+    }
+
+    static void gvcf(final Path dir, final String label, final String extension, final Path bam,
+                     final Path fasta, final List<String> extra) throws Exception {
+        final Path home = Files.createDirectories(dir.resolve("gvcf-" + label));
+        final Path out = home.resolve("out" + extension);
+        final List<String> argv = new ArrayList<>(List.of("-I", bam.toString(), "-O", out.toString(),
+                "-R", fasta.toString(), "-ERC", "GVCF", "--add-output-vcf-command-line", "false"));
+        argv.addAll(extra);
+        try {
+            new FlowFeatureMapper().instanceMain(argv.toArray(new String[0]));
+        } catch (final Exception | AssertionError e) {
+            System.out.printf("error\tgvcf-%s\t%s:%s%n", label, e.getClass().getName(),
+                    ReferenceQueryDump.escape(masked(String.valueOf(e.getMessage()), dir)));
+            return;
+        }
+        final StringBuilder text = new StringBuilder();
+        try (final java.util.stream.Stream<Path> files = Files.list(home)) {
+            files.map(file -> file.getFileName().toString()).sorted()
+                    .forEach(file -> text.append(file).append("\n"));
+        }
+        try (final java.io.InputStream file = Files.newInputStream(out);
+             final java.io.InputStream plain = extension.endsWith(".gz")
+                     ? new java.util.zip.GZIPInputStream(file) : file) {
+            text.append(new String(plain.readAllBytes(), StandardCharsets.UTF_8));
+        }
+        System.out.printf("gvcf\t%s=%s%n", label, ReferenceQueryDump.escape(masked(text.toString(), dir)));
     }
 
     /**

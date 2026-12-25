@@ -15486,7 +15486,8 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
 /// bases, scored by the flow matrix as the read's haplotype against the reference's, and written
 /// once the traversal has passed it, with the reads still queued over it counted.
 ///
-/// The GVCF reference-confidence mode is not ported.
+/// `--emit-ref-confidence GVCF` puts a `GVCFWriter` before the output, which adds the bands to the
+/// header and takes a record of one genotype: a feature's has none, so the first ends the run.
 pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     use gatk_tools::flow_feature_mapper as mapper;
     use gatk_tools::in_order;
@@ -15508,13 +15509,9 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             "input file must be coordinated sorted".to_string(),
         ));
     }
-    if scalar(parser, "emit-ref-confidence").as_deref() == Some("GVCF") {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "the GVCF writer of FlowFeatureMapper is not ported. This message is the port's own and not GATK's."
-                .to_string(),
-        ));
-    }
+    let mut bands = htsjdk_vcf::header::VcfHeader::new();
+    let mode = scalar(parser, "emit-ref-confidence").unwrap_or_default();
+    let gvcf = haplotype_caller::gvcf_combiner(parser, &mode, false, &mut bands)?.is_some();
     let optional_int = |name: &str| scalar(parser, name).and_then(|text| text.parse::<i32>().ok());
     let before = number_or(parser, "snv-identical-bases", 1);
     let after = number_or(parser, "snv-identical-bases-after", 0);
@@ -15695,6 +15692,7 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             "Adjacent base filter indication: indel in the adjacent 5 bases to the considered base on the read",
         ));
     }
+    lines.extend(bands.lines);
     // A set of lines, so an exact repeat collapses.
     let mut unique: Vec<HeaderLine> = Vec::new();
     for line in lines {
@@ -15856,6 +15854,12 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     let mut write = |features: Vec<mapper::Counted<Result<UncountedRecord, Thrown>>>| {
         for feature in features {
             let record = feature.made?;
+            if gvcf {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    "GVCF assumes that the VariantContext has genotypes".to_string(),
+                ));
+            }
             line.clear();
             let mut rest = record.line.as_str();
             let counts = [feature.filtered_count, feature.read_count];

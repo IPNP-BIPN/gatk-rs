@@ -1989,7 +1989,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
 
 /// `GVCFWriter`'s GQ bands, added to the header, and the combiner that folds the reference
 /// records into their blocks: `None` unless `-ERC GVCF`.
-fn gvcf_combiner(
+pub(crate) fn gvcf_combiner(
     parser: &Parser,
     emit_mode: &str,
     spark: bool,
