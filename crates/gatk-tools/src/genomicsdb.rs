@@ -14,11 +14,11 @@
 //! returned as a reason rather than guessed at, and the runner refuses with it.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
+use htsjdk_vcf::variant::{Value, VariantContext};
 
 use crate::variant_recalibrator_model::java_parse_double;
 
@@ -33,8 +33,14 @@ const NULL_FLOAT32: u32 = 0x7f7f_ffff;
 const NULL_CHAR: u8 = 0x7f;
 /// `bcf_int32_missing`, what a `.` inside a vector decodes to.
 const BCF_INT32_MISSING: i32 = i32::MIN;
+const BCF_INT32_VECTOR_END: i32 = i32::MIN + 1;
 /// `bcf_float_missing`.
 const BCF_FLOAT_MISSING: u32 = 0x7f80_0001;
+const BCF_FLOAT_VECTOR_END: u32 = 0x7f80_0002;
+
+/// What the reference says of a record its native loader fails on, which is all it says: the
+/// importer's own message is on stderr. The reason of a cell that is refused for that.
+pub const NATIVE_FAILURE: &str = "Exception during chromosome interval import.";
 /// `TILEDB_VAR_NUM`, the cell value count of a variable-length attribute.
 const VAR_NUM: i32 = i32::MAX;
 /// `GenomicsDBImportConfig`'s default, which `GenomicsDBImport` does not change.
@@ -263,38 +269,9 @@ pub fn vid_map(lines: &[HeaderLine]) -> Result<VidMap, Reason> {
         }
     }
 
-    // `updateImportProtobufVidMapping`.
-    let combine = |fields: &mut Vec<Field>, name: &str, operation: &str| {
-        if let Some(field) = fields.iter_mut().find(|field| field.name == name) {
-            field.combine = Some(operation.to_string());
-        }
-    };
-    combine(&mut fields, "RAW_MQandDP", "element_wise_sum");
-    if let Some(field) = fields.iter_mut().find(|field| field.name == "AS_RAW_MQ") {
-        set_allele_specific(field, &["float"], "element_wise_sum");
-    }
-    combine(&mut fields, "MQ_DP", "sum");
-    combine(&mut fields, "QUALapprox", "sum");
-    combine(&mut fields, "VarDP", "sum");
-    combine(&mut fields, "RAW_GT_COUNT", "element_wise_sum");
-    if let Some(field) = fields
-        .iter_mut()
-        .find(|field| field.name == "AS_QUALapprox")
-    {
-        set_allele_specific(field, &["int"], "element_wise_sum");
-    }
-    for name in ["AS_RAW_MQ", "AS_SB_TABLE"] {
-        if let Some(field) = fields.iter_mut().find(|field| field.name == name) {
-            field.disable_remap = true;
-        }
-    }
-    combine(&mut fields, "TREE_SCORE", "sum");
-    combine(&mut fields, "HAPCOMP", "element_wise_sum");
-    combine(&mut fields, "HAPDOM", "element_wise_sum");
-    combine(&mut fields, "ASSEMBLED_HAPS", "sum");
-    combine(&mut fields, "FILTERED_HAPS", "sum");
-
-    Ok(VidMap { fields, contigs })
+    let mut vid = VidMap { fields, contigs };
+    vid.update();
+    Ok(vid)
 }
 
 fn set_allele_specific(field: &mut Field, types: &[&str], operation: &str) {
@@ -374,6 +351,121 @@ fn json_string_list(items: &[String]) -> String {
 }
 
 impl VidMap {
+    /// `GATKGenomicsDBUtils.updateImportProtobufVidMapping`.
+    fn update(&mut self) {
+        let fields = &mut self.fields;
+        let combine = |fields: &mut Vec<Field>, name: &str, operation: &str| {
+            if let Some(field) = fields.iter_mut().find(|field| field.name == name) {
+                field.combine = Some(operation.to_string());
+            }
+        };
+        combine(fields, "RAW_MQandDP", "element_wise_sum");
+        if let Some(field) = fields.iter_mut().find(|field| field.name == "AS_RAW_MQ") {
+            set_allele_specific(field, &["float"], "element_wise_sum");
+        }
+        combine(fields, "MQ_DP", "sum");
+        combine(fields, "QUALapprox", "sum");
+        combine(fields, "VarDP", "sum");
+        combine(fields, "RAW_GT_COUNT", "element_wise_sum");
+        if let Some(field) = fields
+            .iter_mut()
+            .find(|field| field.name == "AS_QUALapprox")
+        {
+            set_allele_specific(field, &["int"], "element_wise_sum");
+        }
+        for name in ["AS_RAW_MQ", "AS_SB_TABLE"] {
+            if let Some(field) = fields.iter_mut().find(|field| field.name == name) {
+                field.disable_remap = true;
+            }
+        }
+        combine(fields, "TREE_SCORE", "sum");
+        combine(fields, "HAPCOMP", "element_wise_sum");
+        combine(fields, "HAPDOM", "element_wise_sum");
+        combine(fields, "ASSEMBLED_HAPS", "sum");
+        combine(fields, "FILTERED_HAPS", "sum");
+    }
+
+    /// `JsonFormat.parser().merge` of a `vidmap.json`, then `updateImportProtobufVidMapping`. What
+    /// the reference's own files do not hold is an error, whatever protobuf would make of it.
+    pub fn from_json(text: &str) -> Result<VidMap, Reason> {
+        use serde_json::{Map, Value as Json};
+        fn members<'j>(json: &'j Json, known: &[&str]) -> Result<&'j Map<String, Json>, Reason> {
+            let map = json.as_object().ok_or("an entry is not an object")?;
+            match map.keys().find(|key| !known.contains(&key.as_str())) {
+                Some(key) => Err(format!("it has a member {key}")),
+                None => Ok(map),
+            }
+        }
+        /// A string, or a number where the reference writes one as a string.
+        fn text_of(json: &Json) -> Result<String, Reason> {
+            match json {
+                Json::String(text) => Ok(text.clone()),
+                Json::Number(number) => Ok(number.to_string()),
+                other => Err(format!("{other} is where a string should be")),
+            }
+        }
+        let texts = |map: &Map<String, Json>, key: &str| -> Result<Vec<String>, Reason> {
+            let items = map.get(key).map(|items| items.as_array().ok_or(key));
+            let items = items.transpose()?.into_iter().flatten();
+            items.map(text_of).collect()
+        };
+        let named = |map: &Map<String, Json>| text_of(map.get("name").ok_or("it has no name")?);
+        let json: Json = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let top = members(&json, &["fields", "contigs"])?;
+        let list = |key: &str| top.get(key).and_then(Json::as_array).into_iter().flatten();
+
+        let mut fields = Vec::new();
+        for entry in list("fields") {
+            let known = [
+                "name",
+                "type",
+                "vcf_field_class",
+                "length",
+                "vcf_delimiter",
+                "VCF_field_combine_operation",
+                "disable_remap_missing_with_non_ref",
+            ];
+            let field = members(entry, &known)?;
+            let lengths = field.get("length").and_then(Json::as_array);
+            let lengths = lengths.into_iter().flatten().map(|length| {
+                let length = members(length, &["variable_length_descriptor"])?;
+                text_of(length.values().next().ok_or("a length is empty")?)
+            });
+            let disabled = field.get("disable_remap_missing_with_non_ref");
+            fields.push(Field {
+                name: named(field)?,
+                types: texts(field, "type")?,
+                classes: texts(field, "vcf_field_class")?,
+                lengths: lengths.collect::<Result<_, _>>()?,
+                delimiters: texts(field, "vcf_delimiter")?,
+                combine: (field.get("VCF_field_combine_operation").map(text_of)).transpose()?,
+                disable_remap: disabled.and_then(Json::as_bool).unwrap_or(false),
+            });
+        }
+        let mut contigs = Vec::new();
+        for entry in list("contigs") {
+            let contig = members(entry, &["name", "length", "tiledb_column_offset"])?;
+            // Protobuf leaves out a zero only for a field without presence, which these are not.
+            let number = |key: &str| -> Result<i64, Reason> {
+                let text = text_of(
+                    contig
+                        .get(key)
+                        .ok_or_else(|| format!("a contig has no {key}"))?,
+                )?;
+                text.parse()
+                    .map_err(|_| format!("a contig has the {key} {text}"))
+            };
+            contigs.push(Contig {
+                name: named(contig)?,
+                length: number("length")?,
+                offset: number("tiledb_column_offset")?,
+            });
+        }
+        let mut vid = VidMap { fields, contigs };
+        vid.update();
+        Ok(vid)
+    }
+
     /// `regenerateVidUsingContigList`: the contigs kept, in their order, one after another.
     pub fn retain_contigs(&mut self, keep: impl Fn(&str) -> bool) {
         self.contigs.retain(|contig| keep(&contig.name));
@@ -467,22 +559,58 @@ impl VidMap {
     }
 }
 
-/// `GenomicsDBCallsetsMapProto`, one row per sample in the sorted order of the sample map: its name
-/// and the stream it came from, which is the file itself under `--bypass-feature-reader`.
-pub fn callset_json(samples: &[(String, String)]) -> String {
-    let entries: Vec<String> = samples
-        .iter()
-        .enumerate()
-        .map(|(row, (sample, stream))| {
-            format!(
-                "{{\n    \"sample_name\": {},\n    \"row_idx\": \"{row}\",\n    \
-                 \"idx_in_file\": \"0\",\n    \"stream_name\": {}\n  }}",
-                json_string(sample),
-                json_string(stream)
-            )
-        })
-        .collect();
+/// A row of a workspace: its sample's name and the stream it came from, which is the file itself
+/// under `--bypass-feature-reader`.
+pub struct Callset {
+    pub sample: String,
+    pub row: i64,
+    pub stream: String,
+}
+
+/// `GenomicsDBCallsetsMapProto`.
+pub fn callset_json(callsets: &[Callset]) -> String {
+    let entry = |callset: &Callset| {
+        format!(
+            "{{\n    \"sample_name\": {},\n    \"row_idx\": \"{}\",\n    \
+             \"idx_in_file\": \"0\",\n    \"stream_name\": {}\n  }}",
+            json_string(&callset.sample),
+            callset.row,
+            json_string(&callset.stream)
+        )
+    };
+    let entries: Vec<String> = callsets.iter().map(entry).collect();
     format!("{{\n  \"callsets\": [{}]\n}}", entries.join(", "))
+}
+
+/// The rows of a workspace's `callset.json`, in the file's order, which is the order a further import
+/// writes them back in.
+pub fn callsets_of(text: &str) -> Option<Vec<Callset>> {
+    use serde_json::Value;
+    let json: Value = serde_json::from_str(text).ok()?;
+    let entries = json.as_object().filter(|top| top.len() == 1)?;
+    let read = |entry: &Value| {
+        let entry = entry.as_object().filter(|entry| entry.len() == 4)?;
+        // A number where the reference writes one as a string is as good.
+        let number = |key: &str| match entry.get(key)? {
+            Value::String(text) => text.parse().ok(),
+            number => number.as_i64(),
+        };
+        // The library reads every stream by its first sample.
+        (number("idx_in_file")? == 0).then_some(())?;
+        Some(Callset {
+            sample: entry.get("sample_name")?.as_str()?.to_string(),
+            row: number("row_idx")?,
+            stream: entry.get("stream_name")?.as_str()?.to_string(),
+        })
+    };
+    let callsets: Vec<_> = (entries.get("callsets")?.as_array()?.iter())
+        .map(read)
+        .collect::<Option<_>>()?;
+    let mut rows: Vec<i64> = callsets.iter().map(|callset| callset.row).collect();
+    rows.sort_unstable();
+    rows.into_iter()
+        .eq(0..callsets.len() as i64)
+        .then_some(callsets)
 }
 
 /// `genomicsdb_column_bounds.json`, as RapidJSON's pretty writer leaves it.
@@ -531,6 +659,8 @@ enum Source {
         /// The multi-D layout's delimiters are all `|` then `,`; the element types and which one
         /// this attribute is.
         multi_d: Option<(Vec<CellType>, usize)>,
+        /// Whether a query adds it up, and so a stream of several samples shares it out.
+        summed: bool,
     },
     Format {
         vcf_name: String,
@@ -662,6 +792,8 @@ impl Schema {
                 ));
             }
             if is_info {
+                let summed =
+                    crate::genomicsdb_query::is_summed(&field.name, field.combine.as_deref())?;
                 if tuple > 1 {
                     for element in 0..tuple {
                         info_attributes.push(Attribute {
@@ -671,6 +803,7 @@ impl Schema {
                             source: Source::Info {
                                 vcf_name: field.name.clone(),
                                 multi_d: Some((element_types.clone(), element)),
+                                summed,
                             },
                         });
                     }
@@ -682,6 +815,7 @@ impl Schema {
                         source: Source::Info {
                             vcf_name: field.name.clone(),
                             multi_d: two_dimensional.then(|| (element_types.clone(), 0)),
+                            summed,
                         },
                     });
                 }
@@ -725,6 +859,14 @@ impl Schema {
             format,
             filters,
         })
+    }
+
+    /// Whether `stored` is an array's `__array_schema.tdb` of this schema, wherever the array is.
+    pub fn is_that_of(&self, stored: &[u8]) -> bool {
+        // The version and an empty workspace, then the path by its length.
+        let length = |at: usize| Some(i32::from_le_bytes(*stored.get(at..)?.first_chunk()?));
+        let rest = length(8).and_then(|length| stored.get(12 + usize::try_from(length).ok()?..));
+        length(4) == Some(0) && rest == Some(&self.serialize("")[12..])
     }
 
     /// `ArraySchema::serialize`. `array_path` is the array's absolute directory.
@@ -844,10 +986,12 @@ fn check_count(
         Cardinality::G | Cardinality::Unbounded => return Ok(()),
     };
     if held != expected {
-        return Err(format!(
-            "field {field} holds {held} values where its header line asks for {expected}, which \
-             the native loader fails on."
-        ));
+        eprintln!(
+            "ERROR GenomicsDBImport - Mismatch in field length and field length descriptor: at \
+             {}:{}, field {field} has {held} elements; expected {expected}",
+            vc.contig, vc.start
+        );
+        return Err(NATIVE_FAILURE.to_string());
     }
     Ok(())
 }
@@ -892,7 +1036,7 @@ fn encode_decoded(
                         _ => BCF_INT32_MISSING,
                     })
                     .collect();
-                if ints.is_empty() {
+                if ints.is_empty() || ints == [BCF_INT32_MISSING] {
                     Encoded::Absent
                 } else {
                     Encoded::Ints(ints)
@@ -905,7 +1049,7 @@ fn encode_decoded(
                         _ => BCF_FLOAT_MISSING,
                     })
                     .collect();
-                if floats.is_empty() {
+                if floats.is_empty() || floats == [BCF_FLOAT_MISSING] {
                     Encoded::Absent
                 } else {
                     Encoded::Floats(floats)
@@ -961,46 +1105,199 @@ fn encode_site(
     encode_decoded(field, values, line_type, number, vc)
 }
 
-/// The `decodeValue` of a genotype attribute, whose comma split is `String.split`'s.
-fn encode_extended(
-    field: &str,
-    text: &str,
-    line_type: LineType,
-    number: &Cardinality,
-    vc: &VariantContext,
-) -> Result<Encoded, Reason> {
-    if text.contains(',') {
-        let mut parts: Vec<&str> = text.split(',').collect();
-        while parts.last().is_some_and(|part| part.is_empty()) {
-            parts.pop();
+/// A record's FORMAT and sample columns as its line has them, which is what the library reads: the
+/// reference's encoder copies the text of genotypes nothing has looked at.
+struct SampleColumns<'l> {
+    format: &'l str,
+    samples: Vec<&'l str>,
+}
+
+/// One field of one sample: `None` where the column ends before it.
+type FieldText<'l> = Option<&'l str>;
+
+impl<'l> SampleColumns<'l> {
+    /// `columns` are the FORMAT column and those after it, none for a file of sites.
+    fn new(columns: Option<&'l str>) -> SampleColumns<'l> {
+        let mut columns = columns.into_iter().flat_map(|columns| columns.split('\t'));
+        SampleColumns {
+            format: columns.next().unwrap_or("."),
+            samples: columns.collect(),
         }
-        let values = parts
-            .iter()
-            .map(|part| decode_one(field, part, line_type))
-            .collect::<Result<Vec<_>, _>>()?;
-        encode_decoded(field, values, line_type, number, vc)
-    } else {
-        let value = decode_one(field, text, line_type)?;
-        if value.is_none() {
+    }
+
+    /// Each sample's text of `key`, or `None` when the record's FORMAT does not name it.
+    fn field(&self, key: &str) -> Option<Vec<FieldText<'l>>> {
+        let at = self.format.split(':').position(|name| name == key)?;
+        let of = |sample: &&'l str| sample.split(':').nth(at);
+        Some(self.samples.iter().map(of).collect())
+    }
+
+    /// `vcf_parse_format` then `bcf_get_format_values` for the first sample, which is the one a
+    /// stream's cells are of whatever its name (`idx_in_file` is 0): the arrays are as long as the
+    /// longest of any sample's.
+    fn encode(
+        &self,
+        field: &str,
+        line_type: LineType,
+        number: &Cardinality,
+        vc: &VariantContext,
+    ) -> Result<Encoded, Reason> {
+        let Some(texts) = self.field(field) else {
             return Ok(Encoded::Absent);
+        };
+        let Some(&first) = texts.first() else {
+            return Ok(Encoded::Absent);
+        };
+        if matches!(line_type, LineType::String | LineType::Character) {
+            if texts.iter().flatten().all(|text| text.is_empty()) {
+                return Ok(Encoded::Absent);
+            }
+            return Ok(Encoded::Text(first.unwrap_or(".").to_string()));
         }
-        encode_decoded(field, vec![value], line_type, number, vc)
+        let held = |text: &&str| text.split(',').count();
+        // Dropped by all of them, it is one missing value for each.
+        let longest = texts.iter().flatten().map(held).max().unwrap_or(1);
+        // `num_values == 1`, over every sample.
+        let lone = longest * texts.len() == 1;
+        let items = first.unwrap_or(".").split(',');
+        let missing = |item: &str| item == "." || item.is_empty();
+        let unread = |item: &str| self.dropped(vc, &format!("\"{item}\" in its {field}"));
+        // A shorter array is ended, and a variable-length one is cut there.
+        let padding = match number {
+            Cardinality::Fixed(_) => longest,
+            _ => 0,
+        };
+        Ok(match line_type {
+            LineType::Integer => {
+                let mut values = Vec::with_capacity(longest);
+                for item in items {
+                    values.push(if missing(item) {
+                        BCF_INT32_MISSING
+                    } else {
+                        plain_integer(item).ok_or_else(|| unread(item))?
+                    });
+                }
+                if lone && values == [BCF_INT32_MISSING] {
+                    return Ok(Encoded::Absent);
+                }
+                check_count(field, longest, number, vc)?;
+                values.resize(values.len().max(padding), BCF_INT32_VECTOR_END);
+                Encoded::Ints(values)
+            }
+            LineType::Float => {
+                let mut values = Vec::with_capacity(longest);
+                for item in items {
+                    values.push(if missing(item) {
+                        BCF_FLOAT_MISSING
+                    } else {
+                        strtod_plain(item).ok_or_else(|| unread(item))?
+                    });
+                }
+                if lone && values == [BCF_FLOAT_MISSING] {
+                    return Ok(Encoded::Absent);
+                }
+                check_count(field, longest, number, vc)?;
+                values.resize(values.len().max(padding), BCF_FLOAT_VECTOR_END);
+                Encoded::Floats(values)
+            }
+            _ => return Err(format!("FORMAT field {field} is a Flag.")),
+        })
+    }
+
+    /// What htslib makes of a sample column it cannot parse: the reference's import goes on without
+    /// the record and answers that all went well.
+    fn dropped(&self, vc: &VariantContext, what: &str) -> Reason {
+        format!(
+            "the record at {}:{} has {what}, for which the reference leaves the record out of the \
+             workspace and says nothing.",
+            vc.contig, vc.start
+        )
+    }
+
+    /// The first sample's GT, as `is_GT_field` has it in `convert_field_to_tiledb`: allele, then
+    /// phase and allele for each further one.
+    fn genotype(&self, vc: &VariantContext) -> Result<Vec<u8>, Reason> {
+        let Some(texts) = self.field("GT").filter(|texts| !texts.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        if texts.iter().all(Option::is_none) {
+            return Err(format!(
+                "the record at {}:{} has a GT in its FORMAT and in no sample, which the \
+                 reference's native reader fails on.",
+                vc.contig, vc.start
+            ));
+        }
+        let Some(text) = texts[0] else {
+            // The missing value an array is filled with, taken as an allele.
+            return Ok(((BCF_INT32_MISSING >> 1) - 1).to_le_bytes().to_vec());
+        };
+        let mut out = Vec::new();
+        for (index, allele) in text.split(['/', '|']).enumerate() {
+            let value = if allele == "." {
+                Some(-1)
+            } else {
+                plain_integer(allele).filter(|value| (0..=127).contains(value))
+            };
+            let value = value.ok_or_else(|| {
+                format!(
+                    "the record at {}:{} has the GT \"{text}\", which the reference's native \
+                     reader fails on.",
+                    vc.contig, vc.start
+                )
+            })?;
+            if index > 0 {
+                let before = allele.as_ptr() as usize - text.as_ptr() as usize - 1;
+                out.extend_from_slice(&i32::from(text.as_bytes()[before] == b'|').to_le_bytes());
+            }
+            out.extend_from_slice(&i32::to_le_bytes(value));
+        }
+        Ok(out)
     }
 }
 
-/// `IntGenotypeFieldAccessors`: the array as it is.
-fn encode_int_accessor(
-    field: &str,
-    values: &[i32],
-    number: &Cardinality,
-    vc: &VariantContext,
-) -> Result<Encoded, Reason> {
-    check_count(field, values.len(), number, vc)?;
-    Ok(if values.is_empty() {
-        Encoded::Absent
-    } else {
-        Encoded::Ints(values.to_vec())
+/// `hts_str2int` of a text that is a decimal number and nothing else. One out of an int's range
+/// less the values BCF reserves is missing, which htslib warns of.
+fn plain_integer(text: &str) -> Option<i32> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let plain = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    let value = |value: i32| (value >= i32::MIN + 8).then_some(value);
+    plain.then(|| {
+        let held = text.parse::<i32>().ok().and_then(value);
+        held.unwrap_or(BCF_INT32_MISSING)
     })
+}
+
+/// The bits of the float that `strtod` of a decimal number, an infinity or `nan` becomes.
+fn strtod_plain(text: &str) -> Option<u32> {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let named = ["inf", "infinity"]
+        .iter()
+        .any(|name| unsigned.eq_ignore_ascii_case(name));
+    if text.eq_ignore_ascii_case("nan") {
+        return Some(0x7fc0_0000);
+    }
+    if !named && !is_plain_number(text) {
+        return None;
+    }
+    text.parse::<f64>()
+        .ok()
+        .map(|value| (value as f32).to_bits())
+}
+
+/// `divide_up_among_samples`: a stream of `samples` samples gives each cell its share of an INFO
+/// field that a query adds up. The cells are of the first sample, which has what is left over.
+fn shared_out(value: i32, samples: usize) -> i32 {
+    let samples = samples as i32;
+    value / samples + i32::from(value % samples > 0)
+}
+
+/// [`shared_out`] for a float's bits, of which a missing one is quieted.
+fn shared_out_float(bits: u32, samples: usize) -> u32 {
+    let value = f32::from_bits(bits);
+    if value.is_nan() {
+        return bits | 0x0040_0000;
+    }
+    (value / samples as f32).to_bits()
 }
 
 /// `strtoll(text, &endptr, 0)` narrowed to an int, for what a well-formed annotation can hold.
@@ -1038,23 +1335,32 @@ fn strtol_base_zero(text: &str) -> i32 {
     (if negative { -value } else { value }) as i32
 }
 
+/// The characters of a decimal number and no others.
+fn is_plain_number(text: &str) -> bool {
+    let plain =
+        |byte: u8| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+' | b'e' | b'E');
+    !text.is_empty() && text.bytes().all(plain)
+}
+
 /// `strtof`, for the decimal forms an annotation holds. `None` for what is not plainly one, which
 /// glibc reads by rules this port has not carried.
 fn strtof_plain(text: &str) -> Option<f32> {
-    let is_plain = !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+' | b'e' | b'E'));
-    if is_plain {
+    if is_plain_number(text) {
         text.parse::<f32>().ok()
     } else {
         None
     }
 }
 
-/// `GenomicsDBMultiDVectorField::parse_and_store_numeric` over `|` then `,`, in the default
-/// operator since a stream here holds one sample. One buffer per tuple element.
-fn parse_multi_d(field: &str, text: &str, types: &[CellType]) -> Result<Vec<Vec<u8>>, Reason> {
+/// `GenomicsDBMultiDVectorField::parse_and_store_numeric` over `|` then `,`. One buffer per tuple
+/// element, those `shared` answers true for shared out among `samples` samples.
+fn parse_multi_d(
+    field: &str,
+    text: &str,
+    types: &[CellType],
+    samples: usize,
+    shared: impl Fn(usize) -> bool,
+) -> Result<Vec<Vec<u8>>, Reason> {
     let tuple = types.len();
     let mut data: Vec<Vec<u8>> = vec![Vec::new(); tuple];
     let mut offsets: Vec<Vec<u64>> = vec![vec![0]; tuple];
@@ -1083,6 +1389,13 @@ fn parse_multi_d(field: &str, text: &str, types: &[CellType]) -> Result<Vec<Vec<
                     } else {
                         strtol_base_zero(element)
                     };
+                    let value = if samples > 1 && shared(element_in_tuple) {
+                        // `m_divisor` is unsigned, so a missing value is shared out as a large one.
+                        let (value, samples) = (value as u32, samples as u32);
+                        (value / samples + u32::from(value % samples > 0)) as i32
+                    } else {
+                        value
+                    };
                     data[element_in_tuple].extend_from_slice(&value.to_le_bytes());
                 }
                 CellType::Float32 => {
@@ -1097,6 +1410,11 @@ fn parse_multi_d(field: &str, text: &str, types: &[CellType]) -> Result<Vec<Vec<
                                 )
                             })?
                             .to_bits()
+                    };
+                    let bits = if samples > 1 && shared(element_in_tuple) {
+                        shared_out_float(bits, samples)
+                    } else {
+                        bits
                     };
                     data[element_in_tuple].extend_from_slice(&bits.to_le_bytes());
                 }
@@ -1388,33 +1706,23 @@ impl Schema {
     pub fn plain_cells(&self) -> Option<PlainCells> {
         use htsjdk_vcf::allele::Allele;
         let reference = Allele::from_str("A", true).ok()?;
-        let alleles = vec![
-            reference.clone(),
-            Allele::from_str("<NON_REF>", false).ok()?,
-        ];
+        let alleles = vec![reference, Allele::from_str("<NON_REF>", false).ok()?];
         let mut template = VariantContext::new("plain", 1, alleles);
         template
             .attributes
             .push(("END".to_string(), Value::Str("1".to_string())));
-        let mut genotype = Genotype::new("plain", vec![reference.clone(), reference]);
-        genotype.dp = Some(1);
-        genotype.gq = Some(1);
-        genotype.pl = Some(vec![0, 1, 2]);
-        genotype
-            .extended
-            .push(("MIN_DP".to_string(), Value::Str("1".to_string())));
-        template.genotypes =
-            htsjdk_vcf::genotypes_context::GenotypesContext::new(vec![genotype.clone()]);
+        let columns = Some("GT:DP:GQ:MIN_DP:PL\t0/0:1:1:1:0,1,2");
         // Every check the decoded record's path makes of a plain record, none of which looks at
         // its values, passes.
-        self.cell(&mut Packer::new(self), &template, 0, 0).ok()?;
+        self.cell(&mut Packer::new(self), &template, columns, 0, 0)
+            .ok()?;
         let mut slots = Vec::with_capacity(self.attributes.len());
         for attribute in &self.attributes {
             let bytes = self
                 .attribute_bytes(
                     attribute,
                     &template,
-                    Some(&genotype),
+                    &SampleColumns::new(columns),
                     "A",
                     &["<NON_REF>".to_string()],
                 )
@@ -1451,11 +1759,40 @@ impl Schema {
         Some(PlainCells { slots })
     }
 
-    /// `VCF2Binary::convert_VCF_to_binary_for_callset` for the single sample of a stream.
+    /// What TileDB's consolidation reads: the cells of every fragment of `array`, each as it is
+    /// stored, handed to `each` in the array's order. The fragments read, whose place the
+    /// consolidated one takes.
+    pub fn stored_cells(
+        &self,
+        array: &Path,
+        mut each: impl FnMut(Cell),
+    ) -> Result<Vec<PathBuf>, Reason> {
+        let names: Vec<&str> = (self.attributes.iter())
+            .map(|attribute| attribute.name.as_str())
+            .collect();
+        let mut packer = Packer::new(self);
+        crate::genomicsdb_query::stored_cells(array, &names, |cell| {
+            packer.start();
+            for (at, attribute) in self.attributes.iter().enumerate() {
+                let is_end = matches!(attribute.source, Source::End);
+                packer.push(if is_end { &[] } else { cell.attribute(at) });
+            }
+            each(Cell {
+                row: cell.row,
+                column: cell.column,
+                end: cell.end,
+                attributes: Arc::from(&packer.packed[..]),
+            });
+        })
+    }
+
+    /// `VCF2Binary::convert_VCF_to_binary_for_callset` for the first sample of a stream. `columns`
+    /// is the text of the record's FORMAT and sample columns; the genotypes of `vc` are not read.
     pub fn cell(
         &self,
         packer: &mut Packer,
         vc: &VariantContext,
+        columns: Option<&str>,
         row: i64,
         contig_offset: i64,
     ) -> Result<Cell, Reason> {
@@ -1469,10 +1806,8 @@ impl Schema {
                 ));
             }
         }
-        let genotype = vc.genotypes.iter().next();
-        if let Some(genotype) = genotype {
-            self.check_format_keys(vc, genotype)?;
-        }
+        let samples = SampleColumns::new(columns);
+        self.check_format_keys(vc, &samples)?;
 
         let column = contig_offset + vc.start - 1;
         let reference = vc
@@ -1532,7 +1867,7 @@ impl Schema {
 
         packer.start();
         for attribute in &self.attributes {
-            packer.push(&self.attribute_bytes(attribute, vc, genotype, &reference, &alternates)?);
+            packer.push(&self.attribute_bytes(attribute, vc, &samples, &reference, &alternates)?);
         }
         Ok(Cell {
             row,
@@ -1542,56 +1877,19 @@ impl Schema {
         })
     }
 
-    fn check_format_keys(&self, vc: &VariantContext, genotype: &Genotype) -> Result<(), Reason> {
-        let undeclared = |key: &str| {
-            format!(
-                "the record at {}:{} carries FORMAT field {key}, which the merged header does \
-                 not declare and which the reference's VCF encoder fails on.",
-                vc.contig, vc.start
-            )
-        };
-        let mut keys: Vec<&str> = genotype
-            .extended
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        if !genotype.alleles.is_empty() {
-            keys.push("GT");
+    fn check_format_keys(
+        &self,
+        vc: &VariantContext,
+        samples: &SampleColumns,
+    ) -> Result<(), Reason> {
+        let named = samples.format.split(':').count();
+        if (samples.samples.iter()).any(|sample| sample.split(':').count() > named) {
+            return Err(samples.dropped(vc, "more values than its FORMAT has keys"));
         }
-        if genotype.gq.is_some() {
-            keys.push("GQ");
-        }
-        if genotype.dp.is_some() {
-            keys.push("DP");
-        }
-        if genotype.ad.is_some() {
-            keys.push("AD");
-        }
-        if genotype.pl.is_some() {
-            keys.push("PL");
-        }
-        if genotype.filters.is_some() {
-            keys.push("FT");
-        }
-        for key in keys {
+        for key in samples.format.split(':').filter(|key| *key != ".") {
             if !self.format.contains_key(key) {
-                return Err(undeclared(key));
-            }
-        }
-        for (key, line_type) in [
-            ("GQ", "Integer"),
-            ("DP", "Integer"),
-            ("AD", "Integer"),
-            ("PL", "Integer"),
-        ] {
-            if let Some((declared, _)) = self.format.get(key) {
-                if line_type_name(*declared) != line_type {
-                    return Err(format!(
-                        "FORMAT field {key} is declared {} where the reference's VCF encoder writes \
-                         integers.",
-                        line_type_name(*declared)
-                    ));
-                }
+                let what = format!("FORMAT field {key}, which the merged header does not declare");
+                return Err(samples.dropped(vc, &what));
             }
         }
         if let Some((declared, _)) = self.format.get("GT") {
@@ -1609,7 +1907,7 @@ impl Schema {
         &self,
         attribute: &Attribute,
         vc: &VariantContext,
-        genotype: Option<&Genotype>,
+        samples: &SampleColumns,
         reference: &str,
         alternates: &[String],
     ) -> Result<Vec<u8>, Reason> {
@@ -1649,7 +1947,11 @@ impl Schema {
                 NULL_FLOAT32.to_le_bytes().to_vec()
             }),
             Source::Filter => self.filter_bytes(vc),
-            Source::Info { vcf_name, multi_d } => {
+            Source::Info {
+                vcf_name,
+                multi_d,
+                summed,
+            } => {
                 let (line_type, number) = self
                     .info
                     .get(vcf_name)
@@ -1665,11 +1967,25 @@ impl Schema {
                     Some(_) => LineType::String,
                     None => *line_type,
                 };
-                let encoded = encode_site(vcf_name, raw, line_type, number, vc)?;
+                let mut encoded = encode_site(vcf_name, raw, line_type, number, vc)?;
+                let count = samples.samples.len();
+                if *summed && count > 1 {
+                    match &mut encoded {
+                        Encoded::Ints(values) => {
+                            (values.iter_mut()).for_each(|value| *value = shared_out(*value, count))
+                        }
+                        Encoded::Floats(values) => (values.iter_mut())
+                            .for_each(|bits| *bits = shared_out_float(*bits, count)),
+                        _ => {}
+                    }
+                }
                 match multi_d {
                     Some((types, element)) => match encoded {
                         Encoded::Text(text) => {
-                            Ok(parse_multi_d(vcf_name, &text, types)?.swap_remove(*element))
+                            // Of a histogram's pairs, the counts and not the values.
+                            let shared = |at: usize| *summed && (types.len() == 1 || at == 1);
+                            let mut parsed = parse_multi_d(vcf_name, &text, types, count, shared)?;
+                            Ok(parsed.swap_remove(*element))
                         }
                         _ => Ok(Vec::new()),
                     },
@@ -1681,52 +1997,10 @@ impl Schema {
                     .format
                     .get(vcf_name)
                     .ok_or_else(|| format!("FORMAT field {vcf_name} has no header line."))?;
-                let Some(genotype) = genotype else {
-                    return cell_bytes(vcf_name, Encoded::Absent, *line_type, number, attribute);
-                };
                 if vcf_name == "GT" {
-                    return gt_bytes(vc, genotype);
+                    return samples.genotype(vc);
                 }
-                let encoded = match vcf_name.as_str() {
-                    "GQ" => match genotype.gq {
-                        Some(value) => encode_int_accessor(vcf_name, &[value], number, vc)?,
-                        None => Encoded::Absent,
-                    },
-                    "DP" => match genotype.dp {
-                        Some(value) => encode_int_accessor(vcf_name, &[value], number, vc)?,
-                        None => Encoded::Absent,
-                    },
-                    "AD" => match &genotype.ad {
-                        Some(values) => encode_int_accessor(vcf_name, values, number, vc)?,
-                        None => Encoded::Absent,
-                    },
-                    "PL" => match &genotype.pl {
-                        Some(values) => encode_int_accessor(vcf_name, values, number, vc)?,
-                        None => Encoded::Absent,
-                    },
-                    "FT" => match &genotype.filters {
-                        // The FT as written, which the runner put back: the stream is raw text.
-                        Some(text) => Encoded::Text(text.clone()),
-                        None => Encoded::Absent,
-                    },
-                    _ => match genotype
-                        .extended
-                        .iter()
-                        .rev()
-                        .find(|(key, _)| key == vcf_name)
-                        .map(|(_, value)| value)
-                    {
-                        Some(Value::Str(text)) => {
-                            encode_extended(vcf_name, text, *line_type, number, vc)?
-                        }
-                        Some(Value::Missing) | None => Encoded::Absent,
-                        Some(other) => {
-                            return Err(format!(
-                                "FORMAT field {vcf_name} holds the unexpected value {other:?}."
-                            ))
-                        }
-                    },
-                };
+                let encoded = samples.encode(vcf_name, *line_type, number, vc)?;
                 cell_bytes(vcf_name, encoded, *line_type, number, attribute)
             }
         }
@@ -1756,42 +2030,8 @@ impl Schema {
     }
 }
 
-/// The GT of the text and `is_GT_field` in `convert_field_to_tiledb`: allele, then phase
-/// and allele for each further one.
-fn gt_bytes(vc: &VariantContext, genotype: &Genotype) -> Result<Vec<u8>, Reason> {
-    if vc.alleles.len() > 127 {
-        return Err(format!(
-            "the record at {}:{} has more alleles than the reference's stream carries \
-             genotypes for.",
-            vc.contig, vc.start
-        ));
-    }
-    let mut out = Vec::with_capacity(genotype.alleles.len() * 8);
-    for (index, allele) in genotype.alleles.iter().enumerate() {
-        if index > 0 {
-            let phase: i32 = if genotype.phased { 1 } else { 0 };
-            out.extend_from_slice(&phase.to_le_bytes());
-        }
-        let value: i32 = if allele.is_no_call() {
-            -1
-        } else {
-            vc.alleles
-                .iter()
-                .position(|candidate| candidate == allele)
-                .ok_or_else(|| {
-                    format!(
-                        "the record at {}:{} has a genotype allele it does not list.",
-                        vc.contig, vc.start
-                    )
-                })? as i32
-        };
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    Ok(out)
-}
-
 /// The rest of `convert_field_to_tiledb`: a missing fixed field is that many nulls, a missing
-/// variable one is empty, a lone missing value is missing, and strings stop at a NUL.
+/// variable one is empty, and strings stop at a NUL.
 fn cell_bytes(
     field: &str,
     encoded: Encoded,
@@ -1808,13 +2048,7 @@ fn cell_bytes(
         }),
         _ => None,
     };
-    let is_missing = match &encoded {
-        Encoded::Absent => true,
-        Encoded::Ints(values) => values.len() == 1 && values[0] == BCF_INT32_MISSING,
-        Encoded::Floats(values) => values.len() == 1 && values[0] == BCF_FLOAT_MISSING,
-        Encoded::Text(_) | Encoded::Flag => false,
-    };
-    let out = if is_missing {
+    let out = if encoded == Encoded::Absent {
         match header_fixed {
             Some(count) => {
                 let mut out = Vec::new();
@@ -2646,6 +2880,11 @@ mod tests {
         text
     }
 
+    /// The columns of a line from FORMAT on.
+    fn columns(line: &str) -> Option<&str> {
+        line.splitn(9, '\t').nth(8)
+    }
+
     #[test]
     fn contigs_are_merged_into_arrays_as_the_library_does() {
         let vid = |lengths: &[(&str, i64)]| {
@@ -2728,7 +2967,7 @@ mod tests {
             let decoded = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n"))
                 .unwrap_or_else(|failure| panic!("{line}: {}", failure.error.message()));
             let slow = schema
-                .cell(&mut packer, &decoded.records[0], 3, 1000)
+                .cell(&mut packer, &decoded.records[0], columns(line), 3, 1000)
                 .unwrap_or_else(|reason| panic!("{line}: {reason}"));
             assert_eq!(
                 (fast.row, fast.column, fast.end, &*fast.attributes),
@@ -2765,7 +3004,6 @@ mod tests {
         let mut packer = Packer::new(&schema);
         let header_record = &file.header;
         let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header_record);
-        let samples = std::sync::Arc::<[String]>::from(header_record.samples.clone());
         let (mut taken, mut all) = (0, 0);
         for (number, line) in lines.enumerate() {
             let line = line.expect("a line");
@@ -2784,25 +3022,9 @@ mod tests {
             )
             .expect("a record")
             .expect("a record line");
-            let mut vc = decoded.variant;
-            let block = decoded.genotype_block.expect("genotypes");
-            let context = htsjdk_vcf::genotype_parse::GenotypeContext {
-                line: &line,
-                header: header_record,
-                version: file.codec_version,
-                contig: &vc.contig,
-                pos: vc.start,
-                line_number: number,
-            };
-            let genotypes =
-                htsjdk_vcf::genotype_parse::parse_genotypes(&block, &vc.alleles, &context)
-                    .expect("genotypes");
-            vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
-                genotypes,
-                block,
-                samples.clone(),
-            );
-            let slow = schema.cell(&mut packer, &vc, 0, 0).expect("a cell");
+            let slow = schema
+                .cell(&mut packer, &decoded.variant, columns(&line), 0, 0)
+                .expect("a cell");
             assert_eq!(
                 (fast.column, fast.end, &*fast.attributes),
                 (slow.column, slow.end, &*slow.attributes),
@@ -2818,6 +3040,8 @@ mod tests {
             "AS_RAW_BaseQRankSum",
             "|0.5,1,1.5|",
             &[CellType::Float32, CellType::Int32],
+            1,
+            |_| false,
         )
         .unwrap();
         // Empty, then a row of two pairs' worth, then empty, each empty row holding one missing.

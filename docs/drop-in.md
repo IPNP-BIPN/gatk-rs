@@ -141,9 +141,10 @@ looks at each read by itself then reads one file after the other, and a tool tha
 refuses them.
 
 **Joint calling.**
-- GenomicsDBImport refuses 18 options, among them
-  `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
-  `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
+- GenomicsDBImport refuses inputs and workspaces on a remote file system, a GT that crashes GATK's
+  native reader, and a sample column for which GATK leaves the record out without a word
+  (docs/known-limits.md). `--genomicsdb-update-workspace-path` adds samples to a workspace this port
+  or GATK wrote, with or without `--consolidate`.
 
 **Annotation and evaluation.**
 - VariantAnnotator refuses more than one `--input` in no common order.

@@ -199,6 +199,11 @@ fn known_op(name: &str) -> Op {
     }
 }
 
+/// `is_VCF_field_combine_operation_sum` of a field whose combine operation in the JSON is `combine`.
+pub(crate) fn is_summed(name: &str, combine: Option<&str>) -> Result<bool, Reason> {
+    Ok(combine.map_or(Ok(known_op(name)), parse_op)?.is_sum())
+}
+
 /// `KnownFieldInfo`'s length for a known field without one in the JSON.
 fn known_len(name: &str) -> Len {
     match name {
@@ -1223,6 +1228,55 @@ fn fragments(array: &Path) -> Result<Vec<PathBuf>, Reason> {
     Ok(fragments)
 }
 
+/// A cell as its fragment stores it.
+pub struct StoredCell<'f> {
+    pub row: i64,
+    pub column: i64,
+    pub end: i64,
+    fragment: &'f Fragment,
+}
+
+impl StoredCell<'_> {
+    /// The bytes of the attribute of that place in the array's schema.
+    pub fn attribute(&self, at: usize) -> &[u8] {
+        self.fragment.raw(at)
+    }
+}
+
+/// Every cell of the array's fragments handed to `each`, in the array's order. `attributes` are the
+/// names its schema must have. The fragments read.
+pub fn stored_cells(
+    array: &Path,
+    attributes: &[&str],
+    mut each: impl FnMut(StoredCell),
+) -> Result<Vec<PathBuf>, Reason> {
+    let (schema, capacity) = read_schema(&array.join("__array_schema.tdb"))?;
+    if !schema
+        .iter()
+        .map(|attribute| attribute.name.as_str())
+        .eq(attributes.iter().copied())
+    {
+        return Err("an array has other attributes than the workspace's vid map gives it.".into());
+    }
+    let paths = fragments(array)?;
+    let starts = paths
+        .iter()
+        .map(|path| tile_starts(path, schema.len(), |_| vec![0]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let starts: Vec<TileStart> = starts.into_iter().flatten().collect();
+    let mut cells = Fragments::open(&paths, &schema, &starts, capacity)?;
+    while let Some((column, row, fragment)) = cells.head()? {
+        let (end, _) = fragment.advance(|_| true)?;
+        each(StoredCell {
+            row,
+            column,
+            end,
+            fragment,
+        });
+    }
+    Ok(paths)
+}
+
 /// The first column after the tile's first one where a sample's record begins, if there is one in
 /// the tile: every cell of that column is in this tile or a later one, and a query is at that
 /// column between two records.
@@ -1523,7 +1577,13 @@ enum Column {
 /// The cells of an array in TileDB's column-major order: its fragments', one of each import batch,
 /// merged. No two hold the same cell, since a batch has rows of its own.
 struct Cells<'a> {
-    fragments: Vec<Fragment<'a>>,
+    config: &'a QueryConfig,
+    fragments: Fragments,
+}
+
+/// An array's fragments, read together a cell at a time.
+struct Fragments {
+    fragments: Vec<Fragment>,
     /// The next cell of each fragment, the least of them on top.
     heads: std::collections::BinaryHeap<std::cmp::Reverse<(i64, i64, usize)>>,
     /// The fragments whose next cell is not in `heads` yet.
@@ -1531,8 +1591,6 @@ struct Cells<'a> {
 }
 
 impl<'a> Cells<'a> {
-    /// The cells from `starts` on, one of each fragment, when the fragments' tiles hold `capacity`
-    /// cells each but their last.
     fn open(
         paths: &[PathBuf],
         schema: &[SchemaAttribute],
@@ -1540,15 +1598,47 @@ impl<'a> Cells<'a> {
         starts: &[TileStart],
         capacity: u64,
     ) -> Result<Cells<'a>, Reason> {
+        let fragments = Fragments::open(paths, schema, starts, capacity)?;
+        Ok(Cells { config, fragments })
+    }
+
+    fn seek(&mut self, starts: &[TileStart], capacity: u64) -> Result<(), Reason> {
+        self.fragments.seek(starts, capacity)
+    }
+
+    /// [`Fragment::next`] of the fragment whose next cell comes first.
+    fn next(
+        &mut self,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Option<Cell>, Reason> {
+        let Some((column, row, fragment)) = self.fragments.head()? else {
+            return Ok(None);
+        };
+        fragment
+            .next(self.config, column, row, decode, spare)
+            .map(Some)
+    }
+}
+
+impl Fragments {
+    /// The cells from `starts` on, one of each fragment, when the fragments' tiles hold `capacity`
+    /// cells each but their last.
+    fn open(
+        paths: &[PathBuf],
+        schema: &[SchemaAttribute],
+        starts: &[TileStart],
+        capacity: u64,
+    ) -> Result<Fragments, Reason> {
         // Every fragment holds a chunk of each of its files, so many of them hold less of each.
         let whole = starts.iter().all(|start| start.tile == 0);
         let most = if whole { 256 << 10 } else { SEEKING_CHUNK };
         let chunk = ((256 << 10) / paths.len().max(1)).clamp(4 << 10, most);
         let fragments = paths
             .iter()
-            .map(|path| Fragment::open(path, schema, config, chunk))
+            .map(|path| Fragment::open(path, schema, chunk))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut cells = Cells {
+        let mut cells = Fragments {
             fragments,
             heads: std::collections::BinaryHeap::new(),
             unread: Vec::new(),
@@ -1567,12 +1657,8 @@ impl<'a> Cells<'a> {
         Ok(())
     }
 
-    /// [`Fragment::next`] of the fragment whose next cell comes first.
-    fn next(
-        &mut self,
-        decode: &dyn Fn(i64, i64) -> bool,
-        spare: &mut Vec<Vec<Option<Data>>>,
-    ) -> Result<Option<Cell>, Reason> {
+    /// The column and row of the next cell, and the fragment that then reads it.
+    fn head(&mut self) -> Result<Option<(i64, i64, &mut Fragment)>, Reason> {
         while let Some(index) = self.unread.pop() {
             if let Some((column, row)) = self.fragments[index].head()? {
                 self.heads.push(std::cmp::Reverse((column, row, index)));
@@ -1582,9 +1668,7 @@ impl<'a> Cells<'a> {
             return Ok(None);
         };
         self.unread.push(index);
-        self.fragments[index]
-            .next(column, row, decode, spare)
-            .map(Some)
+        Ok(Some((column, row, &mut self.fragments[index])))
     }
 }
 
@@ -1592,8 +1676,7 @@ impl<'a> Cells<'a> {
 ///
 /// What [`Fragment::next`] hands back is what the whole read held, cell for cell; a cell's fields
 /// are decoded only when asked for, which an END copy past the first pass never is.
-struct Fragment<'a> {
-    config: &'a QueryConfig,
+struct Fragment {
     names: Vec<String>,
     coordinates: Ints,
     columns: Vec<Column>,
@@ -1602,14 +1685,9 @@ struct Fragment<'a> {
     ranges: Vec<(u64, u64)>,
 }
 
-impl<'a> Fragment<'a> {
+impl Fragment {
     /// The fragment's files, at no cell yet: [`seek`](Self::seek) comes first.
-    fn open(
-        fragment: &Path,
-        schema: &[SchemaAttribute],
-        config: &'a QueryConfig,
-        chunk: usize,
-    ) -> Result<Fragment<'a>, Reason> {
+    fn open(fragment: &Path, schema: &[SchemaAttribute], chunk: usize) -> Result<Fragment, Reason> {
         let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2, chunk)?;
         let mut columns = Vec::with_capacity(schema.len());
         for attribute in schema {
@@ -1641,7 +1719,6 @@ impl<'a> Fragment<'a> {
             });
         }
         Ok(Fragment {
-            config,
             names: schema
                 .iter()
                 .map(|attribute| attribute.name.clone())
@@ -1723,15 +1800,9 @@ impl<'a> Fragment<'a> {
         Ok(Some((column, row)))
     }
 
-    /// The cell at `column` and `row`, its fields decoded when `decode` says so of its column and
-    /// END, into one of `spare`'s field lists when there is one, whose buffers it reuses.
-    fn next(
-        &mut self,
-        column: i64,
-        row: i64,
-        decode: &dyn Fn(i64, i64) -> bool,
-        spare: &mut Vec<Vec<Option<Data>>>,
-    ) -> Result<Cell, Reason> {
+    /// The next cell's bytes brought into every column's window when `wanted` says so of its END,
+    /// which it hands back with that answer.
+    fn advance(&mut self, wanted: impl FnOnce(i64) -> bool) -> Result<(i64, bool), Reason> {
         let index = self.index;
         self.index += 1;
         // Each attribute advanced once, so that the bytes of every column are this cell's.
@@ -1783,23 +1854,35 @@ impl<'a> Fragment<'a> {
                     .expect("8 bytes"),
             )
         };
-        let decoding = decode(column, end);
+        let wanted = wanted(end);
         for at in 1..self.ranges.len() {
-            if decoding {
+            if wanted {
                 self.fetch(at)?;
             } else if self.ranges[at].1 < self.ranges[at].0 {
                 return Err("an array's variable-length offsets run past its data.".to_string());
             }
         }
-        let (columns, ranges) = (&self.columns, &self.ranges);
-        let raw = |at: usize| -> &[u8] {
-            let bytes = match &columns[at] {
-                Column::Fixed { bytes, .. } | Column::Var { bytes, .. } => bytes,
-            };
-            let (start, end) = ranges[at];
-            &bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]
-        };
-        let config = self.config;
+        Ok((end, wanted))
+    }
+
+    /// The bytes of attribute `at` of the cell [`advance`](Self::advance) brought in.
+    fn raw(&self, at: usize) -> &[u8] {
+        let (Column::Fixed { bytes, .. } | Column::Var { bytes, .. }) = &self.columns[at];
+        let (start, end) = self.ranges[at];
+        &bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]
+    }
+
+    /// The cell at `column` and `row`, its fields decoded when `decode` says so of its column and
+    /// END, into one of `spare`'s field lists when there is one, whose buffers it reuses.
+    fn next(
+        &mut self,
+        config: &QueryConfig,
+        column: i64,
+        row: i64,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Cell, Reason> {
+        let (end, decoding) = self.advance(|end| decode(column, end))?;
         let mut fields = Vec::new();
         if decoding {
             fields = spare.pop().unwrap_or_default();
@@ -1811,7 +1894,7 @@ impl<'a> Fragment<'a> {
                     field_data_into(
                         slot,
                         &config.fields[slot.vid],
-                        raw(slot_index),
+                        self.raw(slot_index),
                         &mut fields[slot_index],
                     )?;
                 }

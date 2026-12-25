@@ -165,23 +165,33 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
         .collect();
     assert_eq!(fragments.len(), 2, "{added:?}");
 
-    // Consolidating an update would rewrite the fragments already there: refused, untouched.
-    let before_consolidate = files(std::path::Path::new(&workspace));
-    let consolidated = import(&[
-        "-V",
-        &e,
-        "--consolidate",
-        "--genomicsdb-update-workspace-path",
-        &workspace,
-    ]);
+    // An update that fails in its second batch leaves the workspace as it was.
+    let broken = gvcf(&root, "F");
+    let text = std::fs::read_to_string(&broken).expect("the fixture");
+    std::fs::write(&broken, text.replace("GT\t0/1", "GT\t0/x")).expect("the fixture");
+    let consolidate = |variants: &[&str]| {
+        let mut arguments = vec!["--consolidate", "--batch-size", "1"];
+        arguments.extend(variants.iter().flat_map(|path| ["-V", path]));
+        arguments.extend(["--genomicsdb-update-workspace-path", &workspace]);
+        import(&arguments)
+    };
+    let refused = consolidate(&[&e, &broken]);
+    assert_eq!(refused.status, 3, "{}", refused.stderr);
     assert!(
-        consolidated
-            .stderr
-            .contains("This message is the port's own"),
+        refused.stderr.contains("This message is the port's own"),
         "{}",
-        consolidated.stderr
+        refused.stderr
     );
-    assert_eq!(files(std::path::Path::new(&workspace)), before_consolidate);
+    assert_eq!(files(std::path::Path::new(&workspace)), after);
+
+    // A consolidated one leaves a single fragment and a single row-bounds file.
+    let consolidated = consolidate(&[&e]);
+    assert_eq!(consolidated.status, 0, "{}", consolidated.stderr);
+    let whole = files(std::path::Path::new(&workspace));
+    let count = |ending: &str| whole.keys().filter(|path| path.ends_with(ending)).count();
+    assert_eq!(count("/__book_keeping.tdb.gz"), 1);
+    let meta = "genomicsdb_meta_dir/genomicsdb_meta_";
+    assert_eq!(whole.keys().filter(|path| path.contains(meta)).count(), 1);
 
     // The interval list of the workspace, and a workspace that is not there.
     let list = root.join("ws.interval_list").display().to_string();

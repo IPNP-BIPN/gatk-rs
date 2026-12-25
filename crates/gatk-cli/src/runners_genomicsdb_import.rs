@@ -356,26 +356,6 @@ fn partitions(
     merged.into_iter().enumerate().map(between).collect()
 }
 
-/// The samples and streams of a `callset.json` this port would have written, in row order; `None`
-/// for any other file.
-fn existing_callsets(text: &str) -> Option<Vec<(String, String)>> {
-    let values = |key: &str| -> Vec<String> {
-        let prefix = format!("\"{key}\": \"");
-        text.lines()
-            .filter_map(|line| line.trim_start().strip_prefix(&prefix))
-            .map(|rest| {
-                rest.trim_end_matches(',')
-                    .trim_end_matches('"')
-                    .replace("\\\"", "\"")
-                    .replace("\\\\", "\\")
-            })
-            .collect()
-    };
-    let streams = values("stream_name").into_iter();
-    let callsets: Vec<_> = values("sample_name").into_iter().zip(streams).collect();
-    (gdb::callset_json(&callsets) == text).then_some(callsets)
-}
-
 /// `VariantArrayInfo::get_max_valid_row_idx` and the lowest `lb_row_idx`, over an array's
 /// `genomicsdb_meta_*.json` files.
 fn row_bounds(array: &Path) -> (i64, i64) {
@@ -457,16 +437,6 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         .as_deref()
         .map(|path| PathBuf::from(workspace_absolute_path(path)));
 
-    if header_override
-        .as_deref()
-        .is_some_and(|path| !path.starts_with('/'))
-    {
-        return Err(limitation(
-            "A relative --header is recorded absolute in the command line of vcfheader.vcf, which \
-             the shared rendering of the command line does not do.",
-        ));
-    }
-
     // `initializeHeaderAndSampleMappings`.
     let mut samples: Vec<Sample> = Vec::new();
     let mut merged: Vec<HeaderLine>;
@@ -526,12 +496,6 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         }
         // `sampleNameToVcfPath` is a `TreeMap`, so the rows are in the order of the names.
         samples.sort_by(|left, right| left.name.cmp(&right.name));
-        if header_override.is_some() {
-            return Err(limitation(
-                "--header with --variant imports samples this port takes from the headers it does \
-                 not then read, which it has not measured.",
-            ));
-        }
     } else if let Some(map) = &sample_name_map {
         samples = load_sample_name_map(map, bypass && !avoid_nio)?;
         let (_, file) = if let Some(path) = &header_override {
@@ -690,13 +654,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     } else {
         batch_size as usize
     };
-    if flag(parser, "consolidate") {
-        if incremental {
-            return Err(limitation(
-                "--consolidate over an updated workspace rewrites the fragments already there, \
-                 which this port does not read back.",
-            ));
-        }
+    let consolidated = flag(parser, "consolidate");
+    if consolidated && !incremental {
         // TileDB's consolidation of the batches' fragments, and of their row-bounds files, leaves
         // what one batch of every sample writes: measured equal, file for file, on GATK 4.7.0.0.
         batch_size = samples.len();
@@ -707,16 +666,20 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     // workspace's own, read back rather than rewritten.
     let mut first_row = 0i64;
     let mut lowest_bound = 0i64;
-    let mut existing: Vec<(String, String)> = Vec::new();
+    let mut existing: Vec<gdb::Callset> = Vec::new();
     // Under `--bypass-feature-reader` the native library reads the file itself and names it.
-    let callsets = samples.iter().map(|sample| {
-        let stream = if bypass {
-            sample.path.clone()
-        } else {
-            format!("{}_stream", sample.name)
+    let callsets = |first_row: i64| {
+        let of = move |(row, sample): (i64, &Sample)| gdb::Callset {
+            sample: sample.name.clone(),
+            row,
+            stream: if bypass {
+                sample.path.clone()
+            } else {
+                format!("{}_stream", sample.name)
+            },
         };
-        (sample.name.clone(), stream)
-    });
+        (first_row..).zip(&samples).map(of)
+    };
     let mut original_callset = Vec::new();
     if let Some(path) = &update_path {
         check_uri(update_workspace.as_deref().unwrap_or_default())?;
@@ -748,11 +711,13 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         merged = file.meta_data_in_input_order();
         original_callset = std::fs::read(path.join("callset.json")).unwrap_or_default();
         existing =
-            existing_callsets(&String::from_utf8_lossy(&original_callset)).ok_or_else(|| {
-                limitation("An existing callset.json this port would not have written is not read.")
+            gdb::callsets_of(&String::from_utf8_lossy(&original_callset)).ok_or_else(|| {
+                limitation(
+                    "The workspace's callset.json does not give its rows from 0 on, each once.",
+                )
             })?;
         // `checkDuplicateCallsetsForIncrementalImport`.
-        for (name, _) in &existing {
+        for gdb::Callset { sample: name, .. } in &existing {
             if let Some(sample) = samples.iter().find(|sample| &sample.name == name) {
                 return Err(Thrown::non_user(
                     "org.genomicsdb.exception.GenomicsDBException",
@@ -776,28 +741,38 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         }
     }
 
-    // The vid map and the schema come first: a refusal here leaves nothing behind.
-    let mut vid = gdb::vid_map(&merged).map_err(|reason| limitation(&reason))?;
-    if merge_contigs != 0 || merged_arrays.is_some() {
+    // The vid map and the schema come first: a refusal here leaves nothing behind. An update reads
+    // the workspace's own (`generateVidMapFromFile`).
+    let mut vid = match &update_path {
+        Some(path) => std::fs::read_to_string(path.join("vidmap.json"))
+            .map_err(|error| error.to_string())
+            .and_then(|text| gdb::VidMap::from_json(&text))
+            .map_err(|reason| {
+                limitation(&format!(
+                    "The workspace's vidmap.json is not read ({reason})."
+                ))
+            })?,
+        None => gdb::vid_map(&merged).map_err(|reason| limitation(&reason))?,
+    };
+    if merge_contigs != 0 {
         vid.retain_contigs(|name| intervals.iter().any(|interval| interval.contig == name));
-        merged_arrays = merged_arrays.or_else(|| Some(vid.coalesce(merge_contigs.into())));
+        merged_arrays = Some(vid.coalesce(merge_contigs.into()));
     }
     let partitions = partitions(&vid, &intervals, merged_arrays);
     let schema = gdb::Schema::new(&vid, &merged).map_err(|reason| limitation(&reason))?;
 
     let (workspace_path, mut workspace) = if let Some(path) = &update_path {
-        // shortcut: the vid map is rebuilt from the workspace's header and must equal its
-        // vidmap.json; a workspace another tool laid out differently is refused.
-        if std::fs::read_to_string(path.join("vidmap.json"))
-            .ok()
-            .as_deref()
-            != Some(vid.to_json().as_str())
-        {
-            return Err(limitation(
-                "A vidmap.json that is not the one its vcfheader.vcf makes is not updated.",
-            ));
+        for partition in &partitions {
+            let array = path.join(&partition.name);
+            let stored = std::fs::read(array.join("__array_schema.tdb")).unwrap_or_default();
+            if !schema.is_that_of(&stored) {
+                return Err(limitation(&format!(
+                    "The array {} is laid out other than its workspace's vidmap.json says.",
+                    partition.name
+                )));
+            }
         }
-        existing.extend(callsets);
+        existing.extend(callsets(first_row));
         let workspace = Workspace {
             path: path.clone(),
             finished: false,
@@ -827,7 +802,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
 
         write_file(
             &workspace_path.join("callset.json"),
-            gdb::callset_json(&callsets.collect::<Vec<_>>()).as_bytes(),
+            gdb::callset_json(&callsets(0).collect::<Vec<_>>()).as_bytes(),
         )?;
         write_file(
             &workspace_path.join("vidmap.json"),
@@ -845,6 +820,13 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     };
 
     // `executeImport`: batch after batch, each partition in turn, each sample in sorted order.
+    if samples.is_empty() {
+        // `--header` with `--variant` names no sample, and the count of batches divides by theirs.
+        return Err(Thrown::non_user(
+            "java.lang.ArithmeticException",
+            "/ by zero",
+        ));
+    }
     let opened = open_samples(&samples)?;
     let mut counter = 0u64;
     let mut last_stamp = 0u128;
@@ -892,16 +874,8 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     bypass,
                 })
                 .collect();
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis())
-                .unwrap_or(0)
-                .max(last_stamp + 1);
-            let fragment = array.join(format!(
-                "__{}{}_{stamp}",
-                uuid_like(&mut counter),
-                140_000_000_000_000u64 + u64::from(std::process::id())
-            ));
+            let (name, stamp) = fragment_name(&mut counter, last_stamp);
+            let fragment = array.join(name);
             if let Some(update) = workspace.update.as_mut() {
                 update.added.push(fragment.clone());
             }
@@ -912,8 +886,104 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         lower = upper;
     }
 
+    if consolidated && incremental {
+        // Every array's fragments are first written as one beside them, under a name TileDB does not
+        // look at: a failure so far leaves the workspace as it was.
+        let mut whole = Vec::with_capacity(partitions.len());
+        for partition in &partitions {
+            let array = workspace_path.join(&partition.name);
+            let (name, stamp) = fragment_name(&mut counter, last_stamp);
+            last_stamp = stamp;
+            let hidden = array.join(format!(".{name}"));
+            if let Some(update) = workspace.update.as_mut() {
+                update.added.push(hidden.clone());
+            }
+            let fragments = consolidate(&schema, &array, hidden.clone())?;
+            whole.push((array, name, hidden, fragments));
+        }
+        workspace.finished = true;
+        for (array, name, hidden, fragments) in whole {
+            let meta = array.join("genomicsdb_meta_dir");
+            let failed = |error: std::io::Error| {
+                limitation(&format!(
+                    "Putting the consolidated fragment of {} in place failed ({error}).",
+                    array.display()
+                ))
+            };
+            let bounds: Vec<PathBuf> = (std::fs::read_dir(&meta).map_err(failed)?.flatten())
+                .filter(|entry| {
+                    (entry.file_name().to_string_lossy()).starts_with("genomicsdb_meta_")
+                })
+                .map(|entry| entry.path())
+                .collect();
+            write_file(
+                &meta.join(format!("genomicsdb_meta_{}.json", uuid_like(&mut counter))),
+                gdb::row_bounds_json(lowest_bound, last_row).as_bytes(),
+            )?;
+            bounds
+                .iter()
+                .try_for_each(std::fs::remove_file)
+                .map_err(failed)?;
+            if hidden.is_dir() {
+                std::fs::rename(&hidden, array.join(name)).map_err(failed)?;
+                (fragments.iter())
+                    .try_for_each(std::fs::remove_dir_all)
+                    .map_err(failed)?;
+            }
+        }
+    }
+
     workspace.finished = true;
     Ok(Some("true".to_string()))
+}
+
+/// A fragment's directory name and the milliseconds in it, which are past `last`.
+fn fragment_name(counter: &mut u64, last: u128) -> (String, u128) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+        .max(last + 1);
+    let thread = 140_000_000_000_000u64 + u64::from(std::process::id());
+    let name = format!("__{}{thread}_{stamp}", uuid_like(counter));
+    (name, stamp)
+}
+
+/// `tiledb_array_consolidate` of one array: its fragments written as one to `directory`, which the
+/// caller puts in their place. The fragments, of which nothing is written when there is only one.
+fn consolidate(
+    schema: &gdb::Schema,
+    array: &Path,
+    directory: PathBuf,
+) -> Result<Vec<PathBuf>, Thrown> {
+    use gatk_tools::in_order::{threads, with_pool};
+    let failed = |reason: String| limitation(&reason);
+    let mut writer = gdb::FragmentWriter::new(schema, directory);
+    let threads = threads();
+    let work = |tile: gdb::Tile| schema.encode(&tile);
+    let fragments = with_pool(threads, work, |pool| -> Result<_, gdb::Reason> {
+        let mut tiles = gdb::Tiles::new(schema);
+        let mut asked = std::collections::VecDeque::new();
+        let mut written = Ok(());
+        let mut finish = |ticket| {
+            let tile = pool.take(ticket);
+            if written.is_ok() {
+                written = writer.append(tile);
+            }
+        };
+        let fragments = schema.stored_cells(array, |cell| {
+            asked.extend(tiles.push(cell).map(|tile| pool.put(tile)));
+            if asked.len() > 2 * threads {
+                asked.pop_front().into_iter().for_each(&mut finish);
+            }
+        })?;
+        asked.extend(tiles.rest().map(|tile| pool.put(tile)));
+        asked.into_iter().for_each(&mut finish);
+        written.map(|()| fragments)
+    });
+    let fragments = fragments.map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(fragments)
 }
 
 /// `TileDBUtils::initialize_workspace`, with the reference's words for what it returns.
@@ -972,64 +1042,10 @@ fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
     Ok(())
 }
 
-/// The text of each input, already held open for every batch that needs it.
-/// Each sample's header, and the String and Character FORMAT keys it declares.
-fn open_samples(
-    samples: &[Sample],
-) -> Result<Vec<(htsjdk_vcf::reader::VcfFile, Vec<String>)>, Thrown> {
-    samples
-        .iter()
-        .map(|sample| {
-            let (text, file) = read_header(&sample.path)?;
-            Ok((file, string_keys(&text)))
-        })
-        .collect()
-}
-
-/// The stream is the sample column as written (`VCFEncoder` copies a lazy genotype block), while
-/// the reader holds `FT=PASS` as no filter and sorts two names or more. So the one genotype gets
-/// back the `FT` its text carries, read before anything decodes the block and drops the text.
-fn restore_written_ft(record: &mut htsjdk_vcf::variant::VariantContext) {
-    let written = record.genotypes.unparsed().and_then(|block| {
-        let mut columns = block.split('\t');
-        let (format, sample) = (columns.next()?, columns.next()?);
-        format
-            .split(':')
-            .zip(sample.split(':'))
-            .find(|(key, value)| *key == "FT" && *value != ".")
-            .map(|(_, value)| value.to_string())
-    });
-    if let (Some(written), Some(genotype)) = (written, record.genotypes.first_mut()) {
-        genotype.filters = Some(written);
-    }
-}
-
-/// The String and Character FORMAT keys of a header.
-fn string_keys(header: &str) -> Vec<String> {
-    header
-        .lines()
-        .filter_map(|line| line.strip_prefix("##FORMAT=<ID="))
-        .filter(|rest| rest.contains("Type=String") || rest.contains("Type=Character"))
-        .filter_map(|rest| rest.split(',').next())
-        .map(str::to_string)
-        .collect()
-}
-
-/// The FORMAT key of a value the parsed genotype cannot give back. The stream's sample column is the
-/// raw text, so a `.` in a String field arrives as a `.`, where the parsed genotype has nothing, and
-/// `AD` or `PL` with a `.` inside the list arrives as that list, where the parsed genotype has none.
-fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<String> {
-    let mut columns = line.split('\t').skip(8);
-    let (format, sample) = (columns.next()?, columns.next()?);
-    format
-        .split(':')
-        .zip(sample.split(':'))
-        .find(|(key, value)| match *key {
-            "GT" => false,
-            "AD" | "PL" => *value != "." && value.split(',').any(|item| item == "."),
-            _ => *value == "." && (*key == "FT" || strings.iter().any(|string| string == key)),
-        })
-        .map(|(key, _)| key.to_string())
+/// Each sample's header.
+fn open_samples(samples: &[Sample]) -> Result<Vec<htsjdk_vcf::reader::VcfFile>, Thrown> {
+    let header = |sample: &Sample| read_header(&sample.path).map(|(_, file)| file);
+    samples.iter().map(header).collect()
 }
 
 /// The contigs the `.tbi` at `index` lists, in the file's order: htsjdk and htslib both name a
@@ -1042,8 +1058,8 @@ pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
 /// One sample of a batch and what of it goes into one array.
 struct Row<'a> {
     sample: &'a Sample,
-    /// Its header, and the String and Character FORMAT keys that declares.
-    opened: &'a (htsjdk_vcf::reader::VcfFile, Vec<String>),
+    /// Its header.
+    opened: &'a htsjdk_vcf::reader::VcfFile,
     /// The one interval, or the contigs of the array, one query after another
     /// (`MultiChromosomeIterator`), each with where its contig is among the columns.
     intervals: &'a [(gatk_engine::interval::SimpleInterval, i64)],
@@ -1070,13 +1086,6 @@ impl Row<'_> {
         size: usize,
     ) -> Result<impl Iterator<Item = Result<Lines, Thrown>> + '_, Thrown> {
         let sample = self.sample;
-        if self.opened.0.header.samples.len() != 1 {
-            return Err(limitation(&format!(
-                "{} does not hold exactly one sample, and a sample map's stream of it is one this \
-                 port has not measured.",
-                sample.path
-            )));
-        }
         let index = sample
             .index
             .clone()
@@ -1155,8 +1164,7 @@ impl Row<'_> {
     /// as the native reader does, then the conversion: the cells of `lines` in the interval.
     ///
     /// A record line on another contig or past the interval is never decoded, as the reference's
-    /// index query never reads it; every line is checked for a value the reader loses, as the
-    /// whole read did before anything was written.
+    /// index query never reads it.
     fn cells(
         &self,
         schema: &gdb::Schema,
@@ -1169,9 +1177,8 @@ impl Row<'_> {
             Cell(gdb::Cell),
             OtherContig,
             Past,
-            Lost(String),
         }
-        let (file, strings) = self.opened;
+        let file = self.opened;
         let (interval, contig_offset) = &self.intervals[lines.interval];
         let contig = interval.contig.as_str();
         let (from, to) = (i64::from(interval.start), i64::from(interval.end));
@@ -1186,9 +1193,6 @@ impl Row<'_> {
             if (seen_contig && !on_contig) || (on_contig && position.is_some_and(|at| at > to)) {
                 return Some(Line::Past);
             }
-            if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
-                return Some(Line::Lost(key));
-            }
             if !on_contig {
                 return Some(Line::OtherContig);
             }
@@ -1199,7 +1203,12 @@ impl Row<'_> {
             let stop = cell.end() - contig_offset + 1;
             (stop >= from).then_some(Line::Cell(cell))
         };
-        let mut records = Records::new(Body::Text(lines.text.lines()), file, 0);
+        // `parseVCFLine` parses the genotypes of a header whose samples are not in their names'
+        // order, and the stream then has them as they are written again.
+        let samples = &file.header.samples;
+        let rewritten = !self.bypass && !samples.is_sorted();
+        let encoder = rewritten.then(|| htsjdk_vcf::encoder::VcfEncoder::new(&file.header));
+        let mut records = Records::new(Body::Text(lines.text.lines()), file, 0).deferring(file);
         let mut cells = Vec::new();
         let refused = loop {
             let mut record = match records.next_with(&mut take) {
@@ -1210,20 +1219,12 @@ impl Row<'_> {
                     continue;
                 }
                 Some(Ok(Taken::Line(Line::OtherContig))) => continue,
-                Some(Ok(Taken::Line(Line::Lost(key)))) => {
-                    break limitation(&format!(
-                        "{} has a value of {key} that reaches the workspace as the raw text of \
-                         its sample column, which this port's reader does not keep.",
-                        self.sample.path
-                    ))
-                }
                 Some(Ok(Taken::Record(record))) => record,
                 Some(Err(_)) => break self.unread(),
             };
             if record.contig != contig || record.start > to || record.stop < from {
                 continue;
             }
-            restore_written_ft(&mut record);
             if !self.bypass
                 && gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record)
             {
@@ -1240,8 +1241,16 @@ impl Row<'_> {
                 filters.sort();
                 filters.dedup();
             }
-            match schema.cell(&mut packer, &record, self.row, *contig_offset) {
+            let encoded = encoder.as_ref().map(|encoder| encoder.encode(&record));
+            let line = match &encoded {
+                Some(Ok(line)) => line,
+                Some(Err(_)) => break self.unread(),
+                None => records.line(),
+            };
+            let columns = line.trim_end_matches(['\n', '\r']).splitn(9, '\t').nth(8);
+            match schema.cell(&mut packer, &record, columns, self.row, *contig_offset) {
                 Ok(cell) => cells.push(Ok(cell)),
+                Err(reason) if reason == gdb::NATIVE_FAILURE => break Thrown::user(reason),
                 Err(reason) => break limitation(&reason),
             }
         };
