@@ -187,12 +187,12 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GeneExpressionEvaluation | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2925 probes (+10), 0/14 diverge | 72/72 | 6 | 0 | none | yes |
 | GenomicsDBImport | gatk-rs | oracle-backed | 13343 | 12399 | 24/24 on an older array | 2 | 2202 probes (+38), 0/9 diverge | 190/190 (10 inapplicable) | 11 | 0 | run_array:tribble-mtime; limit [genomicsdb-names-and-clock](#genomicsdb-names-and-clock) | t=2, quarantine |
 | GenotypeConcordance | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | 903 probes (+22), 0/10 diverge | 30/30 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
-| GenotypeGVCFs | gatk-rs | oracle-backed | 5385 suite | 0 suite | 60/60 (100.0%); t=3: 279/279 (100.0%) | 3 | 5650 probes (+0), 0/21 diverge | 115/115 (1 inapplicable) | 11 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
+| GenotypeGVCFs | gatk-rs | oracle-backed | 5389 suite | 0 suite | 60/60 (100.0%); t=3: 279/279 (100.0%) | 3 | 5650 probes (+0), 0/21 diverge | 115/115 (1 inapplicable) | 11 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | GermlineCNVCaller | gatk-rs | oracle-backed | 297 suite | 150 suite | 19/19 (100.0%) | 2 | 1066 probes (+0), 0/4 diverge | 9/9 | 5 | 0 | none | yes |
 | GetNormalArtifactData | gatk-rs | oracle-backed | 7 suite | 0 suite | 19/19 (100.0%) | 2 | 2730 probes (+0), 0/6 diverge | 1/1 | 2 | 0 | none | yes |
 | GetPileupSummaries | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 3054 probes (+2), 0/10 diverge | 22/22 | 6 | 0 | none | yes |
 | GetSampleName | gatk-rs | oracle-backed | 35 suite | 0 suite | 21/21 (100.0%) | 2 | 1825 probes (+2), 0/9 diverge | 18/18 | 5 | 0 | none | yes |
-| GnarlyGenotyper | gatk-rs | oracle-backed | 57 suite | 0 suite | 37/37 (100.0%) | 2 | 3849 probes (+2), 0/18 diverge | 15/15 | 8 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
+| GnarlyGenotyper | gatk-rs | oracle-backed | 61 suite | 0 suite | 37/37 (100.0%) | 2 | 3849 probes (+2), 0/18 diverge | 15/15 | 8 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | GroundTruthReadsBuilder | gatk-rs | oracle-backed | 17 suite | 0 suite | 40/40 (100.0%) | 2 | 3133 probes (+3), 0/19 diverge | 2/2 | 9 | 0 | none | yes |
 | GroundTruthScorer | gatk-rs | oracle-backed | 59 suite | 0 suite | 33/33 (100.0%) | 2 | 4019 probes (+0), 0/14 diverge | 6/6 | 11 | 0 | none | yes |
 | GroupedSVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 24/24 (100.0%) | 2 | 4248 probes (+0), 0/12 diverge | 1/1 | 12 | 0 | run_array:tribble-mtime; limit [bgzf-deflate](#bgzf-deflate) | quarantine |
@@ -288,7 +288,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SamToFastqWithTags | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | 461 probes (+30), 0/11 diverge | 13/13 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
 | ScatterIntervalsByNs | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | 263 probes (+5), 0/4 diverge | no invocation | 0 | 0 | none | yes |
 | ScoreVariantAnnotations | gatk-rs | oracle-backed | 210 suite | 51 suite | 32/32 (100.0%) | 2 | 2821 probes (+31), 0/22 diverge | 14/14 | 10 | 0 | none; limit [hdf5-clock](#hdf5-clock), [array-wall-clock](#array-wall-clock) | yes |
-| SelectVariants | gatk-rs | oracle-backed | 47141 suite | 0 suite | 53/53 (100.0%); t=3: 271/271 (100.0%) | 3 | 3100 probes (+1), 0/14 diverge | 99/99 (1 inapplicable) | 8 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
+| SelectVariants | gatk-rs | oracle-backed | 47145 suite | 0 suite | 53/53 (100.0%); t=3: 271/271 (100.0%) | 3 | 3100 probes (+1), 0/14 diverge | 99/99 (1 inapplicable) | 8 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | SetNmAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 889 probes (+13), 0/6 diverge | no invocation | 7 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | SetNmMdAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 888 probes (+13), 0/6 diverge | 7/7 | 7 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | ShiftFasta | gatk-rs | oracle-backed | 5379 suite | 0 suite | 20/20 (100.0%) | 2 | 1948 probes (+3), 0/10 diverge | 3/3 | 2 | 0 | none | yes |

@@ -828,6 +828,14 @@
     },
     {
       "file": "crates/gatk-cli/src/runners_genomicsdb_query.rs",
+      "match": "does not \\\n             read a workspace",
+      "tools": "CombineGVCFs, ReblockGVCF, VariantEval, VariantRecalibrator and the other tools of several variant inputs",
+      "arguments": "a gendb:// workspace",
+      "reason": "not-reproduced",
+      "why": "A gap of the port and not of GATK, which reads a workspace there with stable bytes. The port reads one for the driving variants of a VariantWalker and for the inputs that are read whole."
+    },
+    {
+      "file": "crates/gatk-cli/src/runners_genomicsdb_query.rs",
       "match": "is not on a local file system",
       "tools": "GenotypeGVCFs, SelectVariants and the other walkers reading gendb://",
       "arguments": "a remote gendb:// workspace",

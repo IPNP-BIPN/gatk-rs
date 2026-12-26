@@ -35,6 +35,7 @@ The sites that stay, each with its reason, are the `sites` of
 | hash order past what was measured | a bucket of eight entries or more in a Java `HashMap` whose order decides the answer |
 | JEXL | a map or a block literal (`size({"a":1})`), an array's text, a method the port has not measured |
 | GenomicsDBImport | an input or a workspace on a remote file system; a GT that is empty, starts with its phase (`\|0/1`) or holds letters (GATK 4.7.0.0 ends with SIGSEGV, status 134); a sample column htslib cannot parse, which is letters in a number, more values than FORMAT has keys, or a FORMAT key the header does not declare (GATK 4.7.0.0 leaves the record out of the workspace, says nothing and exits 0); the update of a workspace whose arrays are not laid out as its `vidmap.json` says, or whose `callset.json` does not number its rows from 0 on |
+| GenomicsDB workspaces | a `gendb://` workspace given to CombineGVCFs, ReblockGVCF, VariantEval, VariantRecalibrator or another tool of several variant inputs: GATK reads it. SelectVariants writes its records to a VCF, which these tools read |
 | flow reads | the `kr`/`ti` layouts, a `tp` that is no byte array, a `t0` that is no string |
 | Spark over several partitions | ReadsPipelineSpark `-ERC GVCF` or `--shuffle`; a SAM or CRAM read in several partitions, where they show in the output |
 | optional programs | R draws every plot (docs/plots.md); MUMmer 4 aligns for CompareReferences `--base-comparison FULL_ALIGNMENT` (section 2). Without them the run says what to install |

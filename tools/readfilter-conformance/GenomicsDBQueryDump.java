@@ -91,6 +91,11 @@ public class GenomicsDBQueryDump {
         again("no-info-dp", "##INFO=<ID=DP,[^\n]*\n|(?<=[\t;])DP=[0-9]+;", "");
         again("zero-info-dp", "(?<=[\t;]DP=)[0-9]+(?=;)", "0");
 
+        // A reference without the workspace's contig, then one whose contig ends before its records:
+        // htslib answers N for the first and the contig's last base for the second.
+        reference("absent", "chrOther", "ACGT".repeat(25));
+        reference("short", "chr1", "ACGGTTACAC".repeat(10) + "T");
+
         // The importer leaves threads behind that instanceMain, unlike main, does not exit past.
         System.out.flush();
         System.exit(0);
@@ -116,6 +121,27 @@ public class GenomicsDBQueryDump {
             final String label = kind + "-" + tool;
             run(label, out(label), tool, "-R", REF, "-V", "gendb://" + workspace, "-O", out(label),
                     "--add-output-vcf-command-line", "false");
+        }
+    }
+
+    /** The workspace read by each caller over a reference of one contig. */
+    static void reference(final String kind, final String contig, final String bases) throws Exception {
+        final int length = bases.length();
+        final String[][] files = {
+                {".fasta", ">" + contig + "\n" + bases + "\n"},
+                {".fasta.fai", String.format("%s\t%d\t%d\t%d\t%d\n", contig, length, contig.length() + 2,
+                        length, length + 1)},
+                {".dict", String.format("@HD\tVN:1.5\n@SQ\tSN:%s\tLN:%d\n", contig, length)}};
+        for (final String[] file : files) {
+            final byte[] bytes = file[1].getBytes(StandardCharsets.UTF_8);
+            Files.write(DIR.resolve(kind + file[0]), bytes);
+            System.out.printf("input\t%s\t%s%n", kind + file[0], Base64.getEncoder().encodeToString(bytes));
+        }
+        for (final String tool : List.of("SelectVariants", "GenotypeGVCFs", "GnarlyGenotyper")) {
+            final String label = "reference-" + kind + "-" + tool;
+            run(label, out(label), tool, "-R", DIR.resolve(kind + ".fasta").toString(), "-V", WS, "-O",
+                    out(label), "--disable-sequence-dictionary-validation", "--add-output-vcf-command-line",
+                    "false");
         }
     }
 

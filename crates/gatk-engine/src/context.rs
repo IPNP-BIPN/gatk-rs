@@ -349,7 +349,8 @@ fn trim_to_contig_start(start: i32) -> i32 {
     start.max(1)
 }
 
-fn contig_length(source: &ReferenceFileSource, contig: &str) -> Result<usize, ContextError> {
+/// The contig's length, or what a `ReferenceContext` over a contig the reference lacks throws.
+pub fn contig_length(source: &ReferenceFileSource, contig: &str) -> Result<usize, ContextError> {
     source
         .sequence_length(contig)
         .ok_or_else(|| ContextError::ContigNotInReference(contig.to_string()))

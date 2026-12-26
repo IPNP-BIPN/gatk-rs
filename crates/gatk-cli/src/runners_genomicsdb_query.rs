@@ -26,6 +26,17 @@ pub(super) fn genomicsdb_path(input: &str) -> Option<String> {
     }
 }
 
+/// GATK reads a workspace wherever it reads variants. The port does so for the driving variants of
+/// a `VariantWalker` and for the feature inputs that come through [`genomicsdb_feature_text`].
+pub(super) fn unread_workspace(input: &str) -> Option<Thrown> {
+    genomicsdb_path(input).map(|_| {
+        limitation(format!(
+            "GenomicsDB workspace {input} is given to an argument for which this port does not \
+             read a workspace; SelectVariants writes its records to a VCF."
+        ))
+    })
+}
+
 /// The tools that override `getGenomicsDBOptions` make the options, and so check them, whatever
 /// file they read.
 pub(super) fn check_options(parser: &Parser, tool: &str) -> Result<(), Thrown> {
@@ -259,12 +270,13 @@ fn decoded(bcf: Option<&str>, records: String) -> String {
 struct Bases(gatk_engine::reference::ReferenceFileSource);
 
 impl gatk_tools::gvcf_blocks::ReferenceBase for Bases {
+    /// GenomicsDB asks htslib, not the engine: `N` for a contig that the reference lacks, and the
+    /// contig's last base past its end.
     fn base(&mut self, contig: &str, position: i64) -> u8 {
-        gatk_tools::gvcf_blocks::ReferenceBase::base(
-            &mut ReferenceBases(&mut self.0),
-            contig,
-            position,
-        )
+        match self.0.sequence_length(contig) {
+            Some(length) if length > 0 => self.0.base(contig, position.min(length as i64) as i32),
+            _ => b'N',
+        }
     }
 }
 

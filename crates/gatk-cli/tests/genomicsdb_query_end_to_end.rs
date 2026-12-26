@@ -169,6 +169,20 @@ fn refusals() {
     let ran = gatk_cli::run(&select("gendb.gs://bucket/ws", &[]));
     assert_ne!(ran.status, 0);
     assert!(ran.stderr.contains(PORT_OWN), "cloud: {}", ran.stderr);
+    // The tools of several inputs read no workspace yet.
+    let out = format!("{dump}/out/refused.vcf");
+    let workspace = format!("gendb://{dump}/ws");
+    let ran = gatk_cli::run(&to(&[
+        "CombineGVCFs",
+        "-R",
+        &reference,
+        "-V",
+        &workspace,
+        "-O",
+        &out,
+    ]));
+    assert_eq!(ran.status, 3, "{}", ran.stderr);
+    assert!(ran.stderr.contains(PORT_OWN), "several: {}", ran.stderr);
 }
 
 /// The samples read the same however they were laid out: a fragment for each batch, one more by an

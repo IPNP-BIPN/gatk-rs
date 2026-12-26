@@ -65,7 +65,10 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
             _ => return None,
         };
         Some(FeatureInput {
-            absolute: super::absolute_path(&raw),
+            absolute: match super::genomicsdb_query_runner::genomicsdb_path(&raw) {
+                Some(path) => format!("gendb://{}", super::java_absolute_path(&path)),
+                None => super::absolute_path(&raw),
+            },
             tag,
             raw,
         })

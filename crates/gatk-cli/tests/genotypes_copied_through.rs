@@ -34,9 +34,12 @@ fn record(index: usize, filter: &str) -> String {
 }
 
 fn run(tool: &str, arguments: &[&str]) -> gatk_cli::Outcome {
+    // The tests run at once: a directory for each run.
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "gatk-cli-genotypes-copied-{tool}-{}",
-        arguments.len()
+        "gatk-cli-genotypes-copied-{}-{run}",
+        std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
@@ -53,6 +56,7 @@ fn run(tool: &str, arguments: &[&str]) -> gatk_cli::Outcome {
         .collect();
     let mut outcome = gatk_cli::run(&arguments);
     outcome.stdout = std::fs::read_to_string(path("out.vcf")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
     outcome
 }
 

@@ -1580,7 +1580,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     binary = Path(binary).resolve()
     copies, row_args = writable_copies(tool, row_args)
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool, image)} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{port_program(binary, tool, image)} {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc"
     in_broad = in_the_broads_image(tool, image)
     # MUMmer's programs, which the port looks for on the path, are in the "gomp" image alone.
     plain = NAMED_IMAGES["gomp"] if image == "gomp" else IMAGE

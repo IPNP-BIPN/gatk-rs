@@ -24,6 +24,7 @@
 //! argument, so a tool that wants flanking bases overrides it and still sees one locus at a time.
 //! The window it returns is what decides which bases, reads and features `apply` sees.
 
+use gatk_engine::context::{self, ContextError};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::{self, IntervalArgumentError, IntervalArguments};
 use gatk_engine::reference::ReferenceFileSource;
@@ -112,6 +113,7 @@ pub fn traverse_intervals(
 ) -> Result<Vec<Applied>, TraversalError> {
     let mut applied = Vec::new();
     for interval in intervals {
+        contig_length(reference, interval);
         for position in interval.start..=interval.end {
             let locus = SimpleInterval::new(&interval.contig, position, position)
                 .expect("a base of a valid interval is a valid interval");
@@ -133,6 +135,12 @@ pub fn for_each_run<E>(
     for_each_run_of(RUN, reference, intervals, each)
 }
 
+/// The length each locus' `ReferenceContext` is trimmed to, which throws for an absent contig.
+fn contig_length(reference: &ReferenceFileSource, interval: &SimpleInterval) -> i32 {
+    context::contig_length(reference, &interval.contig)
+        .unwrap_or_else(|error: ContextError| error.thrown().throw()) as i32
+}
+
 /// The most bases read in one query.
 const RUN: i32 = 1 << 16;
 
@@ -144,7 +152,7 @@ fn for_each_run_of<E>(
 ) -> Result<(), E> {
     for interval in intervals {
         let mut start = interval.start;
-        let length = reference.sequence_length(&interval.contig).unwrap_or(0) as i32;
+        let length = contig_length(reference, interval);
         while start <= interval.end {
             let end = interval.end.min(start.saturating_add(longest - 1));
             // The loci before one past the contig's end are walked.
@@ -215,5 +223,18 @@ mod tests {
                 assert_eq!(answer.err(), refused.as_ref().err().cloned(), "{longest}");
             }
         }
+        let absent = [SimpleInterval::new("c3", 1, 2).unwrap()];
+        let whole = Thrown::catch(|| {
+            Ok(traverse_intervals(&mut reference, &absent, |locus| {
+                locus.clone()
+            }))
+        });
+        let run = Thrown::catch(|| for_each_run(&mut reference, &absent, |_, _, _| Ok(())));
+        let refused = run.unwrap_err();
+        assert_eq!(whole.err(), Some(refused.clone()));
+        assert_eq!(
+            refused.message.unwrap(),
+            "Given reference file does not have data at the requested contig(c3)!"
+        );
     }
 }

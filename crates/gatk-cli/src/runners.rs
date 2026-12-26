@@ -2220,6 +2220,9 @@ fn driving_header_refusal(
 /// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for: a pipe is refused and
 /// never read.
 pub(crate) fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
+    if let Some(refused) = genomicsdb_query_runner::unread_workspace(path) {
+        return Err(refused);
+    }
     let problem = match std::fs::metadata(path) {
         Err(_) => "It doesn't exist.",
         Ok(meta) if !meta.is_file() => "It isn't a regular file",
@@ -25619,10 +25622,12 @@ fn walked(record: evidence_text::Record) -> Result<evidence_text::Record, Thrown
 
 /// `FeatureManager`'s refusal of a `FeatureInput` argument that names no file.
 fn missing_feature_input(input: &str) -> Thrown {
-    Thrown::user(format!(
-        "Couldn't read file file://{}. Error was: It doesn't exist.",
-        java_absolute_path(input)
-    ))
+    genomicsdb_query_runner::unread_workspace(input).unwrap_or_else(|| {
+        Thrown::user(format!(
+            "Couldn't read file file://{}. Error was: It doesn't exist.",
+            java_absolute_path(input)
+        ))
+    })
 }
 
 /// `FeatureManager`'s refusal of a file no codec claims.
