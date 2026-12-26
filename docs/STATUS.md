@@ -250,7 +250,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `GatherTranches` | unclassified | oracle-backed | gather-tranches | 1 | t=2, 8/8 rows (100%) | 0.002 / 0.060 |
 | `GatherVcfsCloud` | variant-transform | oracle-backed | damaged-files, gather-vcfs, tool-argument-declarations, tool-argument-enums | 4 | t=2, 11/11 rows (100%) | 0.003 / 0.088 |
 | `GeneExpressionEvaluation` | locus-walker | oracle-backed | gene-expression-evaluation | 1 | t=2, 20/20 rows (100%) | 0.002 / 0.058 |
-| `GenomicsDBImport` | assembly-caller | oracle-backed | genomicsdb-import | 1 | t=2, 24/24 rows (100%), **on an older array** | not measured |
+| `GenomicsDBImport` | assembly-caller | oracle-backed | genomicsdb-import | 1 | t=2, 32/32 rows (100%) | not measured |
 | `GenotypeGVCFs` | assembly-caller | oracle-backed | argument-limits, genomicsdb-query, genotype-gvcfs, reference-files | 4 | t=2, 60/60 rows (100%) | 0.004 / 0.074 |
 | `GermlineCNVCaller` | cnv-segmentation | oracle-backed | gcnv-frozen, interpreter-tools | 2 | t=2, 19/19 rows (100%) | not measured |
 | `GetNormalArtifactData` | locus-walker | oracle-backed | normal-artifact-data | 1 | t=2, 19/19 rows (100%) | 0.002 / 0.055 |
@@ -263,7 +263,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `GtfToBed` | assembly-caller | oracle-backed | gtf-to-bed | 1 | t=2, 19/19 rows (100%) | 0.002 / 0.054 |
 | `HaplotypeBasedVariantRecaller` | assembly-caller | oracle-backed | haplotype-based-variant-recaller | 1 | t=2, 46/46 rows (100%) | 0.054 / 0.968 |
 | `HaplotypeCaller` | assembly-caller | oracle-backed | argument-limits, callers-all-annotations, gkl-pdhmm, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-dragen-end-to-end, hc-draw-order, hc-end-to-end, hc-error-correction, hc-flow, hc-gvcf-end-to-end, hc-linked-graph, hc-pdhmm, hc-pedigree, hc-pileup, hc-ploidy, hc-resources, read-inputs, reference-files, side-files | 25 | t=2, 54/54 rows (100%) | 0.025 / 0.315 |
-| `HaplotypeCallerSpark` | assembly-caller | oracle-backed | spark-caller-partitions, spark-walkers | 2 | t=2, 53/53 rows (100%), **on an older array** | not measured |
+| `HaplotypeCallerSpark` | assembly-caller | oracle-backed | spark-caller-partitions, spark-walkers | 2 | t=2, 56/56 rows (100%) | not measured |
 | `HtsgetReader` | unclassified | oracle-backed | htsget-reader | 1 | t=2, 12/12 rows (100%) | not measured |
 | `IndexFeatureFile` | unclassified | oracle-backed | damaged-files, evidence-files, index-feature-file, tool-argument-declarations, tool-argument-enums | 5 | t=2, 10/10 rows (100%) | 0.002 / 0.063 |
 | `JointGermlineCNVSegmentation` | sv-caller | oracle-backed | joint-germline-cnv-segmentation, multi-variant-walker, port-limitations | 3 | t=2, 29/29 rows (100%) | 0.003 / 0.065 |
@@ -309,7 +309,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `QualityScoreDistributionSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 26/26 rows (100%) | not measured |
 | `RampedHaplotypeCaller` | assembly-caller | oracle-backed | callers-all-annotations, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-error-correction, hc-flow, hc-linked-graph, hc-pdhmm, hc-pileup, hc-ploidy, hc-resources, ramped-haplotype-caller, ramps-end-to-end | 17 | t=2, 56/56 rows (100%) | 0.024 / 0.325 |
 | `ReadAnonymizer` | unclassified | oracle-backed | argument-limits, read-anonymizer, read-inputs, reference-files, tag-types | 5 | t=2, 22/22 rows (100%) | 0.003 / 0.043 |
-| `ReadsPipelineSpark` | assembly-caller | oracle-backed | spark-caller-partitions, spark-walkers | 2 | t=2, 58/58 rows (100%), **on an older array** | not measured |
+| `ReadsPipelineSpark` | assembly-caller | oracle-backed | spark-caller-partitions, spark-walkers | 2 | t=2, 60/60 rows (100%) | not measured |
 | `ReblockGVCF` | unclassified | oracle-backed | argument-limits, multi-variant-walker, reblock-gvcf, reference-files | 4 | t=2, 60/60 rows (100%) | 0.003 / 0.053 |
 | `ReferenceBlockConcordance` | unclassified | oracle-backed | reference-block-concordance | 1 | t=2, 28/28 rows (100%) | 0.002 / 0.056 |
 | `RemoveNearbyIndels` | variant-transform | oracle-backed | remove-nearby-indels | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.055 |

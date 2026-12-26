@@ -6574,21 +6574,19 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
         .collect();
     let contigs = &contigs;
+    let merged_index = |at: usize, old: i32| {
+        let sequence = usize::try_from(old).ok();
+        let sequence = sequence.and_then(|old| own_headers[at].sequences.get(old));
+        sequence
+            .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
+            .unwrap_or(old)
+    };
     // The reads of one input, as `getReads` gives them. The marking goes over them twice, once for
     // the names that are not duplicates and once to mark and write, so they are never all held.
     let translate = |at: usize| {
-        let own = &own_headers[at];
         move |record: &mut BamRecord| {
-            let index = |old: i32| match usize::try_from(old) {
-                Ok(at) => own
-                    .sequences
-                    .get(at)
-                    .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
-                    .unwrap_or(old),
-                Err(_) => old,
-            };
-            record.reference_index = index(record.reference_index);
-            record.mate_reference_index = index(record.mate_reference_index);
+            record.reference_index = merged_index(at, record.reference_index);
+            record.mate_reference_index = merged_index(at, record.mate_reference_index);
         }
     };
     let translating = merged.merged_dictionaries;
@@ -6675,6 +6673,12 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             )?,
             false => Cuts::default(),
         });
+        if translating {
+            // The partitions are cut in the file, and the reads met under the merged header.
+            for (_, place) in &mut cuts[at].firsts {
+                place.2 = merged_index(at, place.2);
+            }
+        }
     }
     // The partitions of the inputs before each.
     let before: Vec<usize> = (cuts.iter())

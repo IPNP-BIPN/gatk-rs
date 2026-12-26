@@ -490,12 +490,12 @@
       "normalised": []
     },
     "HaplotypeCallerSpark": {
-      "rows": 53,
-      "array": "21d0a70918976695",
-      "accepted": 20,
-      "rejected": 33,
-      "distinct_outputs": 18,
-      "matched": 53,
+      "rows": 56,
+      "array": "2d19e9ccd048b228",
+      "accepted": 21,
+      "rejected": 35,
+      "distinct_outputs": 17,
+      "matched": 56,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -504,17 +504,18 @@
       ]
     },
     "ReadsPipelineSpark": {
-      "rows": 58,
-      "array": "17b73cb3b157ab9c",
-      "accepted": 22,
-      "rejected": 36,
-      "distinct_outputs": 13,
-      "matched": 58,
+      "rows": 60,
+      "array": "ef264480adf318f1",
+      "accepted": 20,
+      "rejected": 40,
+      "distinct_outputs": 14,
+      "matched": 60,
       "t": 2,
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task"
+        "error-spark-task",
+        "identity-hashes"
       ]
     },
     "PathSeqFilterSpark": {
@@ -671,12 +672,12 @@
       ]
     },
     "GenomicsDBImport": {
-      "rows": 24,
-      "array": "913ee20041b25835",
+      "rows": 32,
+      "array": "eae4d787b0dd6de5",
       "accepted": 18,
-      "rejected": 6,
-      "distinct_outputs": 18,
-      "matched": 24,
+      "rejected": 14,
+      "distinct_outputs": 16,
+      "matched": 32,
       "t": 2,
       "share": 1.0,
       "normalised": [

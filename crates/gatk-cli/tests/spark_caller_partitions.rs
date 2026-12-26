@@ -180,45 +180,54 @@ fn the_blocks_end_where_the_partitions_do() {
     }
     assert!(runs.len() >= 130, "{} runs", runs.len());
 
-    let wrong: Vec<String> = (runs.par_iter())
-        .filter_map(|(label, argv)| {
-            let argv = argv.replace(DIR, root.to_str().expect("a path"));
-            let arguments: Vec<String> = argv.split('\t').map(str::to_string).collect();
-            let at = arguments.iter().position(|word| word == "-O").expect("an output");
-            let output = Path::new(&arguments[at + 1]);
-            std::fs::create_dir_all(output.parent().expect("a folder")).expect("a folder");
-            let (status, stderr) = ended(label, &arguments);
-            let left = left_beside(output.parent().expect("a folder"));
-            let theirs = beside.get(label).map_or(&[][..], Vec::as_slice);
-            if left != theirs && !own_refusal(label) {
-                return Some(format!("{label}: beside\n  port {left:?}\n  GATK {theirs:?}"));
-            }
-            if let Some(message) = (errors.get(label).copied())
-                .or_else(|| (*label == "pipeline-reducers-3").then_some(""))
-            {
-                return (status != 3 || !stderr.contains(expected(label, message)))
-                    .then(|| format!("{label}: {} {}", status, stderr));
-            }
-            if status != 0 {
-                return Some(format!("{label}: {} {}", status, stderr));
-            }
-            let (header, ours) = vcf(output);
-            let theirs = lines.get(label).map_or(&[][..], Vec::as_slice);
-            if header == headers[label] && ours == theirs {
-                return None;
-            }
-            let first = ours.iter().zip(theirs).position(|(ours, theirs)| ours != theirs);
-            let at = first.unwrap_or(ours.len().min(theirs.len()));
-            Some(format!(
-                "{label}: header {header} for {}, {} lines for {}, line {at}\n  port {:?}\n  GATK {:?}",
-                headers[label],
-                ours.len(),
-                theirs.len(),
-                ours.get(at),
-                theirs.get(at)
-            ))
-        })
-        .collect();
+    // A pool apart: a run waits for its writer's thread, which deflates on the shared one.
+    let pool = rayon::ThreadPoolBuilder::new().build().expect("a pool");
+    let compared = (runs.par_iter()).filter_map(|(label, argv)| {
+        let argv = argv.replace(DIR, root.to_str().expect("a path"));
+        let arguments: Vec<String> = argv.split('\t').map(str::to_string).collect();
+        let at = arguments
+            .iter()
+            .position(|word| word == "-O")
+            .expect("an output");
+        let output = Path::new(&arguments[at + 1]);
+        std::fs::create_dir_all(output.parent().expect("a folder")).expect("a folder");
+        let (status, stderr) = ended(label, &arguments);
+        let left = left_beside(output.parent().expect("a folder"));
+        let theirs = beside.get(label).map_or(&[][..], Vec::as_slice);
+        if left != theirs && !own_refusal(label) {
+            return Some(format!(
+                "{label}: beside\n  port {left:?}\n  GATK {theirs:?}"
+            ));
+        }
+        if let Some(message) =
+            (errors.get(label).copied()).or_else(|| (*label == "pipeline-reducers-3").then_some(""))
+        {
+            return (status != 3 || !stderr.contains(expected(label, message)))
+                .then(|| format!("{label}: {} {}", status, stderr));
+        }
+        if status != 0 {
+            return Some(format!("{label}: {} {}", status, stderr));
+        }
+        let (header, ours) = vcf(output);
+        let theirs = lines.get(label).map_or(&[][..], Vec::as_slice);
+        if header == headers[label] && ours == theirs {
+            return None;
+        }
+        let first = ours
+            .iter()
+            .zip(theirs)
+            .position(|(ours, theirs)| ours != theirs);
+        let at = first.unwrap_or(ours.len().min(theirs.len()));
+        Some(format!(
+            "{label}: header {header} for {}, {} lines for {}, line {at}\n  port {:?}\n  GATK {:?}",
+            headers[label],
+            ours.len(),
+            theirs.len(),
+            ours.get(at),
+            theirs.get(at)
+        ))
+    });
+    let wrong: Vec<String> = pool.install(|| compared.collect());
     // Reads grouped by name are marked, and sorted, in as many partitions as they are read in.
     let run =
         |argv: String| gatk_cli::run(&argv.split(' ').map(str::to_string).collect::<Vec<_>>());
