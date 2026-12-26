@@ -21,6 +21,7 @@
 //!   front anchor**, which is the base before the segment, so its REF is not the base at its POS.
 
 use super::*;
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::cigar_builder::CigarBuilder;
 use gatk_engine::java_hash::hash_map_order;
 
@@ -542,23 +543,16 @@ pub struct Classified {
     complex: Vec<FineTuned>,
 }
 
-/// `SvDiscoverFromLocalAssemblyContigAlignmentsSpark.preprocess`.
+/// `SvDiscoverFromLocalAssemblyContigAlignmentsSpark.preprocess`, the reads being in `partitions`.
 pub fn preprocess(
     records: &[BamRecord],
     header: &SamHeader,
     canonical: &[String],
+    partitions: usize,
 ) -> Result<Classified, Failed> {
-    let by_name = append_only_group(
-        records
-            .iter()
-            .filter(|record| record.flags & 0x100 == 0)
-            .map(|record| (record.read_name.clone(), record))
-            .collect(),
-        |name: &String| string_hash_code(name),
-    );
-    let mut parsed = Vec::with_capacity(by_name.len());
-    for (_, reads) in &by_name {
-        parsed.push(parse_contig(reads, header, false)?);
+    let mut parsed = Vec::new();
+    for (_, reads) in alignments_by_name(records, partitions) {
+        parsed.push(parse_contig(&reads, header, false)?);
     }
     let mut classified = Classified {
         unknown: Vec::new(),
@@ -616,11 +610,11 @@ struct TypedCall {
 }
 
 fn allele(bases: &[u8], is_reference: bool) -> Result<Allele, Failed> {
-    Allele::create(bases, is_reference).map_err(|error| format!("{error:?}"))
+    Allele::create(bases, is_reference).map_err(|error| error.exception())
 }
 
 fn symbolic(symbol: &str) -> Result<Allele, Failed> {
-    Allele::from_str(symbol, false).map_err(|error| format!("{error:?}"))
+    Allele::from_str(symbol, false).map_err(|error| error.exception())
 }
 
 /// `SvType.getBasicInformation`, of a type with an end and a length.
@@ -1164,13 +1158,11 @@ fn clip_alignment(input: &Alignment, clip: i32, from_3_prime: bool) -> Result<Al
     }
     let mut builder = CigarBuilder::new(true);
     for current in left.iter().chain(&section).chain(&right) {
-        builder
-            .add(*current)
-            .map_err(|error| format!("{error:?}"))?;
+        builder.add(*current).map_err(|error| error.exception())?;
     }
     let cigar = builder
         .make(false)
-        .map_err(|error| format!("{error:?}"))?
+        .map_err(|error| error.exception())?
         .elements;
     let span = if from_3_prime == input.forward {
         Interval::new(
@@ -2180,7 +2172,7 @@ fn segment_appearances(call: &ComplexCall) -> Result<SegmentAppearances, Failed>
             missing.push((segment.clone(), segment.hash_code()));
         }
     }
-    let missing = hash_map_order(&missing).map_err(|error| format!("{error:?}"))?;
+    let missing = hash_map_order(&missing).map_err(|error| error.exception())?;
     Ok((missing, present, inverted))
 }
 
@@ -2351,6 +2343,7 @@ pub fn pair_iteration_adjacencies(
     records: &[BamRecord],
     header: &SamHeader,
     canonical: &[String],
+    partitions: usize,
 ) -> Result<Adjacencies, Failed> {
     let relevant: Vec<&String> = calls
         .iter()
@@ -2362,7 +2355,7 @@ pub fn pair_iteration_adjacencies(
         .filter(|record| relevant.contains(&&record.read_name))
         .cloned()
         .collect();
-    let classified = preprocess(&chosen, header, canonical)?;
+    let classified = preprocess(&chosen, header, canonical, partitions)?;
     let contigs: Vec<&Contig> = classified
         .complex
         .iter()
@@ -2612,7 +2605,7 @@ fn annotated_order(
     }
     let hashes: Vec<i32> = distinct.iter().map(|(key, _)| key.hash_code()).collect();
     let in_set: Vec<(usize, i32)> = hashes.iter().copied().enumerate().collect();
-    let refused = |error: gatk_engine::java_hash::HashOrderError| format!("{error:?}");
+    let refused = |error: gatk_engine::java_hash::HashOrderError| error.exception();
     let set_order = hash_map_order(&in_set).map_err(refused)?;
     let in_map: Vec<(usize, i32)> = set_order.iter().map(|at| (*at, hashes[*at])).collect();
     let map_order = hash_map_order(&in_map).map_err(refused)?;

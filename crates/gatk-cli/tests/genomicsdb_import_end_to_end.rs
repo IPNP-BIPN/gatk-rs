@@ -20,6 +20,15 @@ const GOLDEN: &str = "../gatk-tools/tests/data/genomicsdb_import.txt.gz";
 
 const PORT_OWN: &str = "This message is the port's own and not GATK's.";
 
+/// Runs of a sample column htslib cannot parse: the reference answers that all went well and leaves
+/// the record out of the workspace, which the port refuses to do.
+const RECORD_LOST: [&str; 4] = [
+    "column-int-letters",
+    "column-float-letters",
+    "column-undeclared",
+    "column-more-values",
+];
+
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut characters = text.chars();
@@ -54,7 +63,9 @@ fn stable_bytes(path: &std::path::Path) -> Vec<u8> {
     let raw = std::fs::read(path).expect("a written file");
     let name = path.file_name().expect("a name").to_string_lossy();
     if name == "vcfheader.vcf" {
+        let cwd = std::env::current_dir().expect("a cwd");
         let text = String::from_utf8(raw).expect("a text header");
+        let text = text.replace(&format!("{}/", cwd.display()), "<cwd>/");
         let mut out = String::with_capacity(text.len());
         let mut rest = text.as_str();
         while let Some(at) = rest.find("Date=\"") {
@@ -235,7 +246,12 @@ fn renumber(plain: &[u8], files: &[(String, Vec<usize>, usize)]) -> Option<Vec<u
                     .iter()
                     .map(|offset| number(*offset, at, *length))
                     .collect();
-                renamed.filter(|renamed| section == 1 || renamed.len() == at.len())
+                // Each tile starts where the one before it ends, so no stream is passed over: that
+                // would be another attribute's file.
+                renamed.filter(|renamed| {
+                    renamed.windows(2).all(|pair| pair[1] - pair[0] <= 1)
+                        && (section == 1 || renamed.len() == at.len())
+                })
             });
             match (count, numbered) {
                 (0, _) => {}
@@ -325,25 +341,19 @@ fn replay(text: &str, root: &std::path::Path) {
     for line in text.lines() {
         let fields: Vec<&str> = line.splitn(3, '\t').collect();
         match fields[..] {
-            ["input", name, encoded] => std::fs::write(
-                format!("genomicsdb-dump/{name}"),
-                corpus::decode_base64(encoded),
-            )
-            .expect("a fixture"),
+            ["input", name, encoded] => {
+                let path = format!("genomicsdb-dump/{name}");
+                std::fs::write(&path, corpus::decode_base64(encoded)).expect("a fixture");
+                if name != "noindex.g.vcf" {
+                    // An input that does not index is refused before its index is looked at.
+                    gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(String::from));
+                }
+            }
             ["argv", label, _] => labels.push(label.to_string()),
             _ => {}
         }
     }
     assert!(!labels.is_empty(), "the golden holds no runs");
-    for name in [
-        "a", "b", "c", "d", "big", "eq", "again", "two", "mnp", "extra", "nopass", "qual", "values",
-    ] {
-        // The runner reads the whole input and asks only that its index be there.
-        std::fs::write(format!("genomicsdb-dump/{name}.g.vcf.idx"), b"").expect("an index");
-    }
-
-    std::fs::write("genomicsdb-dump/bgz.vcf.gz.tbi", b"").expect("an index");
-
     let row = |kind: &str, label: &str| -> Option<String> {
         let prefix = format!("{kind}\t{label}\t");
         text.lines()
@@ -355,11 +365,33 @@ fn replay(text: &str, root: &std::path::Path) {
         let argv: Vec<String> = row("argv", label)
             .expect("a command line")
             .split('\t')
-            .map(str::to_string)
+            .map(|word| word.replace("<cwd>/", &format!("{cwd}/")))
             .collect();
-        let out_dir = root.join("genomicsdb-dump/out").join(label);
+        // An update's first import is a run of its own into the same workspace.
+        let place = label.strip_suffix("-first").unwrap_or(label);
+        let out_dir = root.join("genomicsdb-dump/out").join(place);
         std::fs::create_dir_all(&out_dir).expect("an output directory");
+        if let Some((name, encoded)) = row("place", label)
+            .as_deref()
+            .and_then(|row| row.split_once('\t'))
+        {
+            std::fs::write(
+                out_dir.join("ws").join(name),
+                corpus::decode_base64(encoded),
+            )
+            .expect("a file of the workspace");
+        }
         let ran = gatk_cli::run(&argv);
+        let died = text.contains(&format!("\ndied\t{label}\t"));
+        if died || RECORD_LOST.contains(&label.as_str()) {
+            if ran.status != 3 || !ran.stderr.contains(PORT_OWN) || out_dir.join("ws").exists() {
+                failures.push(format!(
+                    "{label}: not refused: {} {}",
+                    ran.status, ran.stderr
+                ));
+            }
+            continue;
+        }
         let stderr = ran.stderr.replace(&format!("{cwd}/"), "<cwd>/");
         match row("error", label) {
             Some(error) => {
@@ -419,6 +451,10 @@ fn replay(text: &str, root: &std::path::Path) {
         let names = |rows: &[(String, Option<Vec<u8>>)]| -> Vec<String> {
             rows.iter().map(|(name, _)| name.clone()).collect()
         };
+        // An update's first import is seen in what the update leaves.
+        if place != label {
+            continue;
+        }
         if names(&produced) != names(&reference) {
             failures.push(format!(
                 "{label}: files {:?}, reference {:?}",
@@ -465,37 +501,21 @@ fn refusals(root: &std::path::Path) {
         ),
     ] {
         std::fs::write(name, text).expect("a fixture");
-        std::fs::write(format!("{name}.idx"), b"").expect("an index");
+        let ran = gatk_cli::run(&["IndexFeatureFile", "-I", name].map(String::from));
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
     }
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
-    for (label, rest) in [
-        (
-            "merge-contigs",
-            to(&[
-                "--genomicsdb-workspace-path",
-                "ws-merge",
-                "-V",
-                "a.g.vcf",
-                "-L",
-                "chr1",
-                "-L",
-                "chr2",
-                "--merge-contigs-into-num-partitions",
-                "1",
-            ]),
-        ),
-        (
-            "undeclared-field",
-            to(&[
-                "--genomicsdb-workspace-path",
-                "ws-undeclared",
-                "-V",
-                "undeclared.g.vcf",
-                "-L",
-                "chr1",
-            ]),
-        ),
-    ] {
+    for (label, rest) in [(
+        "undeclared-field",
+        to(&[
+            "--genomicsdb-workspace-path",
+            "ws-undeclared",
+            "-V",
+            "undeclared.g.vcf",
+            "-L",
+            "chr1",
+        ]),
+    )] {
         let mut argv = vec!["GenomicsDBImport".to_string()];
         argv.extend(rest.clone());
         let ran = gatk_cli::run(&argv);

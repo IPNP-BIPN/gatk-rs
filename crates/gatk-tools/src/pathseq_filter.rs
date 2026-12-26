@@ -18,7 +18,7 @@ use std::collections::{HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::io::Read;
 
-use gatk_engine::java_hash::JavaHashMap;
+use gatk_engine::java_hash::{JavaHashCode, JavaHashMap};
 use gatk_engine::java_random::JavaRandom;
 use gatk_engine::read;
 use htsjdk_bam::cigar::{CigarElement, Op};
@@ -29,7 +29,8 @@ use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 
 use crate::bwa_aligner::Sequences;
 use crate::external_sort::{Placed, Sorted, SortedRead};
-use crate::pathseq_kmers::{kmerize, Kmer};
+use crate::pathseq_kmers::{kmerize, Kmer, KmerError};
+use crate::sv_breakpoints::hash_partition;
 use crate::sv_kmer::fnv_long_64;
 
 /// `ADAPTER_SEQUENCES`, each `IlluminaAdapterPair`'s five and three prime in the reference's order.
@@ -60,6 +61,8 @@ pub struct FilterArguments {
     pub host_kmer_threshold: i32,
     pub filter_duplicates: bool,
     pub reads_per_partition: i32,
+    /// How many the reads come in, which every shuffle keeps.
+    pub partitions: usize,
 }
 
 /// What the tool hands the writer and the logger.
@@ -160,7 +163,7 @@ pub enum KmerLibrary {
     },
 }
 
-/// `LongBloomFilter`, read.
+/// `LongBloomFilter`: PathSeqBuildKmers builds and writes one, the filter reads it.
 pub struct LongBloomFilter {
     total_bits: i64,
     num_hashes: i32,
@@ -169,25 +172,124 @@ pub struct LongBloomFilter {
 }
 
 impl LongBloomFilter {
-    fn contains(&self, key: i64) -> bool {
+    /// `new LongBloomFilter(numElements, fpp)`, with nothing added yet.
+    pub fn new(elements: i64, fpp: f64) -> Result<LongBloomFilter, KmerError> {
+        // Primes just above the powers of two.
+        const LEGAL_BIT_SIZES: [i64; 28] = [
+            10007,
+            16411,
+            32771,
+            65537,
+            131101,
+            262147,
+            524309,
+            1048583,
+            2097169,
+            4194319,
+            8388617,
+            16777259,
+            33554467,
+            67108879,
+            134217757,
+            268435459,
+            536870923,
+            1073741827,
+            2147483659,
+            4294967311,
+            8589934609,
+            17179869209,
+            34359738337,
+            68719476767,
+            137438953481,
+            274877906951,
+            549755813881,
+            1099511627791,
+        ];
+        if elements <= 0 {
+            return Err(KmerError::EmptySet);
+        }
+        if !(fpp > 0.0 && fpp < 1.0) {
+            return Err(KmerError::FalsePositiveProbability);
+        }
+        let ln_2 = std::f64::consts::LN_2;
+        let optimal_bits = (-(elements as f64) * fpp.ln() / (ln_2 * ln_2)).ceil() as i64;
+        let total_bits = LEGAL_BIT_SIZES
+            .into_iter()
+            .find(|size| *size > optimal_bits)
+            .expect("k-mers that fit in memory need no more than a terabit");
+        let bucket_array_size = *gatk_engine::hopscotch::LEGAL_SIZES.last().expect("a size");
+        let bytes = (total_bits + 7) / 8;
+        let whole = bytes / i64::from(bucket_array_size);
+        let mut buckets = vec![vec![0; bucket_array_size as usize]; whole as usize];
+        buckets.push(vec![0; (bytes % i64::from(bucket_array_size)) as usize]);
+        Ok(LongBloomFilter {
+            total_bits,
+            num_hashes: ((-fpp.ln() / ln_2).ceil() as i32).max(1),
+            bucket_array_size,
+            buckets,
+        })
+    }
+
+    /// Each bit of a key: its array of buckets, its byte in that array, and its mask in the byte.
+    fn bits(&self, key: i64) -> impl Iterator<Item = (usize, usize, u8)> {
         const HASH_SEED_2: i64 = 0x6cebe6dca7f118a6;
         let hash1 = fnv_long_64(FNV64_DEFAULT_SEED, key);
         let hash2 = fnv_long_64(HASH_SEED_2, key);
-        for i in 0..self.num_hashes {
-            let result = hash1.wrapping_add((i as i64).wrapping_mul(hash2)) % self.total_bits;
-            let bit = if result < 0 {
-                result + self.total_bits
-            } else {
-                result
-            };
-            let byte = (bit as u64 >> 3) as i64;
-            let array = (byte / self.bucket_array_size as i64) as usize;
-            let index = (byte % self.bucket_array_size as i64) as usize;
-            if self.buckets[array][index] & (1u8 << (bit & 7)) == 0 {
-                return false;
-            }
+        let (total_bits, array_size) = (self.total_bits, i64::from(self.bucket_array_size));
+        (0..i64::from(self.num_hashes)).map(move |i| {
+            let bit = hash1
+                .wrapping_add(i.wrapping_mul(hash2))
+                .rem_euclid(total_bits);
+            let byte = bit >> 3;
+            (
+                (byte / array_size) as usize,
+                (byte % array_size) as usize,
+                1u8 << (bit & 7),
+            )
+        })
+    }
+
+    pub fn add(&mut self, key: i64) {
+        for (array, byte, mask) in self.bits(key) {
+            self.buckets[array][byte] |= mask;
         }
-        true
+    }
+
+    pub fn contains(&self, key: i64) -> bool {
+        self.bits(key)
+            .all(|(array, byte, mask)| self.buckets[array][byte] & mask != 0)
+    }
+
+    /// `getTheoreticalFPP(numElements)`.
+    pub fn theoretical_fpp(&self, elements: i64) -> f64 {
+        let hashes = f64::from(self.num_hashes);
+        let unset = 1.0 - 1.0 / self.total_bits as f64;
+        let added = i64::from(self.num_hashes).wrapping_mul(elements) as f64;
+        (1.0 - unset.powf(added)).powf(hashes)
+    }
+
+    /// The whole file `PSKmerUtils.writeKmerBloomFilter` writes for a filter of `elements` k-mers,
+    /// which [`read_kmer_library`] reads: a `PSKmerBloomFilter`, this filter inside it, and its
+    /// theoretical false positive probability last.
+    pub fn kmer_file(&self, kmer_size: i32, kmer_mask: i64, elements: i64) -> Vec<u8> {
+        let mut output = gatk_engine::kryo::Output::new();
+        output.write_object(true, |output| {
+            output.write_int(kmer_size);
+            output.write_long(kmer_mask);
+            output.write_object(true, |output| {
+                output.write_long(self.total_bits);
+                output.write_long((self.total_bits + 7) / 8);
+                output.write_int(self.buckets.len() as i32);
+                output.write_int(self.bucket_array_size);
+                output.write_int(self.buckets.last().map_or(0, Vec::len) as i32);
+                output.write_int(self.num_hashes);
+                for array in &self.buckets {
+                    output.write_bytes(array);
+                }
+            });
+            output.write_long(self.theoretical_fpp(elements).to_bits() as i64);
+        });
+        output.bytes().to_vec()
     }
 }
 
@@ -758,11 +860,15 @@ pub(crate) fn murmur3_32_int(input: i32) -> i32 {
     h as i32
 }
 
+/// `Long.hashCode`.
+fn long_hash_code(value: i64) -> i32 {
+    (value ^ ((value as u64) >> 32) as i64) as i32
+}
+
 /// `AppendOnlyMap` keyed on a `Long`, holding the first value and whatever `first` keeps, walked in
 /// slot order as `ExternalAppendOnlyMap.iterator` walks it when nothing has spilled.
 fn group_by_key<T>(pairs: Vec<(i64, T)>) -> Vec<Vec<T>> {
-    let slot_hash =
-        |key: i64| murmur3_32_int((key ^ ((key as u64) >> 32) as i64) as i32) as u32 as usize;
+    let slot_hash = |key: i64| murmur3_32_int(long_hash_code(key)) as u32 as usize;
     let mut capacity = 64usize;
     let mut slots: Vec<Option<usize>> = vec![None; capacity];
     let mut keys: Vec<i64> = Vec::new();
@@ -831,14 +937,44 @@ fn paired_and_unpaired(reads: &[u32], names: &[String], guess: i32) -> (Vec<u32>
     (paired, unpaired)
 }
 
-/// `setPairFlags`.
-fn set_pair_flags(reads: &[u32], names: &[String], flags: &mut [u16], guess: i32) -> Vec<u32> {
-    let (mut all, unpaired) = paired_and_unpaired(reads, names, guess);
-    for &read in &unpaired {
-        // `setIsPaired(false)`: the proper-pair flag goes with it, the mate flags stay.
-        flags[read as usize] &= !(0x1 | 0x2);
+/// `partitionBy(new HashPartitioner(partitions))`: each partition's reads, in the order they were in.
+fn shuffled(reads: &[u32], partitions: usize, hash: impl Fn(usize) -> i32) -> Vec<Vec<u32>> {
+    let mut shuffled = vec![Vec::new(); partitions];
+    for &read in reads {
+        shuffled[hash_partition(hash(read as usize), partitions)].push(read);
     }
-    all.extend(unpaired);
+    shuffled
+}
+
+/// `repartitionReadsByName`, and [`paired_and_unpaired`] over each partition.
+fn paired_by_partition<'a>(
+    reads: &[u32],
+    names: &'a [String],
+    guess: i32,
+    partitions: usize,
+) -> impl Iterator<Item = (Vec<u32>, Vec<u32>)> + 'a {
+    shuffled(reads, partitions, |read| names[read].java_hash_code())
+        .into_iter()
+        .map(move |reads| paired_and_unpaired(&reads, names, guess))
+}
+
+/// `setPairFlags`.
+fn set_pair_flags(
+    reads: &[u32],
+    names: &[String],
+    flags: &mut [u16],
+    guess: i32,
+    partitions: usize,
+) -> Vec<u32> {
+    let mut all = Vec::with_capacity(reads.len());
+    for (paired, unpaired) in paired_by_partition(reads, names, guess, partitions) {
+        for &read in &unpaired {
+            // `setIsPaired(false)`: the proper-pair flag goes with it, the mate flags stay.
+            flags[read as usize] &= !(0x1 | 0x2);
+        }
+        all.extend(paired);
+        all.extend(unpaired);
+    }
     all
 }
 
@@ -848,10 +984,18 @@ fn sequence_key(bases: &[u8]) -> i64 {
 }
 
 /// `filterDuplicateSequences`: the first unpaired read of a sequence, else its first read.
-fn filter_duplicate_sequences(reads: &[u32], keys: &[i64], flags: &[u16]) -> Vec<u32> {
-    let pairs = reads.iter().map(|&read| (keys[read as usize], read));
-    group_by_key(pairs.collect())
+fn filter_duplicate_sequences(
+    reads: &[u32],
+    keys: &[i64],
+    flags: &[u16],
+    partitions: usize,
+) -> Vec<u32> {
+    shuffled(reads, partitions, |read| long_hash_code(keys[read]))
         .into_iter()
+        .flat_map(|reads| {
+            let pairs = reads.iter().map(|&read| (keys[read as usize], read));
+            group_by_key(pairs.collect())
+        })
         .map(|group| {
             let unpaired = |read: &&u32| flags[**read as usize] & 0x1 == 0;
             *group.iter().find(unpaired).unwrap_or(&group[0])
@@ -907,9 +1051,10 @@ fn is_host(library: &KmerLibrary, bases: &[u8], threshold: i32) -> bool {
 ///
 /// The reads that are not the host's wait in `directory` past what a sort holds in memory: the
 /// steps that need them together look at their names, their flags and a number for their bases.
-/// `place` is where the caller wants each, of so many: the paired ones, mates together, then the
+/// `place` is where the caller wants each, of so many, by its place in all (the paired ones, mates
+/// together, then the others), its partition and its place among the partition's paired reads or
 /// others.
-pub fn do_filter<P: Fn(usize) -> (u32, u32)>(
+pub fn do_filter<P: Fn(usize, usize, usize) -> (u32, u32)>(
     reads: impl Iterator<Item = BamRecord>,
     contigs: &[String],
     arguments: &FilterArguments,
@@ -977,25 +1122,29 @@ pub fn do_filter<P: Fn(usize) -> (u32, u32)>(
     }
     metrics.after_host = reads.len() as i64;
 
-    let guess = arguments.reads_per_partition;
+    let (guess, partitions) = (arguments.reads_per_partition, arguments.partitions);
     if arguments.filter_duplicates {
-        reads = set_pair_flags(&reads, &names, &mut flags, guess);
-        reads = filter_duplicate_sequences(&reads, &keys, &flags);
+        reads = set_pair_flags(&reads, &names, &mut flags, guess, partitions);
+        reads = filter_duplicate_sequences(&reads, &keys, &flags, partitions);
     }
     metrics.after_deduplication = reads.len() as i64;
 
-    let reads = set_pair_flags(&reads, &names, &mut flags, guess);
-    let (paired, unpaired) = paired_and_unpaired(&reads, &names, guess);
-    metrics.final_paired = paired.len() as i64;
+    let reads = set_pair_flags(&reads, &names, &mut flags, guess, partitions);
+    let (paired, unpaired): (Vec<_>, Vec<_>) =
+        paired_by_partition(&reads, &names, guess, partitions).unzip();
     drop(names);
     let counts = Counts {
-        paired: paired.len(),
-        unpaired: unpaired.len(),
+        paired: paired.iter().map(Vec::len).sum(),
+        unpaired: unpaired.iter().map(Vec::len).sum(),
     };
+    metrics.final_paired = counts.paired as i64;
     let place = place(counts);
     let mut places = vec![None; flags.len()];
-    for (at, read) in paired.into_iter().chain(unpaired).enumerate() {
-        places[read as usize] = Some(place(at));
+    let lists = paired.iter().enumerate().chain(unpaired.iter().enumerate());
+    let in_partitions =
+        lists.flat_map(|(partition, reads)| reads.iter().enumerate().map(move |r| (partition, r)));
+    for (at, (partition, (item, &read))) in in_partitions.enumerate() {
+        places[read as usize] = Some(place(at, partition, item));
     }
     let mut placed = Placed::sorter(directory);
     let kept = kept.finish().map_err(failed)?;
@@ -1075,15 +1224,10 @@ fn spark_xorshift_start(index: i64, bound: i32) -> i32 {
     }
 }
 
-/// `RDD.repartition` of one partition: round the new partitions from where the generator of that
-/// partition starts. Where each item goes, each partition keeping the order they came in.
-pub fn spark_repartition(partitions: usize) -> impl Fn(usize) -> usize {
-    let start = if partitions == 1 {
-        0
-    } else {
-        spark_xorshift_start(0, partitions as i32) as usize
-    };
-    move |item| (start + item + 1) % partitions
+/// `RDD.repartition`: where the item of that place in partition `from` goes, round the new
+/// partitions from where the generator of its own starts, each keeping the order they came in.
+pub fn spark_repartition(from: usize, item: usize, partitions: usize) -> usize {
+    (spark_xorshift_start(from as i64, partitions as i32) as usize + item + 1) % partitions
 }
 
 #[cfg(test)]

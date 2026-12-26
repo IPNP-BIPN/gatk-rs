@@ -46,6 +46,9 @@ jobs:
       heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
       # The hours-long jobs (covering arrays, t=3, the fuzzer, the device) stay nightly, off the queue.
       full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # The integration tests' replay alone (16 runner-hours less than `full`): a pull request
+      # labelled `test-resources`, to measure tools/coverage/test_resources/measured.json.
+      replay: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') || contains(github.event.pull_request.labels.*.name, 'test-resources') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -201,7 +204,7 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --release ${{ needs.changes.outputs.packages }}
+      - run: cargo test --release --no-fail-fast ${{ needs.changes.outputs.packages }}
 
       - name: Which PairHMM kernels this runner held to the single pair, and what each costs
         if: contains(needs.changes.outputs.packages, 'gatk-engine') || needs.changes.outputs.packages == '--workspace'
@@ -284,7 +287,7 @@ jobs:
           sudo locale-gen fr_FR.UTF-8 || true
           LC_ALL=fr_FR.UTF-8 LANG=fr_FR.UTF-8 TZ=Asia/Kolkata \
             TMPDIR=/tmp/gatk-rs-elsewhere RUST_TEST_THREADS=1 \
-            cargo test --workspace --release
+            cargo test --workspace --release --no-fail-fast
 
       - name: Two clean builds of the same source are the same bytes
         # A port whose own build is not reproducible cannot support a claim that its output is.
@@ -416,305 +419,313 @@ jobs:
       matrix:
         include:
           - group: oracle-backed
-            index: "1/75"
+            index: "1/77"
             slug: "annotation-original-alignment-annotation-per-allele-variant-getters-annotation-likelihood-counts-genotyper-allele-likelihoods"
             suites: "annotation-original-alignment annotation-per-allele variant-getters annotation-likelihood-counts genotyper-allele-likelihoods"
           - group: oracle-backed
-            index: "2/75"
+            index: "2/77"
             slug: "genotyper-allele-list-annotation-counting-readfilters-readsdatasource-referencecontext"
             suites: "genotyper-allele-list annotation-counting readfilters readsdatasource referencecontext"
           - group: oracle-backed
-            index: "3/75"
+            index: "3/77"
             slug: "reference-walker-count-reads-and-bases-fasta-reference-maker-shift-fasta-fasta-alternate-reference-maker"
             suites: "reference-walker count-reads-and-bases fasta-reference-maker shift-fasta fasta-alternate-reference-maker"
           - group: oracle-backed
-            index: "4/75"
+            index: "4/77"
             slug: "get-pileup-summaries-pileup-tool-ase-read-counter-collect-allelic-counts-normal-artifact-data"
             suites: "get-pileup-summaries pileup-tool ase-read-counter collect-allelic-counts normal-artifact-data"
           - group: oracle-backed
-            index: "5/75"
+            index: "5/77"
             slug: "call-copy-ratio-segments-annotate-intervals-collect-read-counts-denoise-read-counts-filter-intervals"
             suites: "call-copy-ratio-segments annotate-intervals collect-read-counts denoise-read-counts filter-intervals"
           - group: oracle-backed
-            index: "6/75"
+            index: "6/77"
             slug: "readwalker-printreads-record-transform-fix-misencoded-add-oa-tags"
             suites: "readwalker printreads record-transform fix-misencoded add-oa-tags"
           - group: oracle-backed
-            index: "7/75"
+            index: "7/77"
             slug: "print-distant-mates-split-reads-left-align-indels-left-align-indels-tool-clip-reads"
             suites: "print-distant-mates split-reads left-align-indels left-align-indels-tool clip-reads"
           - group: oracle-backed
-            index: "8/75"
+            index: "8/77"
             slug: "transfer-read-tags-print-reads-header-post-process-reads-for-rsem-convert-headerless-shard-gatk-report"
             suites: "transfer-read-tags print-reads-header post-process-reads-for-rsem convert-headerless-shard gatk-report"
           - group: oracle-backed
-            index: "9/75"
+            index: "9/77"
             slug: "recal-datum-covariates-qual-quantizer-recalibration-tables-gatk-report-reader"
             suites: "recal-datum covariates qual-quantizer recalibration-tables gatk-report-reader"
           - group: oracle-backed
-            index: "10/75"
+            index: "10/77"
             slug: "bqsr-transformer-recalibration-report-apply-bqsr-baq-base-recalibration-engine"
             suites: "bqsr-transformer recalibration-report apply-bqsr baq base-recalibration-engine"
           - group: oracle-backed
-            index: "11/75"
+            index: "11/77"
             slug: "base-recalibrator-read-anonymizer-intervalwalker-alignmentstate-pileupelement"
             suites: "base-recalibrator read-anonymizer intervalwalker alignmentstate pileupelement"
           - group: oracle-backed
-            index: "12/75"
+            index: "12/77"
             slug: "intervalfile-jexlfilter-featurecache-readpileup-readstates"
             suites: "intervalfile jexlfilter featurecache readpileup readstates"
           - group: oracle-backed
-            index: "13/75"
+            index: "13/77"
             slug: "locusiterator-acbuilder-locuswalker-javarandom-reservoir"
             suites: "locusiterator acbuilder locuswalker javarandom reservoir"
           - group: oracle-backed
-            index: "14/75"
+            index: "14/77"
             slug: "well19937c-leveling-variantwalker-activityprofile-assemblyregion"
             suites: "well19937c leveling variantwalker activityprofile assemblyregion"
           - group: oracle-backed
-            index: "15/75"
+            index: "15/77"
             slug: "intervaliterators-assemblyregioniterator-assemblyregionwalker-mann-whitney-annotation-rank-sum"
             suites: "intervaliterators assemblyregioniterator assemblyregionwalker mann-whitney annotation-rank-sum"
           - group: oracle-backed
-            index: "16/75"
+            index: "16/77"
             slug: "annotation-strand-bias-annotation-read-grouping-annotation-depth-per-allele-annotation-flow-annotation-site-statistics"
             suites: "annotation-strand-bias annotation-read-grouping annotation-depth-per-allele annotation-flow annotation-site-statistics"
           - group: oracle-backed
-            index: "17/75"
+            index: "17/77"
             slug: "annotation-heterozygosity-and-mq-annotation-allele-specific-rank-sum-annotation-allele-specific-strand-bias-annotation-allele-specific-site-statistics-annotation-pedigree"
             suites: "annotation-heterozygosity-and-mq annotation-allele-specific-rank-sum annotation-allele-specific-strand-bias annotation-allele-specific-site-statistics annotation-pedigree"
           - group: oracle-backed
-            index: "18/75"
+            index: "18/77"
             slug: "annotation-fragment-counts-annotation-haplotype-filtering-multipasswalker-barclay-value-model-barclay-tagged-arguments"
             suites: "annotation-fragment-counts annotation-haplotype-filtering multipasswalker barclay-value-model barclay-tagged-arguments"
           - group: oracle-backed
-            index: "19/75"
+            index: "19/77"
             slug: "barclay-argument-collections-barclay-arguments-file-barclay-plugin-descriptors-natural-log-utils-somatic-likelihoods"
             suites: "barclay-argument-collections barclay-arguments-file barclay-plugin-descriptors natural-log-utils somatic-likelihoods"
           - group: oracle-backed
-            index: "20/75"
+            index: "20/77"
             slug: "decimal-format-string-format-double-to-string-allele-pseudo-depth-counting-walkers"
             suites: "decimal-format string-format double-to-string allele-pseudo-depth counting-walkers"
           - group: oracle-backed
-            index: "21/75"
+            index: "21/77"
             slug: "sa-tag-builder-overhang-fixing-manager-split-n-cigar-reads-methylation-type-caller-get-sample-name"
             suites: "sa-tag-builder overhang-fixing-manager split-n-cigar-reads methylation-type-caller get-sample-name"
           - group: oracle-backed
-            index: "22/75"
+            index: "22/77"
             slug: "compare-base-qualities-sam-pileup-codec-check-pileup-dump-tabix-index-tsv-table"
             suites: "compare-base-qualities sam-pileup-codec check-pileup dump-tabix-index tsv-table"
           - group: oracle-backed
-            index: "23/75"
+            index: "23/77"
             slug: "pileup-summary-contamination-tables-persistence-optimizer-analyze-covariates-remove-nearby-indels"
             suites: "pileup-summary contamination-tables persistence-optimizer analyze-covariates remove-nearby-indels"
           - group: oracle-backed
-            index: "24/75"
+            index: "24/77"
             slug: "update-vcf-sequence-dictionary-left-align-and-trim-trim-alleles-split-biallelics-left-align-and-trim-variants"
             suites: "update-vcf-sequence-dictionary left-align-and-trim trim-alleles split-biallelics left-align-and-trim-variants"
           - group: oracle-backed
-            index: "25/75"
+            index: "25/77"
             slug: "genotype-index-allele-frequency-calculator-subset-alleles-split-with-likelihoods-variant-filtration"
             suites: "genotype-index allele-frequency-calculator subset-alleles split-with-likelihoods variant-filtration"
           - group: oracle-backed
-            index: "26/75"
+            index: "26/77"
             slug: "gather-vcfs-select-variants-samples-java-regex-select-variants-subset-select-variants-filters"
             suites: "gather-vcfs select-variants-samples java-regex select-variants-subset select-variants-filters"
           - group: oracle-backed
-            index: "27/75"
+            index: "27/77"
             slug: "select-variants-output-select-variants-header-select-variants-concordance-variants-to-table-validate-variants"
             suites: "select-variants-output select-variants-header select-variants-concordance variants-to-table validate-variants"
           - group: oracle-backed
-            index: "28/75"
+            index: "28/77"
             slug: "count-variants-count-false-positives-calculate-mixing-fractions-annotate-vcf-with-bam-depth-annotate-vcf-with-expected-allele-fraction"
             suites: "count-variants count-false-positives calculate-mixing-fractions annotate-vcf-with-bam-depth annotate-vcf-with-expected-allele-fraction"
           - group: oracle-backed
-            index: "29/75"
+            index: "29/77"
             slug: "concordance-walker-evaluate-info-field-concordance-concordance-summary-concordance-filter-analysis-concordance-annotated-vcfs"
             suites: "concordance-walker evaluate-info-field-concordance concordance-summary concordance-filter-analysis concordance-annotated-vcfs"
           - group: oracle-backed
-            index: "30/75"
+            index: "30/77"
             slug: "apply-vqsr-tranches-apply-vqsr-site-filtering-apply-vqsr-allele-specific-apply-vqsr-two-modes-filter-variant-tranches"
             suites: "apply-vqsr-tranches apply-vqsr-site-filtering apply-vqsr-allele-specific apply-vqsr-two-modes filter-variant-tranches"
           - group: oracle-backed
-            index: "31/75"
+            index: "31/77"
             slug: "threshold-calculator-filter-stats-mutect-hard-filters-mutect-engine-arithmetic-germline-probability"
             suites: "threshold-calculator filter-stats mutect-hard-filters mutect-engine-arithmetic germline-probability"
           - group: oracle-backed
-            index: "32/75"
+            index: "32/77"
             slug: "mutect-engine-construction-mutect-error-probabilities-beta-binomial-somatic-validation-power-allele-fraction-cluster"
             suites: "mutect-engine-construction mutect-error-probabilities beta-binomial somatic-validation-power allele-fraction-cluster"
           - group: oracle-backed
-            index: "33/75"
+            index: "33/77"
             slug: "somatic-clustering-model-somatic-clustering-learn-mutect-filter-list-filter-mutect-calls-allele-filter-base"
             suites: "somatic-clustering-model somatic-clustering-learn mutect-filter-list filter-mutect-calls allele-filter-base"
           - group: oracle-backed
-            index: "34/75"
+            index: "34/77"
             slug: "normal-artifact-filter-remaining-hard-filters-slippage-filter-contamination-filter-haplotype-filter"
             suites: "normal-artifact-filter remaining-hard-filters slippage-filter contamination-filter haplotype-filter"
           - group: oracle-backed
-            index: "35/75"
+            index: "35/77"
             slug: "strand-artifact-estep-strand-artifact-mstep-filter-list-by-mode-apply-filters-accumulate-data"
             suites: "strand-artifact-estep strand-artifact-mstep filter-list-by-mode apply-filters accumulate-data"
           - group: oracle-backed
-            index: "36/75"
+            index: "36/77"
             slug: "engine-assembly-germline-wrapper-pair-hmm-kernel-segmentation-contamination-model"
             suites: "engine-assembly germline-wrapper pair-hmm kernel-segmentation contamination-model"
           - group: oracle-backed
-            index: "37/75"
+            index: "37/77"
             slug: "allele-pileup-counter-validate-basic-somatic-short-mutations-preprocess-intervals-interval-list-scatter-split-intervals"
             suites: "allele-pileup-counter validate-basic-somatic-short-mutations preprocess-intervals interval-list-scatter split-intervals"
           - group: oracle-backed
-            index: "38/75"
+            index: "38/77"
             slug: "compare-interval-lists-callable-loci-merge-annotated-regions-tag-germline-events-merge-annotated-regions-by-annotation"
             suites: "compare-interval-lists callable-loci merge-annotated-regions tag-germline-events merge-annotated-regions-by-annotation"
           - group: oracle-backed
-            index: "39/75"
+            index: "39/77"
             slug: "combine-segment-breakpoints-mutect-gathers-gather-bqsr-reports-gather-tranches-check-terminator-block"
             suites: "combine-segment-breakpoints mutect-gathers gather-bqsr-reports gather-tranches check-terminator-block"
           - group: oracle-backed
-            index: "40/75"
+            index: "40/77"
             slug: "rename-sample-in-vcf-make-sites-only-vcf-split-vcfs-sort-vcf-merge-vcfs"
             suites: "rename-sample-in-vcf make-sites-only-vcf split-vcfs sort-vcf merge-vcfs"
           - group: oracle-backed
-            index: "41/75"
+            index: "41/77"
             slug: "fix-vcf-header-filter-vcf-picard-update-vcf-dictionary-vcf-to-interval-list-picard-gather-vcfs"
             suites: "fix-vcf-header filter-vcf picard-update-vcf-dictionary vcf-to-interval-list picard-gather-vcfs"
           - group: oracle-backed
-            index: "42/75"
+            index: "42/77"
             slug: "vcf-format-converter-build-bam-index-print-bgzf-block-information-index-feature-file-set-nm-md-uq-tags"
             suites: "vcf-format-converter build-bam-index print-bgzf-block-information index-feature-file set-nm-md-uq-tags"
           - group: oracle-backed
-            index: "43/75"
+            index: "43/77"
             slug: "gather-bam-files-add-comments-to-bam-reference-block-concordance-calculate-average-combined-annotations-print-file-diagnostics"
             suites: "gather-bam-files add-comments-to-bam reference-block-concordance calculate-average-combined-annotations print-file-diagnostics"
           - group: oracle-backed
-            index: "44/75"
+            index: "44/77"
             slug: "compare-references-check-reference-compatibility-condense-depth-evidence-convert-counts-to-depth-file-site-depth-to-baf"
             suites: "compare-references check-reference-compatibility condense-depth-evidence convert-counts-to-depth-file site-depth-to-baf"
           - group: oracle-backed
-            index: "45/75"
+            index: "45/77"
             slug: "multi-feature-walker-multi-variant-walker-numt-filter-mt-low-heteroplasmy-merge-mutect2-mc3"
             suites: "multi-feature-walker multi-variant-walker numt-filter mt-low-heteroplasmy merge-mutect2-mc3"
           - group: oracle-backed
-            index: "46/75"
+            index: "46/77"
             slug: "downsample-by-duplicate-set-print-sv-evidence-print-read-counts-split-cram-collect-f1r2-counts"
             suites: "downsample-by-duplicate-set print-sv-evidence print-read-counts split-cram collect-f1r2-counts"
           - group: oracle-backed
-            index: "47/75"
+            index: "47/77"
             slug: "filter-funcotations-pathseq-build-reference-taxonomy-kryo-stream-pathseq-taxonomy-kryo-pathseq-build-kmers"
             suites: "filter-funcotations pathseq-build-reference-taxonomy kryo-stream pathseq-taxonomy-kryo pathseq-build-kmers"
           - group: oracle-backed
-            index: "48/75"
+            index: "48/77"
             slug: "gtf-to-bed-compose-str-table-file-cram-issue-8768-detector-add-flow-base-quality-gene-expression-evaluation"
             suites: "gtf-to-bed compose-str-table-file cram-issue-8768-detector add-flow-base-quality gene-expression-evaluation"
           - group: oracle-backed
-            index: "49/75"
+            index: "49/77"
             slug: "funcotator-data-source-downloader-sv-stratify-add-flow-snv-quality-calculate-genotype-posteriors-family-priors"
             suites: "funcotator-data-source-downloader sv-stratify add-flow-snv-quality calculate-genotype-posteriors family-priors"
           - group: oracle-backed
-            index: "50/75"
+            index: "50/77"
             slug: "sv-cluster-grouped-sv-cluster-sv-concordance-sv-annotate-joint-germline-cnv-segmentation"
             suites: "sv-cluster grouped-sv-cluster sv-concordance sv-annotate joint-germline-cnv-segmentation"
           - group: oracle-backed
-            index: "51/75"
+            index: "51/77"
             slug: "collect-sv-evidence-filter-alignment-artifacts-learn-read-orientation-model-brent-optimizer-create-somatic-panel-of-normals"
             suites: "collect-sv-evidence filter-alignment-artifacts learn-read-orientation-model brent-optimizer create-somatic-panel-of-normals"
           - group: oracle-backed
-            index: "52/75"
+            index: "52/77"
             slug: "ramped-haplotype-caller-series-stats-depth-of-coverage-vcf-comparator-variant-annotator"
             suites: "ramped-haplotype-caller series-stats depth-of-coverage vcf-comparator variant-annotator"
           - group: oracle-backed
-            index: "53/75"
+            index: "53/77"
             slug: "reblock-gvcf-combine-gvcfs-variant-eval-genotype-gvcfs-structural-variant-discoverer"
             suites: "reblock-gvcf combine-gvcfs variant-eval genotype-gvcfs structural-variant-discoverer"
           - group: oracle-backed
-            index: "54/75"
+            index: "54/77"
             slug: "funcotate-segments-extract-variant-annotations-variant-recalibrator-haplotype-based-variant-recaller-flow-feature-mapper"
             suites: "funcotate-segments extract-variant-annotations variant-recalibrator haplotype-based-variant-recaller flow-feature-mapper"
           - group: oracle-backed
-            index: "55/75"
+            index: "55/77"
             slug: "flow-pairhmm-align-reads-to-haplotypes-calibrate-dragstr-model-analyze-saturation-mutagenesis-create-read-count-panel-of-normals-create-read-count-panel-rank"
             suites: "flow-pairhmm-align-reads-to-haplotypes calibrate-dragstr-model analyze-saturation-mutagenesis create-read-count-panel-of-normals create-read-count-panel-rank"
           - group: oracle-backed
-            index: "56/75"
+            index: "56/77"
             slug: "create-read-count-panel-arpack-f2j-dgesdd-ground-truth-reads-builder-ground-truth-scorer-gnarly-genotyper"
             suites: "create-read-count-panel-arpack f2j-dgesdd ground-truth-reads-builder ground-truth-scorer gnarly-genotyper"
           - group: oracle-backed
-            index: "57/75"
+            index: "57/77"
             slug: "model-segments-local-assembler-funcotator-main-dispatch-main-catalogue"
             suites: "model-segments local-assembler funcotator main-dispatch main-catalogue"
           - group: oracle-backed
-            index: "58/75"
+            index: "58/77"
             slug: "gatk-config-main-usage-sequence-dictionary-validation-interval-arguments-filter-resolution"
             suites: "gatk-config main-usage sequence-dictionary-validation interval-arguments filter-resolution"
           - group: oracle-backed
-            index: "59/75"
+            index: "59/77"
             slug: "expanded-command-line-main-non-user-main-entry-splitting-index-allele-frequency-qc"
             suites: "expanded-command-line main-non-user main-entry splitting-index allele-frequency-qc"
           - group: oracle-backed
-            index: "60/75"
+            index: "60/77"
             slug: "calculate-contamination-tool-argument-declarations-usage-text-bwa-index-image-tool-argument-enums"
             suites: "calculate-contamination tool-argument-declarations usage-text bwa-index-image tool-argument-enums"
           - group: oracle-backed
-            index: "61/75"
+            index: "61/77"
             slug: "tool-argument-value-classes-plugin-argument-ownership-read-filter-catalogue-mutex-target-names-count-reads-plumbing"
             suites: "tool-argument-value-classes plugin-argument-ownership read-filter-catalogue mutex-target-names count-reads-plumbing"
           - group: oracle-backed
-            index: "62/75"
+            index: "62/77"
             slug: "cram-output-read-walker-refusals-smith-waterman-read-threading-graph-chain-pruner"
             suites: "cram-output read-walker-refusals smith-waterman read-threading-graph chain-pruner"
           - group: oracle-backed
-            index: "63/75"
+            index: "63/77"
             slug: "adaptive-chain-pruner-seq-graph-kbest-haplotype-dangling-ends-pair-hmm-likelihood-engine"
             suites: "adaptive-chain-pruner seq-graph kbest-haplotype dangling-ends pair-hmm-likelihood-engine"
           - group: oracle-backed
-            index: "64/75"
+            index: "64/77"
             slug: "read-threading-assembler-event-map-assembly-region-trimmer-finalize-region-assembly-complexity"
             suites: "read-threading-assembler event-map assembly-region-trimmer finalize-region assembly-complexity"
           - group: oracle-backed
-            index: "65/75"
+            index: "65/77"
             slug: "allele-mapping-dragstr-likelihoods-hc-is-active-hc-genotyping-dragen-genotypes"
             suites: "allele-mapping dragstr-likelihoods hc-is-active hc-genotyping dragen-genotypes"
           - group: oracle-backed
-            index: "66/75"
+            index: "66/77"
             slug: "hc-annotated-calls-hc-phasing-hc-region-assembly-hc-call-region-hc-end-to-end"
             suites: "hc-annotated-calls hc-phasing hc-region-assembly hc-call-region hc-end-to-end"
           - group: oracle-backed
-            index: "67/75"
+            index: "67/77"
             slug: "hc-draw-order-hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations"
             suites: "hc-draw-order hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations"
           - group: oracle-backed
-            index: "68/75"
+            index: "68/77"
             slug: "mutect2-gvcf-mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow"
             suites: "mutect2-gvcf mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow"
           - group: oracle-backed
-            index: "69/75"
+            index: "69/77"
             slug: "hc-allele-filtering-mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm"
             suites: "hc-allele-filtering mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm"
           - group: oracle-backed
-            index: "70/75"
+            index: "70/77"
             slug: "hc-alleles-hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources"
             suites: "hc-alleles hc-bamout hc-debug-outputs hc-error-correction hc-resources"
           - group: oracle-backed
-            index: "71/75"
+            index: "71/77"
             slug: "hc-ploidy-hc-contamination-read-filter-arguments-multi-input-reads-mutect2-resources"
             suites: "hc-ploidy hc-contamination read-filter-arguments multi-input-reads mutect2-resources"
           - group: oracle-backed
-            index: "72/75"
+            index: "72/77"
             slug: "mutect2-f1r2-mutect2-permutect-hc-allele-graphs-mutect2-dragstr-spark-walkers"
             suites: "mutect2-f1r2 mutect2-permutect hc-allele-graphs mutect2-dragstr spark-walkers"
           - group: oracle-backed
-            index: "73/75"
+            index: "73/77"
             slug: "htsget-reader-interpreter-tools-genomicsdb-import-genomicsdb-query-sv-evidence"
             suites: "htsget-reader interpreter-tools genomicsdb-import genomicsdb-query sv-evidence"
           - group: oracle-backed
-            index: "74/75"
+            index: "74/77"
             slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-read-inputs"
             suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
-            index: "75/75"
-            slug: "port-limitations-gcnv-ploidy-paths"
-            suites: "port-limitations gcnv-ploidy-paths"
+            index: "75/77"
+            slug: "evidence-files-port-limitations-gcnv-ploidy-paths-reference-files-argument-limits"
+            suites: "evidence-files port-limitations gcnv-ploidy-paths reference-files argument-limits"
+          - group: oracle-backed
+            index: "76/77"
+            slug: "tag-types-damaged-files-side-files-commons-math-messages-jexl-variants"
+            suites: "tag-types damaged-files side-files commons-math-messages jexl-variants"
+          - group: oracle-backed
+            index: "77/77"
+            slug: "spark-caller-partitions-mark-duplicates-partitions-spark-output-partitions"
+            suites: "spark-caller-partitions mark-duplicates-partitions spark-output-partitions"
     steps:
       - uses: actions/checkout@v7
 
@@ -1170,12 +1181,241 @@ jobs:
           path: tools/fuzz/findings/
           if-no-files-found: ignore
 
+  test-resources:
+    name: "The reference's integration tests, on both sides (shard ${{ matrix.shard }}/8)"
+    # V.12, criterion (1): every invocation GATK's `*IntegrationTest.java` makes on its
+    # `src/test/resources`, read statically into tools/coverage/test_resources/gatk.json, is run
+    # against the pinned oracle and against the port and compared like an array row. The number
+    # goes to tools/coverage/test_resources/measured.json, frozen from this job's artefacts like
+    # every other measurement; a divergence is a finding to fix or exclude in writing, not a red
+    # build. It loads (or rebuilds) the image itself, so the `test-resources` label runs it alone.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned GATK sources, without their LFS payloads
+        # The Android SDK is not ours, and the Broad's image (8.5 GB), which the R and python
+        # tools' reference runs in, does not fit beside the LFS files without the room.
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 tools/coverage/test_resources.py lfs-include --shard ${{ matrix.shard }}/8 > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        # Only the large files the shard's invocations name, kept between runs so the Broad's LFS
+        # is not downloaded from on every push.
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the shard's invocations name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        # Rebuilt from the pinned inputs when the cache entry was evicted, as the other jobs do.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar && rm /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: The Broad's image, where the R and python tools' reference runs
+        # Pulled here, not left to `docker run`: on 16 Dec every shard left it to that implicit pull,
+        # and each R and python row measured docker's exit 125 instead of the tool (run 49882774115).
+        # A pull that fails now fails here, by name. The room is the toolchains this job does not use.
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker pull -q --platform linux/amd64 "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+          df -h /
+
+      - name: nasm, which gkl-igzip needs to build, and h5py, which reads an HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm python3-h5py
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/test_resources.py run --gatk gatk-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/8 --jobs 2 --out test-resources-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-resources-shard-${{ matrix.shard }}
+          path: test-resources-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  test-resources-measured:
+    name: The integration tests' replay, folded into one measurement
+    needs: [changes, test-resources]
+    # Skipped with the shards; run when one of them failed, so what the others measured is kept.
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: test-resources-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/test-resources-committed.json
+          python3 tools/coverage/test_resources.py merge test-resources-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        # As the covering array's: a tool that matches fewer invocations than the committed file
+        # says, or diverges on one it matched, fails here with where the outputs part; one that
+        # matches more passes and asks for a re-freeze.
+        run: |
+          python3 tools/coverage/test_resources.py compare /tmp/test-resources-committed.json \
+            tools/coverage/test_resources/measured.json test-resources-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-test-resources
+          path: |
+            tools/coverage/test_resources/measured.json
+            test-resources-shard-*.json
+          if-no-files-found: error
+
+  picard-tests:
+    name: "Picard's own tests, on both sides (shard ${{ matrix.shard }}/2)"
+    # The same criterion for the Picard tools this port carries: every tool run Picard 3.5.0's
+    # `src/test/java` makes, read into tools/coverage/test_resources/picard.json (statically, and
+    # from a capture of Picard's own test run where a test builds its input in Java), is run as
+    # `gatk <Tool>` against the pinned oracle, whose GATK 4.7.0.0 bundles Picard 3.5.0, and against
+    # the port. Its number goes to measured.json's `picard` section.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Picard sources
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["sha"])')
+          git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/picard.git picard-src
+          test "$(git -C picard-src rev-parse HEAD)" = "$sha"
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: nasm, which gkl-igzip needs to build
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/picard_tests.py run --picard picard-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/2 --jobs 2 --out picard-tests-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: picard-tests-shard-${{ matrix.shard }}
+          path: picard-tests-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  picard-tests-measured:
+    name: Picard's tests' replay, folded into one measurement
+    needs: [changes, picard-tests]
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: picard-tests-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/picard-tests-committed.json
+          python3 tools/coverage/picard_tests.py merge picard-tests-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        run: |
+          python3 tools/coverage/picard_tests.py compare /tmp/picard-tests-committed.json \
+            tools/coverage/test_resources/measured.json picard-tests-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-picard-tests
+          path: |
+            tools/coverage/test_resources/measured.json
+            picard-tests-shard-*.json
+          if-no-files-found: error
+
   limit-proofs:
     name: The known limits, re-proven on native x86-64
     # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
     # that the reference does not reproduce itself there. Some of those proofs were measured under
-    # emulation on an arm64 laptop; this re-measures them on the runner: every suite concerned runs
-    # twice, and must differ with the rules off and agree with them on. On main and on demand only.
+    # emulation on an arm64 laptop; this re-measures them on the runner: every suite and witness
+    # runs twice, and must agree with the rules on and differ with each one off. On main and on demand only.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: oracle-image
     runs-on: ubuntu-latest
@@ -1202,10 +1442,37 @@ jobs:
           sudo rm -rf /usr/local/lib/android
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
 
-      - name: Run each limit's suites twice, and each array limit's witness rows
+      - name: The pinned GATK sources, without their LFS payloads
+        # A witness can be one of GATK's own tests, as `test-resources` replays them.
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
+          GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
+          test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
+          python3 -c 'import json; print(*(w["test"] + "[%d]" % w["index"] for l in json.load(open("tools/reports/limits.json"))["limits"] for w in l.get("witness", []) if "test" in w), sep="\n")' > /tmp/witness-tests
+          python3 tools/coverage/test_resources.py lfs-include --only /tmp/witness-tests > /tmp/lfs-include
+          echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
+        with:
+          path: gatk-src/.git/lfs
+          key: gatk-test-resources-lfs-${{ env.lfs_key }}
+
+      - name: The LFS files the witnesses' tests name
+        run: |
+          cd gatk-src
+          git lfs install --local
+          git lfs pull --include "$(cat /tmp/lfs-include)"
+
+      - name: h5py, which reads a witness's HDF5 output back
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+
+      - name: Run each limit's suites twice, and each array limit's witnesses
         run: |
           lscpu | grep -E 'Model name|Architecture'
-          python3 tools/reports/prove_limits.py --out limit-proofs.json
+          python3 tools/reports/prove_limits.py --gatk gatk-src --out limit-proofs.json
 
       - name: Publish the proofs
         if: always()
@@ -1309,6 +1576,40 @@ jobs:
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
+  hc-m2-threads:
+    name: HaplotypeCaller and Mutect2 at 1, 2, 4 and every core are the same bytes
+    needs: changes
+    # The window's inputs are assets of the draft release `validation-data-v1`, which only a token
+    # with `contents: write` can read (tools/validation/fetch-data.sh); a fork's token cannot.
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The token that can write is for the download below only.
+          persist-credentials: false
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          nasm -v
+
+      - name: Build the port binary, in the shipped profile
+        run: cargo build --profile dist -p gatk-cli
+
+      - name: Fetch the chr20 window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/validation/fetch-data.sh "$RUNNER_TEMP/window"
+
+      - name: The window at each thread count
+        # docs/hc-m2-threads.md: a parallel path has to be proved byte-equal, not concordant.
+        timeout-minutes: 60
+        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --window "$RUNNER_TEMP/window"
+
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
     needs: changes
@@ -1349,7 +1650,7 @@ jobs:
         timeout-minutes: 30
         run: |
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
-          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots"
+          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots gkl-pdhmm"
 
       - name: The port against what the reference just did
         # No PNG byte is compared: see tools/conformance/manifest.json. The dump is read directly,
@@ -1500,10 +1801,23 @@ jobs:
         # here, so a freeze that does not regenerate it fails.
         run: python3 tools/reports/generate.py --check
 
+      - name: The integration tests' replay is consistent with what it replays
+        # Without the oracle: every invocation of tools/coverage/test_resources/gatk.json that a
+        # ported tool makes is replayed or excluded in writing, and the committed counts are the
+        # ones the extraction, the exclusions and the manifest give today.
+        run: python3 tools/coverage/test_resources.py check
+
+      - name: Picard's tests' replay is consistent with what it replays
+        # The same for tools/coverage/test_resources/picard.json and measured.json's `picard`.
+        run: python3 tools/coverage/picard_tests.py check
+
       - name: The covering array's masks are the declared ones
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
+
+      - name: The prover of the limits refuses a witness that shows nothing
+        run: python3 tools/reports/check_prove_limits.py
 
       - name: The covering arrays are made from the fixtures
         # An array generated without its fixtures has rows with nothing to read, which match.
@@ -1580,9 +1894,14 @@ jobs:
       - argument-coverage-t3
       - argument-coverage-t3-merge
       - fuzz
+      - test-resources
+      - test-resources-measured
+      - picard-tests
+      - picard-tests-measured
       - limit-proofs
       - nvscorevariants
       - spark-threads
+      - hc-m2-threads
       - oracle-with-r
       - pure-rust
       - inventory

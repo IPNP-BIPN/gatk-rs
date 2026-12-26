@@ -19,6 +19,7 @@
 //! answer two.
 
 use crate::beta_binomial::{BetaBinomialDistribution, BetaBinomialError};
+use crate::caller_errors::parts;
 use crate::pileup::PileupElement;
 use crate::read_pileup::ReadPileup;
 use crate::variant_context_utils::{
@@ -51,6 +52,8 @@ impl PowerError {
     pub fn java_class(&self) -> &'static str {
         match self {
             PowerError::Allele(error) => error.java_class(),
+            PowerError::Distribution(error) => parts(error).0,
+            PowerError::Quantile(error) => parts(error).0,
             _ => "java.lang.IllegalArgumentException",
         }
     }
@@ -62,8 +65,8 @@ impl PowerError {
             PowerError::RatioOutOfRange => {
                 "Cannot have have a ratio that is outside of 0.0 - 1.0.".to_string()
             }
-            PowerError::Distribution(error) => format!("{error:?}"),
-            PowerError::Quantile(error) => format!("{error:?}"),
+            PowerError::Distribution(error) => parts(error).1,
+            PowerError::Quantile(error) => parts(error).1,
             PowerError::Allele(error) => error.message(),
         }
     }

@@ -7,21 +7,16 @@ it is a golden.
 ## The port's own threads
 
 The only parallel path in the Spark tools is bwa-mem3's batch, split over threads by
-`gatk_tools::bwa_aligner::align_sequences` with one insert-size model and global read numbers for
+`gatk_tools::bwa_aligner::align_batch` with one insert-size model and global read numbers for
 the whole batch. It is reached by `BwaSpark`,
 `BwaAndMarkDuplicatesPipelineSpark`, `ReadsPipelineSpark`, `PathSeqBwaSpark`, `PathSeqFilterSpark`
 and `PathSeqPipelineSpark`, and `bwa_threads` ties its thread count to `RAYON_NUM_THREADS`. No gatk-rs crate
 uses rayon. `PileupSpark` reads the core count only for a task number in a stderr message.
 
-Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2
-prepare assembly regions on `RAYON_NUM_THREADS` threads, the cores by default
-(`gatk_tools::in_order`). A region's trimming, assembly and likelihoods run on any thread, at most
-two regions per thread ahead of the one being genotyped; its genotyping, which draws from the run's
-generator and moves the genotyping engine's state, and every write run on the calling thread in
-region order. A run with a sink written from inside the preparation (`--debug-assembly-variants-out`,
-`--debug-genotyper-output`, `--alm-path`, `--debug-assembly-region-state`, `--pdhmm-results-file`,
-pileup detection's debug stdout, the graph outputs, an off ramp) stays on one thread. The rows of
-those four tools are run in full by the script below.
+Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2 walk
+their loci and call their regions on `RAYON_NUM_THREADS` threads, the cores by default.
+[hc-m2-threads.md](hc-m2-threads.md) lists what one region leaves to the next and what keeps it in
+order. The rows of those four tools are run in full by the script below.
 
 `tools/coverage/thread_independence.py` runs every row of those six tools and four rows of each other
 Spark tool at 1 and 4 threads, and compares exit, stdout and each file's digest. The `spark-threads`
@@ -154,12 +149,27 @@ samples again with a `BernoulliSampler`), and the sorts of `MarkDuplicatesSpark`
 `CompareDuplicatesSpark`, the aligners and PathSeq, whose `shift` and input partitions are not
 measured.
 
-## The gaps left in `runners_spark.rs`
+## Several partitions
 
-10 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
-limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDirectoryIntoHDFSSpark`,
-a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, and
-Disq's CRAM writer. `--chart` and `--produce-plot` draw with R (docs/plots.md).
+Where GATK reads its input in several partitions (a BAM above `--bam-partition-size`, 32 MiB by
+default), the cuts show in some outputs. The port cuts a BAM where Disq does and gives the same answer:
 
-3 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, and the whole-file
-index where Disq merges parts.
+- `MarkDuplicatesSpark --treat-unsorted-as-querygroup-ordered true` marks the two parts of a name that a
+  cut divides apart (suite `mark-duplicates-partitions`).
+- `HaplotypeCallerSpark -ERC GVCF` ends a reference block where a partition ends, with `--strict` and
+  `--shuffle` too (suite `spark-caller-partitions`). Without `-ERC`, a call's `QD` above 35 is drawn at
+  random in the order the threads come, so two runs of GATK differ there (`spark-qd-draw` in limits.json).
+- `PathSeqFilterSpark` keeps the read of a set of duplicates that the shuffle gives first.
+- A BAM output, its `.bai` and its `.sbi`, `--sharded-output`, and `PileupSpark`'s part files are cut as
+  GATK's (suite `spark-output-partitions`).
+
+What stays refused, by name:
+
+- the debug files of the callers in several partitions, which GATK's tasks write over each other: three
+  runs of GATK leave three files. In one partition the port writes them;
+- `ReadsPipelineSpark -ERC GVCF` or `--shuffle` over reads sorted into several partitions;
+- a SAM or a CRAM in several partitions, where they show in the output: the port knows the cuts of a BAM;
+- a BAM where Disq takes bytes that are no read for the start of one.
+
+The refusals of all the Spark tools, with their reasons, are the `sites` of
+[limits.json](../tools/reports/limits.json).

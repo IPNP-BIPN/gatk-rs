@@ -14,6 +14,8 @@
 //! modelled reads dropped against a threshold of their own: at most three errors at the expected
 //! rate per base and two at the filling value, both base-ten.
 
+use gatk_engine::caller_errors::{class_and_message, AsException};
+use gatk_engine::java_exception::{PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
@@ -23,7 +25,7 @@ use gatk_engine::haplotype::Haplotype;
 use gatk_engine::pair_hmm_likelihood_engine::log10_dynamic_read_qual_threshold;
 
 use crate::flow_based_read::{find_clipping, FlowArguments, FlowRead, FlowReadError};
-use crate::flow_pairhmm_align_reads_to_haplotypes::{clipped_score, FlowHaplotype};
+use crate::flow_pairhmm_align_reads_to_haplotypes::{FlowHaplotype, Scorer};
 
 /// `MAX_ERRORS_FOR_READ_CAP`.
 const MAX_ERRORS_FOR_READ_CAP: f64 = 3.0;
@@ -60,6 +62,12 @@ impl Default for FlowEngineArguments {
     }
 }
 
+/// The two halves of a `class: message`.
+fn named(text: &str) -> (String, String) {
+    let (class, message) = class_and_message(text).expect("class: message");
+    (class.to_string(), message.to_string())
+}
+
 /// `FlowBasedAlignmentLikelihoodEngine`.
 #[derive(Debug, Clone)]
 pub struct FlowLikelihoodEngine {
@@ -68,6 +76,8 @@ pub struct FlowLikelihoodEngine {
     pub expected_error_rate_per_base: f64,
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
+    /// `filterPoorly`.
+    pub filter_poorly_modeled: bool,
 }
 
 /// Why the engine stopped: the reference's exception, or a layout the port does not read.
@@ -80,16 +90,20 @@ pub enum FlowEngineError {
 }
 
 impl FlowEngineError {
-    /// A reference exception as `class: message`; anything else as the port describes it.
+    /// The failure as `class: message`.
     pub fn render(&self) -> String {
         match self {
             FlowEngineError::Read(error) if !error.port_limitation && !error.class.is_empty() => {
                 format!("{}: {}", error.class, error.message)
             }
+            FlowEngineError::Read(error) => format!("{PORT_LIMITATION}: {}", error.message),
             FlowEngineError::Thrown(class, message) => {
                 format!("{}: {message}", crate::hc_region::qualified_class(class))
             }
-            other => format!("{other:?}"),
+            FlowEngineError::Likelihoods(message) => match class_and_message(message) {
+                Some(_) => message.clone(),
+                None => format!("{PORT_FAILURE}: {message}"),
+            },
         }
     }
 }
@@ -112,7 +126,7 @@ struct ScoredHaplotype {
     start: i32,
     end: i32,
     length: i32,
-    cigar: Option<htsjdk_bam::cigar::Cigar>,
+    cigar: htsjdk_bam::cigar::Cigar,
 }
 
 impl FlowLikelihoodEngine {
@@ -135,10 +149,13 @@ impl FlowLikelihoodEngine {
             reads.to_vec(),
             values,
         )
-        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
+        if !self.filter_poorly_modeled {
+            return Ok(result);
+        }
         let expected = self.expected_error_rate_per_base;
         let filling = self.arguments.flow.filling_value;
         let dynamic = self.dynamic_disqualification;
@@ -160,7 +177,7 @@ impl FlowLikelihoodEngine {
                     fixed(true)
                 }
             })
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         Ok(result)
     }
 
@@ -198,19 +215,14 @@ impl FlowLikelihoodEngine {
         let mut scored_haplotypes = Vec::with_capacity(haplotypes.len());
         for haplotype in haplotypes {
             let bases = haplotype.bases();
-            let flow = FlowHaplotype::new(&bases, &flow_order).ok_or_else(|| {
-                FlowEngineError::Thrown(
-                    "org.broadinstitute.hellbender.exceptions.GATKException",
-                    "baseArrayToKey".to_string(),
-                )
-            })?;
+            let flow = flow_haplotype(&bases, &flow_order)?;
             let location = haplotype.genome_location();
             scored_haplotypes.push(ScoredHaplotype {
                 flow,
                 start: location.map(|l| l.start).unwrap_or(0),
                 end: location.map(|l| l.end).unwrap_or(0),
                 length: bases.len() as i32,
-                cigar: haplotype.cigar().cloned(),
+                cigar: haplotype.cigar().cloned().unwrap_or_default(),
             });
         }
         if self.arguments.trim_to_haplotype {
@@ -229,14 +241,17 @@ impl FlowLikelihoodEngine {
             }
         }
         let mut values = vec![vec![0.0; processed.len()]; haplotypes.len()];
-        for (h, haplotype) in scored_haplotypes.iter().enumerate() {
-            for (r, read) in processed.iter().enumerate() {
-                values[h][r] = if self.arguments.exact_matching {
-                    self.exact_matching(haplotype, read)?
+        let mut likely = 0;
+        for (r, read) in processed.iter().enumerate() {
+            let mut scorer = Scorer::new(&read.flow, self.arguments.optimized, likely);
+            for (values, haplotype) in values.iter_mut().zip(&scored_haplotypes) {
+                values[r] = if self.arguments.exact_matching {
+                    self.exact_matching(haplotype, read, &mut scorer)?
                 } else {
-                    self.haplotype_read_matching(haplotype, read)?
+                    self.haplotype_read_matching(haplotype, read, &mut scorer)?
                 };
             }
+            likely = scorer.likely;
         }
         Ok(values)
     }
@@ -256,18 +271,13 @@ impl FlowLikelihoodEngine {
         &self,
         haplotype: &ScoredHaplotype,
         read: &ScoredRead,
+        scorer: &mut Scorer,
     ) -> Result<f64, FlowEngineError> {
         self.check_read(read)?;
         if !read.flow.valid {
             return Ok(f64::NEG_INFINITY);
         }
-        Ok(clipped_score(
-            &haplotype.flow,
-            &read.flow,
-            0,
-            haplotype.flow.key.len(),
-            self.arguments.optimized,
-        ))
+        Ok(scorer.score(&haplotype.flow, 0..haplotype.flow.key.len()))
     }
 
     /// `haplotypeReadMatching`.
@@ -275,16 +285,16 @@ impl FlowLikelihoodEngine {
         &self,
         haplotype: &ScoredHaplotype,
         read: &ScoredRead,
+        scorer: &mut Scorer,
     ) -> Result<f64, FlowEngineError> {
         self.check_read(read)?;
         if !read.flow.valid {
             return Ok(f64::NEG_INFINITY);
         }
-        let cigar = haplotype.cigar.clone().unwrap_or_default();
         let index = |coordinate: i32| {
             gatk_engine::read_utils::read_index_for_reference_coordinate(
                 haplotype.start,
-                &cigar,
+                &haplotype.cigar,
                 coordinate,
             )
             .0
@@ -298,9 +308,9 @@ impl FlowLikelihoodEngine {
         if left_clip >= haplotype.length || right_clip >= haplotype.length {
             return Ok(f64::NEG_INFINITY);
         }
-        let (clip_left, left_hmer_clip) = find_clipping(left_clip, &haplotype.flow.key);
-        let reversed: Vec<i32> = haplotype.flow.key.iter().rev().copied().collect();
-        let (clip_right, right_hmer_clip) = find_clipping(right_clip, &reversed);
+        let key = haplotype.flow.key.iter().copied();
+        let (clip_left, left_hmer_clip) = find_clipping(left_clip, key.clone());
+        let (clip_right, right_hmer_clip) = find_clipping(right_clip, key.rev());
         let key_length = haplotype.flow.key.len() as i32;
         if clip_left >= key_length || clip_right >= key_length {
             return Ok(f64::NEG_INFINITY);
@@ -321,13 +331,7 @@ impl FlowLikelihoodEngine {
         } else {
             key_length
         };
-        Ok(clipped_score(
-            &haplotype.flow,
-            &read.flow,
-            clip_left as usize,
-            clip_right as usize,
-            self.arguments.optimized,
-        ))
+        Ok(scorer.score(&haplotype.flow, clip_left as usize..clip_right as usize))
     }
 }
 
@@ -401,7 +405,7 @@ impl ReadLikelihoodEngine {
         match self {
             ReadLikelihoodEngine::PairHmm(engine) => engine
                 .compute_read_likelihoods(haplotypes, samples, reads)
-                .map_err(|e| format!("{e:?}")),
+                .map_err(|e| e.exception()),
             ReadLikelihoodEngine::FlowBased(engine) => engine
                 .compute_read_likelihoods(haplotypes, header, samples, reads)
                 .map_err(|e| e.render()),
@@ -422,9 +426,19 @@ impl ReadLikelihoodEngine {
         match self {
             ReadLikelihoodEngine::PairHmm(engine) => engine
                 .compute_read_likelihoods_owned(haplotypes, samples, reads)
-                .map_err(|e| format!("{e:?}")),
+                .map_err(|e| e.exception()),
             _ => self.compute_read_likelihoods(haplotypes, header, samples, &reads),
         }
+    }
+
+    /// The engine called with `filterPoorly` off, which the PairHMM does not heed.
+    pub fn keeping_poorly_modeled_reads(mut self) -> Self {
+        match &mut self {
+            ReadLikelihoodEngine::PairHmm(_) => {}
+            ReadLikelihoodEngine::FlowBased(engine) => engine.filter_poorly_modeled = false,
+            ReadLikelihoodEngine::FlowBasedHmm(engine) => engine.filter_poorly_modeled = false,
+        }
+        self
     }
 
     /// Whether it is the `FlowBased` engine, which Mutect2's reference model asks.
@@ -446,11 +460,9 @@ impl ReadLikelihoodEngine {
                 expected_error_rate_per_base: likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: likelihoods.dynamic_disqualification,
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             };
-            engine.check().map_err(|e| match e {
-                FlowEngineError::Thrown(class, message) => (class.to_string(), message),
-                other => ("GATKException".to_string(), format!("{other:?}")),
-            })?;
+            engine.check().map_err(|e| named(&e.render()))?;
             return Ok(ReadLikelihoodEngine::FlowBasedHmm(engine));
         }
         if let Some(flow) = flow {
@@ -460,11 +472,12 @@ impl ReadLikelihoodEngine {
                 expected_error_rate_per_base: likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: likelihoods.dynamic_disqualification,
                 read_disqualification_scale: likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             }));
         }
         gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine::new(likelihoods.clone())
             .map(ReadLikelihoodEngine::PairHmm)
-            .map_err(|e| ("IllegalArgumentException".to_string(), format!("{e:?}")))
+            .map_err(|e| named(&e.exception()))
     }
 }
 
@@ -489,12 +502,27 @@ pub struct FlowHmmEngine {
     pub expected_error_rate_per_base: f64,
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
+    /// `filterPoorly`.
+    pub filter_poorly_modeled: bool,
 }
 
 /// `FlowBasedPairHMM.FLOW_SIZE`.
 const FLOW_SIZE: usize = 4;
 
 impl FlowHmmEngine {
+    /// The engine whose [`sample_matrix`](Self::sample_matrix) alone is asked: its scores are
+    /// neither normalized nor filtered, so the arguments of those two steps go unread.
+    pub fn unnormalized(arguments: FlowHmmArguments) -> FlowHmmEngine {
+        FlowHmmEngine {
+            arguments,
+            log10_global_read_mismapping_rate: 0.0,
+            expected_error_rate_per_base: 0.0,
+            dynamic_disqualification: false,
+            read_disqualification_scale: 0.0,
+            filter_poorly_modeled: false,
+        }
+    }
+
     /// The constructor's check: the HMM steps four flows at a time.
     pub fn check(&self) -> Result<(), FlowEngineError> {
         let cycle = self.arguments.flow.flow_order_cycle_length;
@@ -528,10 +556,13 @@ impl FlowHmmEngine {
             reads.to_vec(),
             values,
         )
-        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         result
             .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
+        if !self.filter_poorly_modeled {
+            return Ok(result);
+        }
         let expected = self.expected_error_rate_per_base;
         let dynamic = self.dynamic_disqualification;
         let scale = self.read_disqualification_scale;
@@ -556,7 +587,7 @@ impl FlowHmmEngine {
                     maximum
                 }
             })
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+            .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
         Ok(result)
     }
 
@@ -580,7 +611,8 @@ impl FlowHmmEngine {
         )
     }
 
-    fn sample_matrix(
+    /// `computeReadLikelihoods(likelihoods, hdr)`: the scores of `reads`, haplotype first.
+    pub fn sample_matrix(
         &self,
         haplotypes: &[Haplotype],
         header: &SamHeader,
@@ -609,7 +641,7 @@ impl FlowHmmEngine {
             {
                 Some(params) => {
                     let (gop, gcp) = gatk_engine::dragstr::dragstr_impute(params, bases)
-                        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+                        .map_err(|e| FlowEngineError::Likelihoods(e.exception()))?;
                     let signed = |v: Vec<u8>| v.into_iter().map(|q| q as i8).collect::<Vec<_>>();
                     (signed(gop.clone()), signed(gop), signed(gcp))
                 }
@@ -647,14 +679,7 @@ impl FlowHmmEngine {
         }
         let scored: Vec<FlowHaplotype> = haplotypes
             .iter()
-            .map(|h| {
-                FlowHaplotype::new(&h.bases(), &flow_order).ok_or_else(|| {
-                    FlowEngineError::Thrown(
-                        "org.broadinstitute.hellbender.exceptions.GATKException",
-                        "baseArrayToKey".to_string(),
-                    )
-                })
-            })
+            .map(|h| flow_haplotype(&h.bases(), &flow_order))
             .collect::<Result<_, _>>()?;
         let mut values = vec![vec![0.0; processed.len()]; haplotypes.len()];
         for (r, (read, ins, del, gcp)) in processed.iter().enumerate() {
@@ -670,6 +695,19 @@ impl FlowHmmEngine {
         }
         Ok(values)
     }
+}
+
+/// `new FlowBasedHaplotype`, or its key's period guard.
+pub fn flow_haplotype(bases: &[u8], flow_order: &str) -> Result<FlowHaplotype, FlowEngineError> {
+    FlowHaplotype::new(bases, flow_order).ok_or_else(|| {
+        FlowEngineError::Thrown(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            format!(
+                "baseArrayToKey periodGuard tripped, on {}, flowOrder: {flow_order} This probably indicates the presence of a base (value) in the sequence that is not included in the provided flow order",
+                String::from_utf8_lossy(bases)
+            ),
+        )
+    })
 }
 
 /// `FlowBasedKeyCodec.baseArrayToKeySpace`: each flow's smallest value over the bases it reads,

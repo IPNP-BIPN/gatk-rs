@@ -49,10 +49,9 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use gatk_engine::alignment_utils::{self, AlignmentError};
-use gatk_engine::base_recalibration_engine::EngineError;
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use gatk_engine::reference::ReferenceFileSource;
 
 use crate::sam_output::{header_for_sam_writer, Options};
 
@@ -88,29 +87,7 @@ fn reference_bases(
     let Some(span) = crate::read_walker::read_interval(read, header) else {
         return Ok(Vec::new());
     };
-    let (contig, start, stop) = (span.contig, span.start, span.end);
-    let bases = reference.query_windowed(&contig, start, stop);
-    bases.map_err(|error| match error {
-        // The window is queried PER READ, so a reference that does not carry the read's contig is
-        // refused here and not at startup, and it is a `UserException` naming the contig rather than
-        // a format error. The caller turns it into the message, because the dictionary that message
-        // prints is the caller's to pretty-print.
-        ReferenceError::UnknownContig(contig) => ReadsError::ContigNotInDictionary(contig),
-        // All that is left to be wrong with the span of a mapped read.
-        ReferenceError::BadInterval => {
-            let past = EngineError::PastContigEnd {
-                contig_length: reference.sequence_length(&contig).unwrap_or(0),
-                contig,
-                start,
-                stop,
-            };
-            ReadsError::Thrown {
-                class: past.java_class(),
-                message: past.message(),
-            }
-        }
-        ReferenceError::Io(_) => ReadsError::Malformed(format!("{error:?}")),
-    })
+    Ok(reference.query(&span.contig, span.start, span.end))
 }
 
 /// `apply` for one read: the left-aligned cigar, and the position it moved to.

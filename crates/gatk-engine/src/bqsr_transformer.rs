@@ -42,12 +42,16 @@
 use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 
+use crate::assembly_region::render_read;
 use crate::covariates::{
     CovariateError, QualityScoreCovariate, ReadGroupCovariate, StandardCovariateList, LENGTH_BITS,
     NUM_REQUIRED_COVARITES,
 };
+use crate::java_exception;
 use crate::math_utils::{fast_round, qual_to_prob};
-use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
+use crate::qual_quantizer::{
+    bound_qual, QuantizationInfo, QuantizerError, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE,
+};
 use crate::read::set_base_qualities;
 use crate::read_group;
 use crate::recal_datum::{EventType, MAX_RECALIBRATED_Q_SCORE};
@@ -114,6 +118,11 @@ pub enum BqsrError {
     Covariate(CovariateError),
     /// `resetOriginalBaseQualities` on an `OQ` tag that is no FASTQ text.
     OriginalQualities(crate::read_utils::InvalidFastqCharacter),
+    /// `UserException.MalformedRead`: `--emit-original-quals` on a quality that FASTQ text cannot
+    /// say, with the read as `GATKRead.toString` prints it.
+    IllegalQuality { read: String, quality: u8 },
+    /// The report's counts, quantized again to `--quantize-quals` levels.
+    Quantizer(QuantizerError),
 }
 
 impl BqsrError {
@@ -128,7 +137,11 @@ impl BqsrError {
                 "org.broadinstitute.hellbender.exceptions.GATKException"
             }
             BqsrError::Covariate(error) => error.java_class(),
+            BqsrError::Quantizer(error) => error.java_class(),
             BqsrError::OriginalQualities(_) => crate::read_utils::InvalidFastqCharacter::JAVA_CLASS,
+            BqsrError::IllegalQuality { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
+            }
         }
     }
 
@@ -143,7 +156,12 @@ impl BqsrError {
                 format!("readGroupDatum for {identifier} is null")
             }
             BqsrError::Covariate(error) => error.message(),
+            BqsrError::Quantizer(error) => error.message(),
             BqsrError::OriginalQualities(error) => error.message(),
+            BqsrError::IllegalQuality { read, quality } => format!(
+                "Read {read} is malformed: illegal base quality encountered; Cannot encode phred \
+                 score: {quality}"
+            ),
         }
     }
 }
@@ -349,9 +367,10 @@ impl<'a> BqsrReadTransformer<'a> {
         } else if arguments.quantization_levels > 0
             && arguments.quantization_levels != quantization_info.quantization_levels
         {
-            // The reference lets this failure propagate; the histogram always has 94 bins here, so
-            // only a level count of zero could fail, and that took the branch above.
-            let _ = quantization_info.quantize_quality_scores(arguments.quantization_levels);
+            // A report edited by hand can count fewer than none.
+            quantization_info
+                .quantize_quality_scores(arguments.quantization_levels)
+                .map_err(BqsrError::Quantizer)?;
         }
 
         let static_quantized_mapping = if arguments.static_quantization_quals.is_empty() {
@@ -381,6 +400,18 @@ impl<'a> BqsrReadTransformer<'a> {
         })
     }
 
+    /// The qualities of `read` as `--emit-original-quals` writes them.
+    fn fastq(&self, read: &BamRecord) -> Result<String, BqsrError> {
+        let encode = |&quality: &u8| match i32::from(quality) > MAX_SAM_QUAL_SCORE {
+            false => Ok(char::from(quality + 33)),
+            true => Err(BqsrError::IllegalQuality {
+                read: render_read(read, self.header),
+                quality,
+            }),
+        };
+        read.base_qualities.iter().map(encode).collect()
+    }
+
     /// `apply(read)`: the read with every usable base quality replaced.
     pub fn apply(&mut self, original: &BamRecord) -> Result<BamRecord, BqsrError> {
         self.apply_owned(original.clone())
@@ -399,11 +430,7 @@ impl<'a> BqsrReadTransformer<'a> {
         }
 
         if self.emit_original_quals && !has_tag(&read, b"OQ") {
-            let fastq: String = read
-                .base_qualities
-                .iter()
-                .map(|quality| (quality + 33) as char)
-                .collect();
+            let fastq = self.fastq(&read)?;
             set_tag(&mut read, b"OQ", &fastq);
         }
 
@@ -451,9 +478,10 @@ impl<'a> BqsrReadTransformer<'a> {
             }
             // Quantized, but not recalibrated: the table has nothing to recalibrate it with.
             for quality in recalibrated.iter_mut() {
+                let index = i32::from(*quality as i8);
                 *quality = match &self.static_quantized_mapping {
-                    Some(mapping) => mapping[*quality as usize],
-                    None => self.quantized_quals[*quality as usize],
+                    Some(mapping) => java_exception::at(mapping, index),
+                    None => java_exception::get(&self.quantized_quals, index),
                 };
             }
             set_base_qualities(&mut read, recalibrated);

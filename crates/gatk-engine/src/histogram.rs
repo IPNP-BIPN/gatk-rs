@@ -62,16 +62,48 @@ use std::collections::BTreeMap;
 const BIN_EPSILON: f64 = 0.01;
 
 /// What the reference raises as `GATKException`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistogramError {
     /// A bin index outside `int` range: "Histogram values are suspiciously extreme". Reachable
     /// from a value near the limits of a `double`, since the bin index is the value divided by the
     /// bin size.
-    ValueTooExtreme,
+    ValueTooExtreme(String),
     /// `add(value, count)` with a count below one.
     NonPositiveCount,
     /// `add(other)` where the two bin sizes differ.
     MismatchedBinSize,
+}
+
+/// How a refusal reads. All three are `GATKException`, which `Main` reports with status 3:
+///
+/// ```java
+/// throw new GATKException("Histogram values are suspiciously extreme.  Failed to add " + d + " to the Histogram.");
+/// throw new GATKException("Cannot add non-positive counts to Histogram.");
+/// throw new GATKException("Histogram bin sizes are mismatched -- cannot add bin size " + this.binSize + " to " + h.binSize);
+/// ```
+///
+/// The third is said without its two sizes here: every histogram of a tool is made with one size, so no
+/// command reaches it.
+impl HistogramError {
+    /// The refusal of `value`, which Java's string concatenation prints as `Double.toString` does:
+    /// `1.0E300`, where Rust's own formatting would write three hundred digits. The text is made at once
+    /// because the error is compared and cloned, which a `NaN` inside it would spoil.
+    fn too_extreme(value: f64) -> Self {
+        HistogramError::ValueTooExtreme(crate::tsv_table::java_double_to_string(value))
+    }
+
+    /// `getMessage()`, the two spaces after the full stop included.
+    pub fn message(&self) -> String {
+        match self {
+            HistogramError::ValueTooExtreme(value) => format!(
+                "Histogram values are suspiciously extreme.  Failed to add {value} to the Histogram."
+            ),
+            HistogramError::NonPositiveCount => {
+                "Cannot add non-positive counts to Histogram.".to_string()
+            }
+            HistogramError::MismatchedBinSize => "Histogram bin sizes are mismatched".to_string(),
+        }
+    }
 }
 
 /// `CompressedDataList<Integer>`: a map from value to count, iterated and printed in **sorted**
@@ -279,7 +311,7 @@ impl Histogram {
         }
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
-            return Err(HistogramError::ValueTooExtreme);
+            return Err(HistogramError::too_extreme(d));
         }
         self.data.add(key as i32);
         Ok(())
@@ -293,7 +325,7 @@ impl Histogram {
         }
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
-            return Err(HistogramError::ValueTooExtreme);
+            return Err(HistogramError::too_extreme(d));
         }
         self.data.add_count(key as i32, count);
         Ok(())
@@ -329,7 +361,7 @@ impl Histogram {
     pub fn get(&self, d: f64) -> Result<Option<i32>, HistogramError> {
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
-            return Err(HistogramError::ValueTooExtreme);
+            return Err(HistogramError::too_extreme(d));
         }
         // The map's `.get` yields a reference to the count or nothing; `.copied()` turns that
         // into the count itself or nothing.

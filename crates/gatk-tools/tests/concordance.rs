@@ -135,7 +135,9 @@ fn table(text: &str, run: &str) -> String {
             &eval.reference,
             &eval.alternates,
         )
-    }) {
+    })
+    .unwrap()
+    {
         // `getTruthIfPresentElseEval()`.
         let record = match step.truth {
             Some(index) => &truth[index],

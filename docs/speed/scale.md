@@ -147,8 +147,8 @@ so the next run says which of these are equal in content.
 x86-64; on arm64 not run, its input missing). VariantRecalibrator: 6 s against 26, 0.67 GiB
 against 1.07 (✅). Both stay on the backlog: the fixture ratios are against a warm JVM, and
 [known-costs.md](known-costs.md) puts 94 % of ModelSegments in `jmath::log::ln_dd`.
-FlowPairHMMAlignReadsToHaplotypes and HaplotypeBasedVariantRecaller are not steps at scale: they
-read flow-based reads, and no such run is pinned.
+FlowPairHMMAlignReadsToHaplotypes and HaplotypeBasedVariantRecaller read flow-based reads, which
+the `flow` group derives from NA12878's own (`tools/speed/scale_special.py`).
 
 ## The end-to-end pass, step by step
 

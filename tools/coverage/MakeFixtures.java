@@ -405,7 +405,7 @@ public class MakeFixtures {
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(order == SAMFileHeader.SortOrder.coordinate)
-                .makeBAMWriter(header, presorted, bam.toFile())) {
+                .makeBAMWriter(header, presorted, bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -471,7 +471,7 @@ public class MakeFixtures {
         records.sort(java.util.Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -504,7 +504,7 @@ public class MakeFixtures {
         };
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false,
-                             bam.toFile())) {
+                             bam)) {
             for (final Object[] read : reads) {
                 final String name = (String) read[0];
                 final SAMRecord record = new SAMRecord(header);
@@ -536,7 +536,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < 8; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -569,7 +569,7 @@ public class MakeFixtures {
         group.setPlatform("ILLUMINA");
         header.addReadGroup(group);
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             for (final String contig : contigs) {
                 for (int index = 0; index < perContig; index++) {
                     final SAMRecord record = new SAMRecord(header);
@@ -625,7 +625,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < 8; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -665,7 +665,7 @@ public class MakeFixtures {
         final String[] cigars = {"4M10N6M", "3M5N3M5N4M", "10M"};
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < cigars.length; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -705,7 +705,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < 8; index++) {
                 final boolean reverse = index >= 4;
                 final boolean converted = index % 4 >= 2;
@@ -762,7 +762,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             final String[] bases = {
                     "ACGTACGTAC", "ACGTACGTAG", "ACGTACGTAT", "ACGTACGTAA",
                     "CCGTACGTAC", "GCGTACGTAC", "TCGTACGTAC", "ACGTACGTCC",
@@ -866,7 +866,7 @@ public class MakeFixtures {
         final String matching = "ACGT".repeat(10);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (final String[] read : new String[][] {
                     {"n0", "rgn", matching},
                     {"n1", "rgn", matching},
@@ -988,7 +988,7 @@ public class MakeFixtures {
         records.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1057,7 +1057,7 @@ public class MakeFixtures {
             reader.forEach(records::add);
         }
         try (final SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeSAMWriter(header, true, dir.resolve(name + ".sam").toFile())) {
+                     new SAMFileWriterFactory().makeSAMWriter(header, true, dir.resolve(name + ".sam"))) {
             records.forEach(writer::addAlignment);
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
@@ -1211,7 +1211,7 @@ public class MakeFixtures {
         final Path bam = dir.resolve("mutect_tn.bam");
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             records.forEach(writer::addAlignment);
         }
         // The tumour sample alone, for the germline callers: HaplotypeCaller's reference-confidence
@@ -1221,7 +1221,7 @@ public class MakeFixtures {
         tumorHeader.setReadGroups(List.of(header.getReadGroup("rgT")));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(tumorHeader, true,
-                             dir.resolve("mutect_t.bam").toFile())) {
+                             dir.resolve("mutect_t.bam"))) {
             for (final SAMRecord record : records) {
                 if ("rgT".equals(record.getAttribute("RG"))) {
                     record.setHeader(tumorHeader);
@@ -1235,7 +1235,7 @@ public class MakeFixtures {
         platformHeader.getReadGroup("rgT").setPlatform("ILLUMINA");
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(platformHeader, true,
-                             dir.resolve("mutect_pl.bam").toFile())) {
+                             dir.resolve("mutect_pl.bam"))) {
             for (final SAMRecord record : records) {
                 if ("rgT".equals(record.getAttribute("RG"))) {
                     record.setHeader(platformHeader);
@@ -1357,7 +1357,7 @@ public class MakeFixtures {
         }
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             dir.resolve("dragstr.bam").toFile())) {
+                             dir.resolve("dragstr.bam"))) {
             records.forEach(writer::addAlignment);
         }
         new org.broadinstitute.hellbender.tools.dragstr.ComposeSTRTableFile().instanceMain(new String[] {
@@ -1403,7 +1403,7 @@ public class MakeFixtures {
             group.setFlowOrder("TGCATGCATGCA");
             header.setReadGroups(List.of(group));
             try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                    .makeBAMWriter(header, true, dir.resolve("flow_calls.bam").toFile())) {
+                    .makeBAMWriter(header, true, dir.resolve("flow_calls.bam"))) {
                 int n = 0;
                 for (final SAMRecord record : reader) {
                     record.setHeader(header);
@@ -1576,7 +1576,7 @@ public class MakeFixtures {
                 records.add(record);
             }
             try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                    .makeBAMWriter(header, true, dir.resolve("mutect_paired.bam").toFile())) {
+                    .makeBAMWriter(header, true, dir.resolve("mutect_paired.bam"))) {
                 for (int i = 0; i + 1 < records.size(); i += 2) {
                     final SAMRecord a = records.get(i);
                     final SAMRecord b = records.get(i + 1);
@@ -1665,7 +1665,7 @@ public class MakeFixtures {
         records.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             dir.resolve("flow.bam").toFile())) {
+                             dir.resolve("flow.bam"))) {
             records.forEach(writer::addAlignment);
         }
         // Haplotypes for FlowPairHMMAlignReadsToHaplotypes over the same stretch of chr1: the
@@ -1772,7 +1772,7 @@ public class MakeFixtures {
         records.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             dir.resolve("flow_snv.bam").toFile())) {
+                             dir.resolve("flow_snv.bam"))) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -1879,7 +1879,7 @@ public class MakeFixtures {
         records.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             dir.resolve("gt.bam").toFile())) {
+                             dir.resolve("gt.bam"))) {
             records.forEach(writer::addAlignment);
         }
         final StringBuilder prior = new StringBuilder();
@@ -2096,7 +2096,7 @@ public class MakeFixtures {
         }
         haps.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, dir.resolve("hbvr_haps.bam").toFile())) {
+                .makeBAMWriter(header, true, dir.resolve("hbvr_haps.bam"))) {
             haps.forEach(writer::addAlignment);
         }
 
@@ -2149,7 +2149,7 @@ public class MakeFixtures {
         }
         reads.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, dir.resolve("hbvr_reads.bam").toFile())) {
+                .makeBAMWriter(header, true, dir.resolve("hbvr_reads.bam"))) {
             reads.forEach(writer::addAlignment);
         }
 
@@ -2254,7 +2254,7 @@ public class MakeFixtures {
         records.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             dir.resolve("rna.bam").toFile())) {
+                             dir.resolve("rna.bam"))) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -2353,7 +2353,7 @@ public class MakeFixtures {
         }
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < 6; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -2403,7 +2403,7 @@ public class MakeFixtures {
         };
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < reads.length; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -2449,7 +2449,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < 6; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("OQ:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -2494,7 +2494,7 @@ public class MakeFixtures {
         final int[] starts = {200, 900, 1600, 50500, 51200};
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < starts.length; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:2:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -2565,7 +2565,7 @@ public class MakeFixtures {
         group.setPlatform("ILLUMINA");
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, bam.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, bam)) {
             // PAIR:1, the group that passes: two primaries and two secondaries.
             writer.addAlignment(mate(header, "PAIR:1", 100, 300, "10M", true, false, false));
             writer.addAlignment(mate(header, "PAIR:1", 500, 700, "10M", true, true, false));
@@ -2741,14 +2741,14 @@ public class MakeFixtures {
         records.add(secondary);
 
         try (final SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, dir.resolve("asm.bam").toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, dir.resolve("asm.bam"))) {
             records.forEach(writer::addAlignment);
         }
         final SAMFileHeader coordinate = header.clone();
         coordinate.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         // Indexed for AnalyzeSaturationMutagenesis --read-index; the index leaves the BAM's bytes alone.
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(coordinate, false, dir.resolve("asm_coord.bam").toFile())) {
+                .makeBAMWriter(coordinate, false, dir.resolve("asm_coord.bam"))) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -2849,7 +2849,7 @@ public class MakeFixtures {
         for (final String[] output : new String[][] {{"la.bam", "all"}, {"la2.bam", "plain"}}) {
             try (final SAMFileWriter writer = new SAMFileWriterFactory()
                     .setCreateIndex(true)
-                    .makeBAMWriter(header, false, dir.resolve(output[0]).toFile())) {
+                    .makeBAMWriter(header, false, dir.resolve(output[0]))) {
                 (output[1].equals("all") ? all : records).forEach(writer::addAlignment);
             }
         }
@@ -3012,7 +3012,7 @@ public class MakeFixtures {
             molecules[4] = fourth;
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(coordinate)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             int serial = 0;
             for (final String[] molecule : molecules) {
                 for (int i = 1; i < molecule.length; i++) {
@@ -3097,7 +3097,7 @@ public class MakeFixtures {
         records.sort(Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -3115,7 +3115,7 @@ public class MakeFixtures {
         group.setPlatform("ILLUMINA");
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, bam.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, bam)) {
             final String[] names = {"PAIR:1", "PAIR:2", "PAIR:3", "PAIR:4", "PAIR:5"};
             for (final String name : names) {
                 for (final boolean first : new boolean[] {true, false}) {
@@ -3161,7 +3161,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             for (int index = 0; index < 8; index++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("HWI:1:FC:1:1:" + (index + 1) + ":" + (index + 1));
@@ -3218,7 +3218,7 @@ public class MakeFixtures {
         records.sort(java.util.Comparator.comparingInt(SAMRecord::getAlignmentStart));
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true,
-                             bam.toFile())) {
+                             bam)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -3283,7 +3283,7 @@ public class MakeFixtures {
         Files.writeString(dir.resolve("reads.vcf"), vcf(), StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("regions.bed"), bed(), StandardCharsets.UTF_8);
         try (final OutputStream out =
-                     new BlockCompressedOutputStream(dir.resolve("reads.vcf.gz").toFile())) {
+                     new BlockCompressedOutputStream(dir.resolve("reads.vcf.gz").toString())) {
             out.write(vcf().getBytes(StandardCharsets.UTF_8));
         }
         // The tabix index of that block-compressed VCF, which is the only `.tbi` in the corpus and
@@ -3301,7 +3301,7 @@ public class MakeFixtures {
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                 .instanceMain(new String[] {"-I", dir.resolve("sites.vcf").toString()});
         try (final OutputStream out =
-                     new BlockCompressedOutputStream(dir.resolve("sites.vcf.gz").toFile())) {
+                     new BlockCompressedOutputStream(dir.resolve("sites.vcf.gz").toString())) {
             out.write(sites.getBytes(StandardCharsets.UTF_8));
         }
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()
@@ -4475,8 +4475,16 @@ public class MakeFixtures {
         // codec claims.
         Files.copy(dir.resolve("sv.counts.tsv"), dir.resolve("sv_idx.counts.tsv"),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        for (final String rd : new String[] {"depth", "depth2", "depth3"}) {
+            Files.copy(dir.resolve(rd + ".rd.txt"), dir.resolve(rd + "_idx.rd.txt"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        Files.writeString(dir.resolve("evidence_idx.list"),
+                "/work/fixtures/depth2_idx.rd.txt\n/work/fixtures/depth3_idx.rd.txt\n");
         for (final String walked : new String[] {"sv_calls.vcf", "sv_bad.vcf", "sv_cluster_input.vcf",
-                "sv_idx.counts.tsv"}) {
+                "sv_fragments.vcf", "sv_idx.counts.tsv", "sv_eval.vcf", "sv_truth.vcf", "rbc_truth.g.vcf", "rbc_eval.g.vcf",
+                "mc3.vcf", "m2.vcf", "annotation.gtf", "depth_idx.rd.txt", "depth2_idx.rd.txt",
+                "depth3_idx.rd.txt", "depth.sd.txt", "depth2.sd.txt", "funco_segments.seg"}) {
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", dir.resolve(walked).toString()});
         }
@@ -4590,7 +4598,7 @@ public class MakeFixtures {
     static void writeSvBam(final Path path, final SAMFileHeader header,
                            final List<SAMRecord> records, final boolean index) {
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(index);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, false, path.toFile())) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, false, path)) {
             records.forEach(writer::addAlignment);
         }
     }
@@ -5506,7 +5514,7 @@ public class MakeFixtures {
                 counter++;
             }
             try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                    .makeBAMWriter(own, true, dir.resolve((String) bam[0]).toFile())) {
+                    .makeBAMWriter(own, true, dir.resolve((String) bam[0]))) {
                 records.forEach(writer::addAlignment);
             }
         }
@@ -6121,7 +6129,10 @@ public class MakeFixtures {
      * end, and a depth-only deletion and duplication that only `--enable-cnv` groups into a CNV.
      * Every genotype carries `ECN`, which carrier counting requires. `sv_ploidy.tsv` gives both
      * samples a ploidy of two; `sv_ploidy_haploid.tsv` gives `s2` one on chr1, which only a sample
-     * `--fast-mode` dropped ever reads.
+     * `--fast-mode` dropped ever reads. `sv_fragments.vcf` is depth-only calls in pieces, for
+     * `DEFRAGMENT_CNV`: two deletions of one carrier that the default padding joins, a third of two
+     * carriers that a padding of the whole length reaches, and two duplications of one carrier with
+     * different genotypes, which never join.
      */
     static void svClusterFixtures(final Path dir) throws Exception {
         try (final htsjdk.samtools.reference.FastaReferenceWriter writer =
@@ -6164,6 +6175,13 @@ public class MakeFixtures {
                 + "chr2\t3010\tb2\tN\t<BND>\t.\tPASS\tSVTYPE=BND;CHR2=chr2;END2=60010;STRANDS=+-;ALGORITHMS=wham\tGT:ECN\t0/0:2\t0/1:2\n"
                 + "chr2\t9000\tc1\tN\t<DEL>\t.\tPASS\tEND=9500;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
                 + "chr2\t9020\tc2\tN\t<DUP>\t.\tPASS\tEND=9510;SVTYPE=DUP;ALGORITHMS=depth\tGT:ECN\t0/0:2\t0/1:2\n",
+                StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("sv_fragments.vcf"), header
+                + "chr1\t1000\tf1\tN\t<DEL>\t.\tPASS\tEND=3000;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
+                + "chr1\t3300\tf2\tN\t<DEL>\t.\tPASS\tEND=5300;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
+                + "chr1\t8000\tf3\tN\t<DEL>\t.\tPASS\tEND=9000;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/1:2\n"
+                + "chr2\t1000\tg1\tN\t<DUP>\t.\tPASS\tEND=3000;SVTYPE=DUP;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
+                + "chr2\t3100\tg2\tN\t<DUP>\t.\tPASS\tEND=5000;SVTYPE=DUP;ALGORITHMS=depth\tGT:ECN\t1/1:2\t0/0:2\n",
                 StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("sv_ploidy.tsv"),
                 "SAMPLE\tchr1\tchr2\ns1\t2\t2\ns2\t2\t2\n", StandardCharsets.UTF_8);
@@ -6311,21 +6329,39 @@ public class MakeFixtures {
     /**
      * What `FilterAlignmentArtifacts` reads: a reference with its BWA-MEM image, reads, and calls.
      *
-     * `faa_ref.fasta` is two random contigs, and `faa.img` is the reference's own
-     * `BwaMemIndexImageCreator` over it. `faa.bam` (sample `tumor`) and `faa2.bam` (sample
-     * `normal`) tile both contigs with reads that copy the reference base for base, all `M`, so
-     * that NO read supports any call: the tool's realignment (the Mutect2 assembler, the PairHMM
-     * and BWA-MEM over the unitigs) then has nothing to realign, and what a row measures is the
-     * walker around it: which calls are read, which are skipped as filtered, and what the output
-     * carries. `faa.vcf` and `faa2.vcf` hold SNPs, insertions, deletions and a two-allele SNP,
-     * some of them `LowQual`, on both contigs, indexed for `-L`.
+     * `faa_ref.fasta` is two random contigs with four stretches of the first repeated: as it is on
+     * the same contig, and on the other with a base in forty changed, with a base in seventeen
+     * changed (closer than a seed of 19), and reversed with a base in thirty changed. `faa.img` is
+     * the reference's own `BwaMemIndexImageCreator` over it. `faa.vcf` and `faa2.vcf` hold SNPs,
+     * MNPs, insertions, deletions, two-allele SNPs, a `<DEL>` and a `*`, some of them `LowQual`, on
+     * both contigs, indexed for `-L`. `faa.bam` (sample `tumor`) and `faa2.bam` (sample `normal`)
+     * tile both contigs with reads that copy the reference, and add for most calls of both files a
+     * few pairs that carry an alternate, whose pileups the tool realigns. Among those pairs are
+     * soft and hard clips, tails of base quality 2, fragments shorter than a read, a base no read
+     * calls, and, over the copy with a base in forty changed, reads of the original.
      */
     static void filterAlignmentArtifactsFixtures(final Path dir) throws Exception {
         final java.util.Random random = new java.util.Random(31415L);
         final String bases = "ACGT";
         final String[] names = {"chr1", "chr2"};
         final int[] lengths = {6000, 3000};
-        final String[] sequences = new String[2];
+        final StringBuilder[] sequences = {new StringBuilder(), new StringBuilder()};
+        for (int c = 0; c < 2; c++) {
+            for (int i = 0; i < lengths[c]; i++) {
+                sequences[c].append(bases.charAt(random.nextInt(4)));
+            }
+        }
+        sequences[0].replace(5000, 5400, sequences[0].substring(3000, 3400));
+        // No copy on the other contig is exact: of two alignments of one score the reference takes
+        // either first, and answers differently when they are on two contigs.
+        for (final int[] copy : new int[][] {{4000, 600, 30}, {2300, 1200, 17}, {1500, 2000, 40}}) {
+            final String original = sequences[0].substring(copy[0], copy[0] + 400);
+            sequences[1].replace(copy[1], copy[1] + 400, copy[1] == 600
+                    ? htsjdk.samtools.util.SequenceUtil.reverseComplement(original) : original);
+            for (int i = copy[1] + 8; i < copy[1] + 400; i += copy[2]) {
+                sequences[1].setCharAt(i, bases.charAt((bases.indexOf(sequences[1].charAt(i)) + 1) % 4));
+            }
+        }
         try (final htsjdk.samtools.reference.FastaReferenceWriter reference =
                      new htsjdk.samtools.reference.FastaReferenceWriterBuilder()
                              .setFastaFile(dir.resolve("faa_ref.fasta"))
@@ -6333,93 +6369,168 @@ public class MakeFixtures {
                              .setMakeDictOutput(true)
                              .build()) {
             for (int c = 0; c < 2; c++) {
-                final StringBuilder sequence = new StringBuilder();
-                for (int i = 0; i < lengths[c]; i++) {
-                    sequence.append(bases.charAt(random.nextInt(4)));
-                }
-                sequences[c] = sequence.toString();
-                reference.startSequence(names[c]).appendBases(sequences[c]);
+                reference.startSequence(names[c]).appendBases(sequences[c].toString());
             }
         }
         new org.broadinstitute.hellbender.tools.BwaMemIndexImageCreator().instanceMain(new String[] {
                 "-I", dir.resolve("faa_ref.fasta").toString(), "-O", dir.resolve("faa.img").toString()});
-
-        for (final String[] bam : new String[][] {{"faa.bam", "tumor", "37"}, {"faa2.bam", "normal", "53"}}) {
-            final SAMFileHeader header = new SAMFileHeader();
-            final SAMSequenceDictionary dictionary = new SAMSequenceDictionary();
-            for (int c = 0; c < 2; c++) {
-                dictionary.addSequence(new SAMSequenceRecord(names[c], lengths[c]));
-            }
-            header.setSequenceDictionary(dictionary);
-            header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
-            final SAMReadGroupRecord group = new SAMReadGroupRecord("rg_" + bam[1]);
-            group.setSample(bam[1]);
-            group.setLibrary("lib_" + bam[1]);
-            group.setPlatform("ILLUMINA");
-            header.addReadGroup(group);
-            final int step = Integer.parseInt(bam[2]);
-            try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                    .makeBAMWriter(header, true, dir.resolve(bam[0]).toFile())) {
-                int n = 0;
-                for (int c = 0; c < 2; c++) {
-                    for (int start = 1; start + 100 <= lengths[c]; start += step) {
-                        final SAMRecord record = new SAMRecord(header);
-                        record.setReadName(bam[1] + ":" + (n++));
-                        record.setReferenceName(names[c]);
-                        record.setAlignmentStart(start);
-                        record.setCigarString("100M");
-                        record.setMappingQuality(60);
-                        record.setReadString(sequences[c].substring(start - 1, start + 99));
-                        record.setBaseQualityString("I".repeat(100));
-                        record.setAttribute("RG", "rg_" + bam[1]);
-                        writer.addAlignment(record);
-                    }
-                }
-            }
-        }
 
         final String header = "##fileformat=VCFv4.2\n"
                 + "##FILTER=<ID=LowQual,Description=\"Low quality\">\n"
                 + "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
                 + "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">\n"
                 + "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n"
+                + "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n"
+                + "##ALT=<ID=DEL,Description=\"Deletion\">\n"
                 + "##contig=<ID=chr1,length=6000>\n##contig=<ID=chr2,length=3000>\n"
                 + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ttumor\n";
+        final List<Object[]> carried = new ArrayList<>();
         for (final String[] calls : new String[][] {{"faa.vcf", "1"}, {"faa2.vcf", "2"}}) {
             final java.util.Random draw = new java.util.Random(Long.parseLong(calls[1]) * 7919L);
             final StringBuilder text = new StringBuilder(header);
             for (int c = 0; c < 2; c++) {
-                for (int position = 250 + 37 * Integer.parseInt(calls[1]); position < lengths[c] - 250;
-                     position += 180 + draw.nextInt(160)) {
-                    final char ref = sequences[c].charAt(position - 1);
-                    final char next = sequences[c].charAt(position);
-                    final char alt = bases.charAt((bases.indexOf(ref) + 1 + draw.nextInt(3)) % 4);
+                // A window past the contig's end would stop the reference.
+                for (int position = 250 + 37 * Integer.parseInt(calls[1]); position < lengths[c] - 300;
+                     position += 60 + draw.nextInt(240)) {
+                    final String ref = sequences[c].substring(position - 1, position);
+                    final int shift = 1 + draw.nextInt(3);
+                    final int length = 1 + draw.nextInt(9);
                     final double kind = draw.nextDouble();
-                    String refAllele = String.valueOf(ref);
-                    String altAllele;
-                    if (kind < 0.6) {
-                        altAllele = String.valueOf(alt);
-                    } else if (kind < 0.75) {
-                        altAllele = ref + String.valueOf(alt);
-                    } else if (kind < 0.9) {
-                        refAllele = ref + String.valueOf(next);
-                        altAllele = String.valueOf(ref);
-                    } else {
-                        altAllele = alt + "," + bases.charAt((bases.indexOf(alt) + 1) % 4 == bases.indexOf(ref)
-                                ? (bases.indexOf(alt) + 2) % 4 : (bases.indexOf(alt) + 1) % 4);
+                    String refAllele = ref;
+                    String altAllele = "" + bases.charAt((bases.indexOf(ref) + shift) % 4);
+                    String end = "";
+                    if (kind < 0.2) {
+                        altAllele = ref + altAllele.repeat(length);
+                    } else if (kind < 0.4) {
+                        refAllele = sequences[c].substring(position - 1, position + length);
+                        altAllele = ref;
+                    } else if (kind < 0.5) {
+                        altAllele += "," + bases.charAt((bases.indexOf(ref) + shift % 3 + 1) % 4);
+                    } else if (kind < 0.55) {
+                        altAllele += ",*";
+                    } else if (kind < 0.6) {
+                        altAllele = "<DEL>";
+                        end = ";END=" + (position + length);
+                    } else if (kind < 0.65) {
+                        refAllele = sequences[c].substring(position - 1, position + 1);
+                        altAllele += altAllele;
                     }
                     final String filter = draw.nextDouble() < 0.2 ? "LowQual" : "PASS";
-                    final String genotype = altAllele.contains(",") ? "1/2" : "0/1";
-                    final String depths = altAllele.contains(",") ? "10,5,4" : "12,7";
+                    final boolean two = altAllele.contains(",");
                     text.append(String.join("\t", names[c], Integer.toString(position), ".", refAllele,
                             altAllele, Integer.toString(40 + draw.nextInt(400)), filter,
-                            "DP=" + (20 + draw.nextInt(40)), "GT:AD", genotype + ":" + depths)).append('\n');
+                            "DP=" + (20 + draw.nextInt(40)) + end, "GT:AD",
+                            two ? "1/2:10,5,4" : "0/1:12,7")).append('\n');
+                    // The deletion a <DEL> stands for is what its reads carry.
+                    carried.add(end.isEmpty()
+                            ? new Object[] {c, position, refAllele.length(), altAllele.split(",")[0]}
+                            : new Object[] {c, position, 1 + length, ref});
                 }
             }
             Files.writeString(dir.resolve(calls[0]), text.toString(), StandardCharsets.UTF_8);
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", dir.resolve(calls[0]).toString()});
         }
+
+        for (final String[] bam : new String[][] {{"faa.bam", "tumor", "37"}, {"faa2.bam", "normal", "53"}}) {
+            final SAMFileHeader samHeader = new SAMFileHeader();
+            final SAMSequenceDictionary dictionary = new SAMSequenceDictionary();
+            for (int c = 0; c < 2; c++) {
+                dictionary.addSequence(new SAMSequenceRecord(names[c], lengths[c]));
+            }
+            samHeader.setSequenceDictionary(dictionary);
+            samHeader.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+            final SAMReadGroupRecord group = new SAMReadGroupRecord("rg_" + bam[1]);
+            group.setSample(bam[1]);
+            group.setLibrary("lib_" + bam[1]);
+            group.setPlatform("ILLUMINA");
+            samHeader.addReadGroup(group);
+            final int step = Integer.parseInt(bam[2]);
+            final java.util.Random draw = new java.util.Random(step);
+            try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
+                    .makeBAMWriter(samHeader, false, dir.resolve(bam[0]))) {
+                int n = 0;
+                for (int c = 0; c < 2; c++) {
+                    for (int start = 1; start + 100 <= lengths[c]; start += step) {
+                        writer.addAlignment(faaRead(samHeader, bam[1] + ":" + (n++), names[c], start, "100M",
+                                sequences[c].substring(start - 1, start + 99)));
+                    }
+                }
+                for (final Object[] call : carried) {
+                    final int c = (Integer) call[0];
+                    final int position = (Integer) call[1];
+                    final int replaced = (Integer) call[2];
+                    final String allele = (String) call[3];
+                    // Over the copy with a base in forty changed, the original's bases.
+                    final String source = c == 1 && position > 2100 && position < 2300
+                            ? sequences[1].substring(0, 2000) + sequences[0].substring(1500, 1900)
+                                    + sequences[1].substring(2400)
+                            : sequences[c].toString();
+                    final String carrier = source.substring(0, position - 1) + allele
+                            + source.substring(position - 1 + replaced);
+                    final int change = allele.length() - replaced;
+                    final boolean uncalled = draw.nextInt(8) == 0;
+                    for (int pair = draw.nextInt(4) == 0 ? 0 : 1 + draw.nextInt(6); pair > 0; pair--) {
+                        final int before = 15 + draw.nextInt(70);
+                        final int start = position - before;
+                        final StringBuilder read = new StringBuilder(carrier.substring(start - 1, start + 99));
+                        if (uncalled) {
+                            read.setCharAt(before + 12, 'N');
+                        }
+                        final int last = 99 - before;
+                        String cigar = change == 0 ? "100M" : (before + 1) + "M" + (change > 0
+                                ? change + "I" + (last - change) + "M" : -change + "D" + last + "M");
+                        int aligned = start;
+                        final int clip = draw.nextInt(6);
+                        if (clip == 0 && last > 20) {
+                            cigar = (before + 1) + "M" + last + "S";
+                        } else if (clip == 1 && change == 0 && before > 12) {
+                            aligned += 10;
+                            cigar = "5H10S90M";
+                        }
+                        final SAMRecord first = faaRead(samHeader, bam[1] + ":" + n, names[c], aligned,
+                                cigar, read.toString());
+                        final int mateStart = Math.min(lengths[c] - 150,
+                                start + new int[] {-30, 60, 300, 800}[draw.nextInt(4)]);
+                        final SAMRecord second = faaRead(samHeader, bam[1] + ":" + (n++), names[c], mateStart,
+                                "100M", sequences[c].substring(mateStart - 1, mateStart + 99));
+                        second.setReadNegativeStrandFlag(true);
+                        final boolean swapped = draw.nextBoolean();
+                        (swapped ? second : first).setFirstOfPairFlag(true);
+                        (swapped ? first : second).setSecondOfPairFlag(true);
+                        for (final SAMRecord[] mates : new SAMRecord[][] {{first, second}, {second, first}}) {
+                            mates[0].setReadPairedFlag(true);
+                            mates[0].setProperPairFlag(true);
+                            mates[0].setMateReferenceName(names[c]);
+                            mates[0].setMateAlignmentStart(mates[1].getAlignmentStart());
+                            mates[0].setMateNegativeStrandFlag(mates[1].getReadNegativeStrandFlag());
+                        }
+                        first.setInferredInsertSize(mateStart + 100 - start);
+                        second.setInferredInsertSize(start - mateStart - 100);
+                        if (draw.nextInt(5) == 0) {
+                            first.setBaseQualityString("I".repeat(88) + "#".repeat(12));
+                        }
+                        writer.addAlignment(first);
+                        writer.addAlignment(second);
+                    }
+                }
+            }
+        }
+    }
+
+    /** A read of {@link #filterAlignmentArtifactsFixtures}, its mapping quality 60 and its bases Q40. */
+    private static SAMRecord faaRead(final SAMFileHeader header, final String name, final String contig,
+                                     final int start, final String cigar, final String bases) {
+        final SAMRecord record = new SAMRecord(header);
+        record.setReadName(name);
+        record.setReferenceName(contig);
+        record.setAlignmentStart(start);
+        record.setCigarString(cigar);
+        record.setMappingQuality(60);
+        record.setReadString(bases);
+        record.setBaseQualityString("I".repeat(bases.length()));
+        record.setAttribute("RG", header.getReadGroups().get(0).getId());
+        return record;
     }
 
     /**
@@ -7238,7 +7349,7 @@ public class MakeFixtures {
         header.addReadGroup(group);
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, dir.resolve("sv_quality_missing.bam").toFile())) {
+                .makeBAMWriter(header, true, dir.resolve("sv_quality_missing.bam"))) {
             for (int at = 0; at < 2; at++) {
                 final htsjdk.samtools.SAMRecord read = new htsjdk.samtools.SAMRecord(header);
                 read.setReadName("read" + at);
@@ -7359,7 +7470,7 @@ public class MakeFixtures {
         }
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         final java.util.Random random = new java.util.Random(seed);
-        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam.toFile())) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam)) {
             final java.util.List<htsjdk.samtools.SAMRecord> reads = new java.util.ArrayList<>();
             for (final Object[] contig : contigs) {
                 for (int at = 1; at < contig.length; at += 5) {
@@ -7566,7 +7677,7 @@ public class MakeFixtures {
                 record.setMateAlignmentStart(record.getAlignmentStart());
             }
         }
-        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam.toFile())) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, false, bam)) {
             reads.forEach(writer::addAlignment);
         }
     }
@@ -7621,7 +7732,7 @@ public class MakeFixtures {
             return record;
         };
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(paired, true, dir.resolve("pathseq_score_paired.bam").toFile())) {
+                .makeBAMWriter(paired, true, dir.resolve("pathseq_score_paired.bam"))) {
             for (final Object[] pair : pairs) {
                 final SAMRecord first = make.apply(new Object[] {paired, pair[0], 0x1 | 0x40 | (pair[3] == null ? 0x8 : 0), pair[1], pair[2]});
                 final SAMRecord second = make.apply(new Object[] {paired, pair[0], 0x1 | 0x80, pair[3], pair[4]});
@@ -7634,7 +7745,7 @@ public class MakeFixtures {
             }
         }
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(lone, true, dir.resolve("pathseq_score_unpaired.bam").toFile())) {
+                .makeBAMWriter(lone, true, dir.resolve("pathseq_score_unpaired.bam"))) {
             writer.addAlignment(make.apply(new Object[] {lone, "u0", 0, "taxid|562|", 0}));
             final SAMRecord withSa = make.apply(new Object[] {lone, "u1", 0, virus, 1});
             withSa.setAttribute("SA", "taxid|562|,30,+,70M,60,2;");
@@ -7705,13 +7816,13 @@ public class MakeFixtures {
         reads.add(tails);
         reads.add(read.apply("second", 0x4 | 0x100).apply(bases.apply(80)));
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header, true, dir.resolve("pathseq_filter.bam").toFile())) {
+                .makeBAMWriter(header, true, dir.resolve("pathseq_filter.bam"))) {
             reads.forEach(writer::addAlignment);
         }
         final SAMFileHeader aligned = header.clone();
         aligned.addSequence(new htsjdk.samtools.SAMSequenceRecord("chr1", 100000));
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(aligned, true, dir.resolve("pathseq_filter_aligned.bam").toFile())) {
+                .makeBAMWriter(aligned, true, dir.resolve("pathseq_filter_aligned.bam"))) {
             int at = 100;
             for (final int nm : new int[] {5, 20, 40, -1}) {
                 for (final int flags : new int[] {0, 0x10}) {
@@ -7861,14 +7972,30 @@ public class MakeFixtures {
                             path, new htsjdk.variant.vcf.VCFCodec(),
                             htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
                     .write(Paths.get(path + ".idx"));
+            // --bypass-feature-reader takes block-compressed inputs with an index only.
+            try (final OutputStream out = new BlockCompressedOutputStream(path + ".gz")) {
+                Files.copy(path, out);
+            }
+            new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                    .instanceMain(new String[] {"-I", path + ".gz"});
         }
-        // GenomicsDBImport --sample-name-map: the two samples as their headers name them, and B
-        // imported as C, which a map may do and --validate-sample-name-map only warns about.
-        // Container paths, as the depth lists elsewhere.
+        // --genomicsdb-update-workspace-path: a workspace of a third sample, W, to add the others to.
+        final Path w = dir.resolve("gdb_w.g.vcf");
+        Files.writeString(w, Files.readString(a).replace("\tFORMAT\tA\n", "\tFORMAT\tW\n"), StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile().instanceMain(new String[] {"-I", w.toString()});
+        new org.broadinstitute.hellbender.Main().instanceMain(new String[] {"GenomicsDBImport", "-V", w.toString(),
+                "-L", "chr1:1-500", "-L", "chr2", "--overwrite-existing-genomicsdb-workspace", "true",
+                "--genomicsdb-workspace-path", dir.resolve("gdb_ws").toString()});
+        // GenomicsDBImport --sample-name-map: the two samples as their headers name them, B
+        // imported as C, which a map may do and --validate-sample-name-map only warns about, and the
+        // block-compressed copies --bypass-feature-reader and --avoid-nio read. Container paths, as
+        // the depth lists elsewhere.
         Files.writeString(dir.resolve("gdb.sample_map"),
                 "A\t/work/fixtures/gdb_a.g.vcf\nB\t/work/fixtures/gdb_b.g.vcf\n", StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("gdb_renamed.sample_map"),
                 "A\t/work/fixtures/gdb_a.g.vcf\nC\t/work/fixtures/gdb_b.g.vcf\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("gdb_gz.sample_map"),
+                "A\t/work/fixtures/gdb_a.g.vcf.gz\nB\t/work/fixtures/gdb_b.g.vcf.gz\n", StandardCharsets.UTF_8);
         // RevertSamSpark --output-map: reads.bam's group rg1 and reads2.bam's rg2, each to its own
         // BAM under the writable /work/out, since the fixtures mount is read-only.
         Files.writeString(dir.resolve("revert_map.tsv"),
@@ -8315,9 +8442,9 @@ public class MakeFixtures {
         gtf.add("");
         final Path gtfPath = source.resolve("gencode.gtf");
         Files.writeString(gtfPath, String.join("\n", gtf), StandardCharsets.UTF_8);
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(gtfPath.toFile(),
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(gtfPath,
                 new org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfCodec())
-                .writeBasedOnFeatureFile(gtfPath.toFile());
+                .writeBasedOnFeaturePath(gtfPath);
 
         // The transcripts as GENCODE writes them: every exon joined in transcription order, named
         // by a header whose fields are separated by `|` and give the UTRs and the CDS.
@@ -9136,13 +9263,13 @@ public class MakeFixtures {
                          boolean index) {
         SAMFileWriterFactory factory = new SAMFileWriterFactory().setUseAsyncIo(false);
         factory.setCreateIndex(index);
-        try (SAMFileWriter w = factory.makeBAMWriter(header, true, f)) {
+        try (SAMFileWriter w = factory.makeBAMWriter(header, true, f.toPath())) {
             for (SAMRecord r : records) w.addAlignment(r);
         }
     }
 
     static void writeSam(File f, SAMFileHeader header, java.util.List<SAMRecord> records) {
-        try (SAMFileWriter w = new SAMFileWriterFactory().makeSAMWriter(header, true, f)) {
+        try (SAMFileWriter w = new SAMFileWriterFactory().makeSAMWriter(header, true, f.toPath())) {
             for (SAMRecord r : records) w.addAlignment(r);
         }
     }
@@ -9198,7 +9325,7 @@ public class MakeFixtures {
 
         try (htsjdk.variant.variantcontext.writer.VariantContextWriter writer =
                      new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
-                             .setOutputFile(f)
+                             .setOutputPath(f.toPath())
                              .setReferenceDictionary(dict)
                              .setOptions(java.util.EnumSet.of(
                                      htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY))
@@ -9291,7 +9418,7 @@ public class MakeFixtures {
 
         try (htsjdk.variant.variantcontext.writer.VariantContextWriter writer =
                      new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
-                             .setOutputFile(f)
+                             .setOutputPath(f.toPath())
                              .setReferenceDictionary(dict)
                              .setOption(htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY)
                              .build()) {
@@ -9559,7 +9686,7 @@ public class MakeFixtures {
                          new htsjdk.variant.vcf.VCFFileReader(new File(dir, name + ".vcf"), false);
                  htsjdk.variant.variantcontext.writer.VariantContextWriter out =
                          new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
-                                 .setOutputFile(new File(dir, name + ".vcf.gz"))
+                                 .setOutputPath(new File(dir, name + ".vcf.gz").toPath())
                                  .setReferenceDictionary(in.getFileHeader().getSequenceDictionary())
                                  .setOption(htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY)
                                  .build()) {

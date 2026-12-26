@@ -12,6 +12,7 @@
 //! Every haplotype is realigned to the reference haplotype, and haplotypes that became identical
 //! are merged, their likelihoods the best of the group's, the reference's group under it.
 
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
@@ -102,9 +103,8 @@ impl HaplotypeCollapsing {
                         &self.parameters,
                         SwOverhangStrategy::Indel,
                     )
-                    .map_err(|e| format!("{e:?}"))?;
-                h.set_cigar(&alignment.cigar)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(|e| e.exception())?;
+                h.set_cigar(&alignment.cigar).map_err(|e| e.exception())?;
                 h.set_alignment_start_hap_wrt_ref(alignment.alignment_offset + start);
             }
         }
@@ -134,7 +134,7 @@ impl HaplotypeCollapsing {
             forward
         };
         let mut aligned =
-            Haplotype::new(&chosen.bases, h.is_reference()).map_err(|e| format!("{e:?}"))?;
+            Haplotype::new(&chosen.bases, h.is_reference()).map_err(|e| e.exception())?;
         aligned.set_score(h.score());
         aligned.set_genome_location(location);
         if let Some(map) = h.event_map() {
@@ -181,7 +181,7 @@ impl HaplotypeCollapsing {
                 &self.parameters,
                 SwOverhangStrategy::Indel,
             )
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| e.exception())?;
         let threshold = self.hmer_size_threshold;
         let deleted: u32 = alignment
             .cigar

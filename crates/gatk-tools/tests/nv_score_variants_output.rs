@@ -14,6 +14,40 @@ fn file_lines(path: &str) -> Option<Vec<String>> {
     Some(lines)
 }
 
+/// The dump's `binary_lines`.
+fn binary_lines(path: &str) -> Option<Vec<String>> {
+    let hex = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let compressed = std::fs::read(path).ok()?;
+    let mut data = Vec::new();
+    let mut reader = flate2::read::MultiGzDecoder::new(&compressed[..]);
+    std::io::Read::read_to_end(&mut reader, &mut data).unwrap();
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    if !data.starts_with(b"BCF") {
+        let text = String::from_utf8(data).unwrap();
+        return Some(text.lines().map(str::to_string).collect());
+    }
+    let mut at = 9 + word(5);
+    let header = String::from_utf8(data[9..at].to_vec()).unwrap();
+    let mut lines = vec![hex(&data[..9])];
+    lines.extend(
+        header
+            .replace('\0', "<nul>")
+            .split('\n')
+            .map(str::to_string),
+    );
+    while at < data.len() {
+        let end = at + 8 + word(at) + word(at + 4);
+        lines.push(hex(&data[at..end]));
+        at = end;
+    }
+    Some(lines)
+}
+
 #[test]
 fn scores_and_vcfs_against_the_reference() {
     let Ok(request) = std::env::var("NVSCORE_OUTPUT") else {
@@ -44,12 +78,15 @@ fn scores_and_vcfs_against_the_reference() {
     let mut failed = 0;
     let mut score_rows = 0;
     for ((name, tag), kinds) in &reference {
-        let output = format!("{directory}/{name}.{tag}.vcf");
+        // The model, then the two files' forms unless both are VCF.
+        let mut words = tag.split(' ');
+        let read_tensor = words.next() == Some("2d");
+        let (read, written) = (words.next().unwrap_or("vcf"), words.next().unwrap_or("vcf"));
+        let output = format!("{directory}/{name}.{}.{written}", tag.replace(' ', "."));
         let scores = format!("{directory}/{name}.{tag}.tmp");
-        let read_tensor = tag == "2d";
         let result = run(&Arguments {
             output: output.clone(),
-            variant: format!("{fixture}/{name}.vcf"),
+            variant: format!("{fixture}/{name}.{read}"),
             reference: format!("{fixture}/reference.fasta"),
             input: read_tensor.then(|| format!("{fixture}/reads.bam")),
             read_tensor,
@@ -64,7 +101,15 @@ fn scores_and_vcfs_against_the_reference() {
                 println!("{name} {tag}: stopped: {why}");
                 "1".to_string()
             }
-            Err(Stop::Limitation(why)) => panic!("{name} {tag}: {why}"),
+            Err(Stop::Crash(why)) => {
+                println!("{name} {tag}: crashed: {why}");
+                "139".to_string()
+            }
+            Err(Stop::Limitation(why)) => {
+                failed += 1;
+                println!("{name} {tag}: {why}");
+                continue;
+            }
         };
         let mut compare = |kind: &str, mine: Vec<String>| {
             let want = kinds.get(kind).cloned().unwrap_or_default();
@@ -92,7 +137,12 @@ fn scores_and_vcfs_against_the_reference() {
             score_rows += mine_scores.len();
         }
         compare("scores", mine_scores);
-        compare("vcf", file_lines(&output).unwrap_or_else(absent));
+        let lines = if written == "vcf" {
+            file_lines
+        } else {
+            binary_lines
+        };
+        compare("vcf", lines(&output).unwrap_or_else(absent));
     }
     println!(
         "{} cases, {score_rows} score rows, {failed} differing parts",

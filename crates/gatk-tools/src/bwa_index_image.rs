@@ -123,6 +123,19 @@ pub enum BuildError {
     Unreadable(std::io::ErrorKind),
 }
 
+impl BuildError {
+    /// What BWA prints before it exits, or what the system says of the FASTA.
+    pub fn message(&self) -> String {
+        match self {
+            BuildError::AmbiguousBaseIsWhiteSpace => {
+                "[bns_restore_core] Parse error reading the .amb file: an ambiguous base is white space"
+                    .to_string()
+            }
+            BuildError::Unreadable(kind) => kind.to_string(),
+        }
+    }
+}
+
 impl From<std::io::Error> for BuildError {
     fn from(error: std::io::Error) -> Self {
         BuildError::Unreadable(error.kind())

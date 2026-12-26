@@ -82,6 +82,10 @@ pessimistic and the ratios a floor.
 "Same bytes" is the output VCF and the scores file of each mode, compared with `cmp` between the two
 paths. The kernel stays: it beats the CPU path spread over every core in both modes.
 
+That was the CPU path of the time. The table is older than the lighter sums of
+`nv_score_variants/kernels.rs`, which take about a tenth of the instructions for the same bits.
+Whether the device still pays has to be measured again.
+
 ## 2. The read filters and the pileup floor: not built, because they cannot pay
 
 A filter is a handful of loads and compares on fields of a decoded `BamRecord`. To run it on the

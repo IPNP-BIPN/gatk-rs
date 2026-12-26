@@ -131,7 +131,7 @@ public class BaseRecalibratorDump {
     static void buildFixture(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // Kept: plain matches and mismatches.
             writer.addAlignment(read(header, "match", 1, "10M", "ACGTACGTAC", 0, 60));
             writer.addAlignment(read(header, "mismatch", 1, "10M", "ACGTTCGTAC", 0, 60));

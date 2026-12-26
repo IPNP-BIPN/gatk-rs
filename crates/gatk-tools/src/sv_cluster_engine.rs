@@ -22,12 +22,17 @@
 //! the same number of copies. `BinnedCNVLinkage` pads by whole bins of the model's intervals
 //! instead, and lets any item on the contig join, since its bound is the contig's length.
 
+use std::cell::Cell;
+use std::collections::VecDeque;
+
 use gatk_engine::java_hash::{JavaHashCode, JavaHashMap};
+use gatk_engine::variant_getters::genotype_int;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::AttributeError;
 use htsjdk_vcf::variant::Genotype;
 
 use crate::sv_cluster::{CallRecord, Linkage};
-use crate::sv_collapser::{genotype_int, is_carrier, Member};
+use crate::sv_collapser::{is_carrier, Member};
 use crate::sv_stratify::SvType;
 
 /// A refusal raised inside an engine or a linkage, as the Java class and message.
@@ -49,6 +54,15 @@ impl EngineError {
         EngineError {
             class: "java.lang.IllegalArgumentException",
             message,
+        }
+    }
+}
+
+impl From<AttributeError> for EngineError {
+    fn from(error: AttributeError) -> EngineError {
+        EngineError {
+            class: error.class(),
+            message: error.message(),
         }
     }
 }
@@ -107,9 +121,13 @@ fn hash_set_order(items: &[i32]) -> Vec<i32> {
 /// One entry of `idToItemMap`: the item while a cluster still holds it, its linkage key, its own
 /// `getMaxClusterableStartingPosition`, and how many open clusters hold it.
 struct Item<K> {
-    held: Option<(Member, K)>,
+    held: Option<Box<(Member, K)>>,
     max_clusterable_start: i32,
     clusters: u32,
+    /// The call of [`Engine::cluster`] that last tested the item (`distinct`) and the one that
+    /// found it linked, so that neither is a list search.
+    tested: Cell<u32>,
+    linked: Cell<u32>,
 }
 
 /// `SVClusterEngine`, one item at a time. What leaves it is each closed cluster's members, in the
@@ -121,14 +139,12 @@ pub struct Engine<L: EngineLinkage> {
     clustering: ClusteringType,
     pub linkage: L,
     clusters: JavaHashMap<i32, Cluster>,
-    items: Vec<Item<L::Key>>,
+    /// The items from id `first_item` on: the ones before it have all left the engine.
+    items: VecDeque<Item<L::Key>>,
+    first_item: i32,
     current_contig: Option<String>,
     last_start: i32,
     next_cluster: i32,
-    /// Per item id, the call of [`Self::cluster`] that last tested it (`distinct`) and the one that
-    /// found it linked, so that neither is a list search.
-    tested: Vec<u32>,
-    linked: Vec<u32>,
     round: u32,
 }
 
@@ -138,12 +154,11 @@ impl<L: EngineLinkage> Engine<L> {
             clustering,
             linkage,
             clusters: JavaHashMap::new(),
-            items: Vec::new(),
+            items: VecDeque::new(),
+            first_item: 0,
             current_contig: None,
             last_start: 0,
             next_cluster: 0,
-            tested: Vec::new(),
-            linked: Vec::new(),
             round: 0,
         }
     }
@@ -171,6 +186,7 @@ impl<L: EngineLinkage> Engine<L> {
         let ids: Vec<i32> = self.clusters.keys().copied().collect();
         let result = ids.into_iter().map(|id| self.process(id)).collect();
         self.items.clear();
+        self.first_item = 0;
         self.next_cluster = 0;
         result
     }
@@ -184,20 +200,32 @@ impl<L: EngineLinkage> Engine<L> {
         self.last_start = item.call.position_a;
         let key = self.linkage.key(&item);
         let max_clusterable_start = self.linkage.max_clusterable_start(&item, &key)?;
-        self.items.push(Item {
-            held: Some((item, key)),
+        self.items.push_back(Item {
+            held: Some(Box::new((item, key))),
             max_clusterable_start,
             clusters: 0,
+            tested: Cell::new(0),
+            linked: Cell::new(0),
         });
-        if self.tested.len() < self.items.len() {
-            self.tested.resize(self.items.len(), 0);
-            self.linked.resize(self.items.len(), 0);
-        }
-        Ok(self.items.len() as i32 - 1)
+        Ok(self.first_item + self.items.len() as i32 - 1)
+    }
+
+    /// The first item an open cluster holds, which starts no later than any other: every cluster
+    /// still to be closed is made of it and of later ones.
+    pub fn first_held(&self) -> Option<&Member> {
+        (self.items.front()?.held.as_deref()).map(|(member, _)| member)
+    }
+
+    fn item(&self, id: i32) -> &Item<L::Key> {
+        &self.items[(id - self.first_item) as usize]
+    }
+
+    fn item_mut(&mut self, id: i32) -> &mut Item<L::Key> {
+        &mut self.items[(id - self.first_item) as usize]
     }
 
     fn held(&self, id: i32) -> &(Member, L::Key) {
-        self.items[id as usize]
+        self.item(id)
             .held
             .as_ref()
             .expect("an item an open cluster holds")
@@ -207,14 +235,14 @@ impl<L: EngineLinkage> Engine<L> {
     /// passes here: a new contig flushes the engine before its first item is registered.
     fn max_start_of(&self, ids: &[i32]) -> i32 {
         ids.iter()
-            .map(|id| self.items[*id as usize].max_clusterable_start)
+            .map(|id| self.item(*id).max_clusterable_start)
             .fold(i32::MIN, i32::max)
     }
 
     /// A new cluster under the next id, holding `items`.
     fn seed(&mut self, items: Vec<i32>) {
         for id in &items {
-            self.items[*id as usize].clusters += 1;
+            self.item_mut(*id).clusters += 1;
         }
         let max_clusterable_start = self.max_start_of(&items);
         let id = self.next_cluster;
@@ -229,27 +257,20 @@ impl<L: EngineLinkage> Engine<L> {
     }
 
     /// The `linked` set: each item an open cluster holds, `distinct`, tested once against `id`.
-    fn mark_linked(
-        &self,
-        id: i32,
-        round: u32,
-        tested: &mut [u32],
-        linked: &mut [u32],
-    ) -> Result<(), EngineError> {
+    fn mark_linked(&self, id: i32, round: u32) -> Result<(), EngineError> {
         let (item, key) = self.held(id);
         for (_, cluster) in self.clusters.iter() {
             for other in &cluster.items {
-                let at = *other as usize;
-                if *other == id || tested[at] == round {
+                let marks = self.item(*other);
+                if *other == id || marks.tested.replace(round) == round {
                     continue;
                 }
-                tested[at] = round;
                 let (other_item, other_key) = self.held(*other);
                 if self
                     .linkage
                     .are_clusterable(item, key, other_item, other_key)?
                 {
-                    linked[at] = round;
+                    marks.linked.set(round);
                 }
             }
         }
@@ -260,19 +281,15 @@ impl<L: EngineLinkage> Engine<L> {
         // A fresh stamp per call: `tested` and `linked` hold the round an item was last marked in.
         self.round = self.round.wrapping_add(1);
         if self.round == 0 {
-            self.tested.iter_mut().for_each(|mark| *mark = 0);
-            self.linked.iter_mut().for_each(|mark| *mark = 0);
+            for item in &self.items {
+                item.tested.set(0);
+                item.linked.set(0);
+            }
             self.round = 1;
         }
         let round = self.round;
-        // Out of `self` while the items are read, and back in before any refusal returns.
-        let mut tested = std::mem::take(&mut self.tested);
-        let mut linked = std::mem::take(&mut self.linked);
-        let outcome = self.mark_linked(id, round, &mut tested, &mut linked);
-        self.tested = tested;
-        self.linked = linked;
-        outcome?;
-        let is_linked = |item: &i32| self.linked[*item as usize] == round;
+        self.mark_linked(id, round)?;
+        let is_linked = |item: &i32| self.item(*item).linked.get() == round;
         let position = self.held(id).0.call.position_a;
         let mut to_process = Vec::new();
         let mut to_augment = Vec::new();
@@ -330,8 +347,8 @@ impl<L: EngineLinkage> Engine<L> {
                     for cluster_id in &to_augment {
                         let removed = self.clusters.remove(cluster_id).expect("a cluster");
                         for item in removed.items {
-                            self.items[item as usize].clusters -= 1;
-                            debug_assert_eq!(self.items[item as usize].clusters, 0);
+                            self.item_mut(item).clusters -= 1;
+                            debug_assert_eq!(self.item(item).clusters, 0);
                             items.push(item);
                         }
                     }
@@ -340,12 +357,12 @@ impl<L: EngineLinkage> Engine<L> {
                 }
             }
             ClusteringType::MaxClique => {
-                let start = self.items[id as usize].max_clusterable_start;
+                let start = self.item(id).max_clusterable_start;
                 for cluster_id in &to_augment {
                     let cluster = self.clusters.get_mut(cluster_id).expect("a cluster");
                     cluster.items.push(id);
                     cluster.max_clusterable_start = cluster.max_clusterable_start.max(start);
-                    self.items[id as usize].clusters += 1;
+                    self.item_mut(id).clusters += 1;
                 }
             }
         }
@@ -359,11 +376,11 @@ impl<L: EngineLinkage> Engine<L> {
     /// it unless another open cluster still holds it.
     fn process(&mut self, cluster_id: i32) -> Vec<Member> {
         let cluster = self.clusters.remove(&cluster_id).expect("a cluster");
-        cluster
+        let members = cluster
             .items
             .iter()
             .map(|id| {
-                let item = &mut self.items[*id as usize];
+                let item = self.item_mut(*id);
                 item.clusters -= 1;
                 if item.clusters == 0 {
                     item.held.take().expect("a held item").0
@@ -371,7 +388,12 @@ impl<L: EngineLinkage> Engine<L> {
                     item.held.as_ref().expect("a held item").0.clone()
                 }
             })
-            .collect()
+            .collect();
+        while self.items.front().is_some_and(|item| item.held.is_none()) {
+            self.items.pop_front();
+            self.first_item += 1;
+        }
+        members
     }
 }
 
@@ -394,11 +416,21 @@ fn has_alt(member: &Member) -> bool {
 
 /// `getCarrierSampleSet`, in genotype order.
 fn carriers(member: &Member) -> Result<Vec<String>, EngineError> {
-    let alt = has_alt(member);
+    carrier_samples(member.call.sv_type, has_alt(member), &member.genotypes)
+}
+
+/// [`carriers`] of a record given by its parts.
+pub fn carrier_samples(
+    sv_type: SvType,
+    alt: bool,
+    genotypes: &[Genotype],
+) -> Result<Vec<String>, EngineError> {
     let mut out = Vec::new();
-    for genotype in &member.genotypes {
-        let carrier = is_carrier(member.call.sv_type, alt, genotype)
-            .map_err(|error| EngineError::illegal_argument(error.message()))?;
+    for genotype in genotypes {
+        let carrier = is_carrier(sv_type, alt, genotype).map_err(|error| EngineError {
+            class: error.class(),
+            message: error.message(),
+        })?;
         if carrier && !out.contains(&genotype.sample_name) {
             out.push(genotype.sample_name.clone());
         }
@@ -414,7 +446,7 @@ fn has_extended(genotype: &Genotype, key: &str) -> bool {
 fn copy_state(genotype: Option<&Genotype>, matched: Option<&Genotype>) -> Result<i32, EngineError> {
     match genotype {
         None => match matched {
-            Some(matched) => Ok(genotype_int(matched, "ECN", -1)),
+            Some(matched) => Ok(genotype_int(matched, "ECN", -1)?),
             None => Err(EngineError::illegal_argument(
                 "Both genotypes are null".to_string(),
             )),
@@ -422,8 +454,8 @@ fn copy_state(genotype: Option<&Genotype>, matched: Option<&Genotype>) -> Result
         Some(genotype) => Ok(genotype_int(
             genotype,
             "CN",
-            genotype_int(genotype, "RD_CN", -1),
-        )),
+            genotype_int(genotype, "RD_CN", -1)?,
+        )?),
     }
 }
 
@@ -637,8 +669,8 @@ impl EngineLinkage for CnvLinkage {
             let genotype_b = b.genotypes.iter().find(|g| g.sample_name == *sample);
             if let (Some(genotype_a), Some(genotype_b)) = (genotype_a, genotype_b) {
                 if has_extended(genotype_a, "CN") && has_extended(genotype_b, "CN") {
-                    let delta_a = genotype_a.ploidy() as i32 - genotype_int(genotype_a, "CN", 0);
-                    let delta_b = genotype_b.ploidy() as i32 - genotype_int(genotype_b, "CN", 0);
+                    let delta_a = genotype_a.ploidy() as i32 - genotype_int(genotype_a, "CN", 0)?;
+                    let delta_b = genotype_b.ploidy() as i32 - genotype_int(genotype_b, "CN", 0)?;
                     if delta_a != delta_b {
                         return Ok(false);
                     }
@@ -707,18 +739,11 @@ impl EngineLinkage for CanonicalLinkage {
         b: &Member,
         (record_b, _): &(CallRecord, i32),
     ) -> Result<bool, EngineError> {
-        // `computeSampleOverlap` compares copy states when either side is a CNV, which carrier
-        // sets cannot express: the records are linked with no sample overlap, and the overlap is
-        // then tested on the members.
-        let mut without_samples = self.linkage;
-        for parameters in [
-            &mut without_samples.depth,
-            &mut without_samples.mixed,
-            &mut without_samples.pesr,
-        ] {
-            parameters.sample_overlap = 0.0;
-        }
-        if !without_samples.are_clusterable(record_a, record_b) {
+        if !self
+            .linkage
+            .without_samples()
+            .are_clusterable(record_a, record_b)
+        {
             return Ok(false);
         }
         let threshold = self

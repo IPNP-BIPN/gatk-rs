@@ -204,10 +204,8 @@ impl<'a> ReadPileup<'a> {
 
 /// `GATKRead.getReadGroup`.
 fn read_group_of(read: &BamRecord) -> Option<String> {
-    match read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(id.clone()),
-        _ => None,
-    }
+    let tag = htsjdk_bam::tag::Tag::new(b"RG");
+    read.tags.with_str(tag, |id| id.map(str::to_string))
 }
 
 /// `ReadUtils.getSampleName`: the read group's `SM`, or null if either the group or the field is
@@ -271,7 +269,7 @@ pub fn fix_pair_overlapping_qualities(
 pub fn pileup_from_reads<'a>(
     contig: &str,
     locus: i32,
-    reads: &'a [BamRecord],
+    reads: impl IntoIterator<Item = &'a BamRecord>,
     passes_vendor_quality_check: impl Fn(&BamRecord) -> bool,
     not_duplicate: impl Fn(&BamRecord) -> bool,
 ) -> ReadPileup<'a> {

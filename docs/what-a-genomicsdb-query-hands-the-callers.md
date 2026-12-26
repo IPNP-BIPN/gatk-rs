@@ -70,10 +70,13 @@ never for FILTER, and passes two caps. Each tool overrides `getGenomicsDBOptions
 The options refuse a maximum that is not one more than `--max-alternate-alleles` (6 for
 SelectVariants, whose genotype arguments are the defaults), with a `BadInput`.
 
+The reference is read by htslib and not by GATK's engine: a contig it lacks answers `N`, and a
+position past a contig's end the contig's last base, neither with a message.
+
 ## What the port refuses, in its own words
 
-* `--genomicsdb-use-bcf-codec`: the stream is then BCF read by `BCF2Codec`, whose records were
-  measured to differ from the VCF codec's and were not reproduced.
+* a workspace given to a tool of several inputs (CombineGVCFs, ReblockGVCF, VariantEval,
+  VariantRecalibrator, ...), which GATK reads as it does any input;
 * a workspace that is not on a local file system (`gendb.gs://`, `gendb.s3://`, ...);
 * an array with more than one fragment, which is what several import batches write: the native
   read merges fragments, and that merge was not measured;
@@ -86,12 +89,12 @@ SelectVariants, whose genotype arguments are the defaults), with a `BadInput`.
 ## How it is checked
 
 * the `genomicsdb-query` conformance suite (`GenomicsDBQueryDump`): the corpus imported in the
-  run, then 19 caller command lines, four of them refusals GATK makes (no reference, no workspace,
-  and too few alternates for two tools), replayed by `crates/gatk-cli/tests/genomicsdb_query_end_to_end.rs` through the
+  run, then the caller command lines, among them refusals GATK makes (no reference, no workspace,
+  too few alternates, a reference without the contig), replayed by `crates/gatk-cli/tests/genomicsdb_query_end_to_end.rs` through the
   port's own `GenomicsDBImport`;
 * the covering arrays of the three tools, which take `gendb:///work/fixtures/cg_ws` (the same
   three samples, imported by `MakeFixtures.java`) as one of their `--variant` values. The pair of
-  that value with `--genomicsdb-use-bcf-codec=true` is forbidden in `tools/coverage/fixtures.json`,
-  since every such row would measure the same refusal;
+  that value with `--genomicsdb-use-bcf-codec=true` is still forbidden in
+  `tools/coverage/fixtures.json`, from when the port refused it: its rows are not measured yet;
 * unit tests of `kputd`, the libstdc++ iteration order (both measured cases), and the genotype
   index order.

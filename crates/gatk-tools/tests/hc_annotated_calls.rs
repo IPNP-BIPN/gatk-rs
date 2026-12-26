@@ -15,7 +15,7 @@ use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
 use gatk_tools::genotyping_engine::{Configuration, GenotypingEngine, SubsetMethod};
 use gatk_tools::hc_genotyping::{
-    assign_genotype_likelihoods_annotated, CallAnnotator, HcGenotypingArguments,
+    assign_genotype_likelihoods_annotated, CallAnnotator, Features, HcGenotypingArguments,
 };
 use gatk_tools::variant_annotator_engine::Engine;
 use htsjdk_bam::record::BamRecord;
@@ -106,7 +106,7 @@ fn run(case: &Case) -> Vec<String> {
         Configuration {
             standard_confidence_for_calling: 30.0,
             max_alternate_alleles: 6,
-            sample_ploidy: ploidy,
+            sample_ploidy: ploidy as i32,
             annotate_number_of_alleles_discovered: false,
             emit_all_active_sites: false,
             allele_specific: false,
@@ -148,7 +148,7 @@ fn run(case: &Case) -> Vec<String> {
         5000,
         Some(CallAnnotator {
             engine: &annotator,
-            resources: &Default::default(),
+            resources: Features::InTurn(&Default::default()),
             random: &mut random,
         }),
     )

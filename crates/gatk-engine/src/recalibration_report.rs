@@ -54,6 +54,21 @@
 //! as a `Double`: the reported quality comes from columns of two different types depending on
 //! the table.
 //!
+//! # What a damaged table is refused with
+//!
+//! `RecalibrationReport` checks almost nothing itself. A cell has the type of its column's format,
+//! and is then cast or decoded to the type the code expects, so an altered report ends in the
+//! exception of whichever of these meets it first:
+//!
+//! | the reference's code | what it takes | what it says otherwise |
+//! |---|---|---|
+//! | `(String) value`, `(Double) value` | that class alone | `ClassCastException` |
+//! | `asLong`, `asDouble` | any number | `GATKException: Object ... is expected to be ...` |
+//! | `decodeByte`, `decodeInteger`, `decodeBoolean` | a `String` to parse, or their own type | `IllegalArgumentException: expected ...` |
+//!
+//! The cells of a row are read here in the reference's order, since a row can hold two that it
+//! would refuse. `SideFilesDump` alters a report in a hundred ways, each held to GATK's answer.
+//!
 //! # Reading this file without reading Rust
 //!
 //! - `Result<T, RecalibrationReportError>` is "a `T` or one of the refusals below"; `?` after a
@@ -71,7 +86,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::covariates::{CovariateKind, RecalibrationArguments, StandardCovariateList};
-use crate::gatk_report::{Report, ReportReadError, Table, Value};
+use crate::gatk_report::{
+    java_byte, java_int, java_long, java_to_string, Report, ReportReadError, Table, Value,
+};
 use crate::qual_quantizer::QuantizationInfo;
 use crate::recal_datum::{EventType, RecalDatum, RecalDatumError};
 use crate::recalibration_tables::{NestedArrayError, RecalibrationTables, SharedDatum};
@@ -97,6 +114,8 @@ const COVARIATE_NAME_COLUMN_NAME: &str = "CovariateName";
 const NUMBER_OBSERVATIONS_COLUMN_NAME: &str = "Observations";
 const NUMBER_ERRORS_COLUMN_NAME: &str = "Errors";
 
+use RecalibrationReportError as Refused;
+
 /// Everything reading a recalibration report can refuse.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecalibrationReportError {
@@ -109,18 +128,35 @@ pub enum RecalibrationReportError {
     Datum(RecalDatumError),
     /// `UserException`: the `covariate` argument names something other than the four standard ones.
     NonStandardCovariates { supported: String, found: String },
+    /// An argument the report carries that this version does not support, or a cell of another kind
+    /// than it is read as: the class and the message.
+    Java(&'static str, String),
     /// `IllegalArgumentException` from `EventType.eventFrom(String)`.
     UnknownEventType(String),
     /// The reference's `NullPointerException`: a covariate name `RecalTable2` carries that the
     /// standard list does not hold.
     UnknownCovariateName(String),
-    /// `GATKException` from `asLong` or `asDouble` on a cell of a type they do not accept.
-    UnexpectedCellType { column: String },
     /// A covariate refusing a value the report holds, such as a cycle above `--maximum-cycle-value`.
     Covariate(crate::covariates::CovariateError),
 }
 
 impl RecalibrationReportError {
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            RecalibrationReportError::Report(error) => error.java_class(),
+            RecalibrationReportError::Nested(error) => error.java_class(),
+            RecalibrationReportError::Datum(_) | RecalibrationReportError::UnknownEventType(_) => {
+                "java.lang.IllegalArgumentException"
+            }
+            RecalibrationReportError::NonStandardCovariates { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException"
+            }
+            RecalibrationReportError::UnknownCovariateName(_) => "java.lang.NullPointerException",
+            RecalibrationReportError::Java(class, _) => class,
+            RecalibrationReportError::Covariate(error) => error.java_class(),
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             RecalibrationReportError::Report(error) => error.message(),
@@ -133,12 +169,12 @@ impl RecalibrationReportError {
             RecalibrationReportError::UnknownEventType(name) => {
                 format!("Event {name} does not exist.")
             }
-            RecalibrationReportError::UnknownCovariateName(name) => {
-                format!("no covariate named {name}")
+            RecalibrationReportError::UnknownCovariateName(_) => {
+                "Cannot invoke \"org.broadinstitute.hellbender.utils.recalibration.covariates.\
+                 Covariate.keyFromValue(Object)\" because \"cov\" is null"
+                    .to_string()
             }
-            RecalibrationReportError::UnexpectedCellType { column } => {
-                format!("Object in column {column} is not of the expected type")
-            }
+            RecalibrationReportError::Java(_, message) => message.clone(),
             RecalibrationReportError::Covariate(error) => error.message(),
         }
     }
@@ -206,9 +242,8 @@ impl RecalibrationReport {
             .map_err(RecalibrationReportError::Report)?;
         let quantization_info = parse_quantization(quantized_table)?;
 
-        let covariates = StandardCovariateList::new(&arguments, &read_groups).map_err(|error| {
-            RecalibrationReportError::Report(ReportReadError::NotANumber(error.message()))
-        })?;
+        let covariates = StandardCovariateList::new(&arguments, &read_groups)
+            .map_err(RecalibrationReportError::Covariate)?;
         let mut tables = RecalibrationTables::with_read_groups(&covariates, read_groups.len())
             .map_err(RecalibrationReportError::Nested)?;
 
@@ -249,24 +284,65 @@ impl RecalibrationReport {
     }
 }
 
-/// The cell at one row of a named column, or `None` when the column or the row is absent.
-///
-/// The callers decide what an absence becomes: the numeric readers refuse it as a cell of the
-/// wrong type, and [`text_of`] reads it as the text `null`.
-fn cell<'a>(table: &'a Table, row: usize, column: &str) -> Option<&'a Value> {
-    let index = table.columns.iter().position(|c| c.name == column)?;
-    table.rows.get(row).and_then(|values| values.get(index))
+/// `GATKReportTable.get(int, String)`, which refuses a column that the table does not have.
+fn cell<'a>(table: &'a Table, row: usize, column: &str) -> Result<&'a Value, Refused> {
+    table.get(row, column).map_err(Refused::Report)
+}
+
+/// `value.getClass()`: the class the report's reader gives a cell, by its column's format. No
+/// format gives an `Integer` or a `Byte`, whatever the reference's casts allow for.
+fn class_of(value: &Value) -> &'static str {
+    match value {
+        Value::Int(_) => "java.lang.Long",
+        Value::Double(_) => "java.lang.Double",
+        Value::Bool(_) => "java.lang.Boolean",
+        Value::Char(_) => "java.lang.Character",
+        // A cell with no value holds the four letters `null`.
+        Value::Str(_) | Value::Null => "java.lang.String",
+    }
+}
+
+/// A cast to a class the cell is not of, in the JVM's words: both classes are in `java.base`, and
+/// the message says so.
+fn cast(value: &Value, to: &str) -> Refused {
+    let from = class_of(value);
+    let message = format!(
+        "class {from} cannot be cast to class {to} ({from} and {to} are in module java.base of \
+         loader 'bootstrap')"
+    );
+    Refused::Java("java.lang.ClassCastException", message)
+}
+
+/// `(String) value`.
+fn string(value: &Value) -> Result<&str, Refused> {
+    match value {
+        Value::Str(text) => Ok(text),
+        other => Err(cast(other, "java.lang.String")),
+    }
+}
+
+fn gatk_exception(message: String) -> Refused {
+    Refused::Java(
+        "org.broadinstitute.hellbender.exceptions.GATKException",
+        message,
+    )
+}
+
+fn illegal_argument(message: String) -> Refused {
+    Refused::Java("java.lang.IllegalArgumentException", message)
 }
 
 /// `asLong(Object)`: a `Long`, an `Integer` widened, or a `Double` **truncated**.
-fn as_long(value: Option<&Value>, column: &str) -> Result<i64, RecalibrationReportError> {
+fn as_long(value: &Value) -> Result<i64, Refused> {
     match value {
-        Some(Value::Int(number)) => Ok(*number),
+        Value::Int(number) => Ok(*number),
         // `((Double) o).longValue()`, which truncates toward zero.
-        Some(Value::Double(number)) => Ok(*number as i64),
-        _ => Err(RecalibrationReportError::UnexpectedCellType {
-            column: column.to_string(),
-        }),
+        Value::Double(number) => Ok(*number as i64),
+        other => Err(gatk_exception(format!(
+            "Object {} is expected to be a long but it's not: class {}",
+            java_to_string(other),
+            class_of(other)
+        ))),
     }
 }
 
@@ -275,30 +351,61 @@ fn as_long(value: Option<&Value>, column: &str) -> Result<i64, RecalibrationRepo
 /// The reference writes the `QualityScore` column as `%d` (see the module note), so a report it
 /// wrote takes the `Long` branch, `byteValue()`; the `String` branch is for a table built in
 /// memory with a `%s` column. For a quality from 0 to 127 the two give the same byte.
-fn decode_byte(table: &Table, row: usize, column: &str) -> Result<i8, RecalibrationReportError> {
-    match cell(table, row, column) {
-        Some(Value::Str(text)) => {
-            text.parse::<i8>()
-                .map_err(|_| RecalibrationReportError::UnexpectedCellType {
-                    column: column.to_string(),
-                })
-        }
+fn decode_byte(value: Option<&Value>) -> Result<i8, Refused> {
+    match value {
+        Some(Value::Str(text)) => java_byte(text).map_err(Refused::Report),
         // `((Long) value).byteValue()`, which truncates to the low eight bits.
         Some(Value::Int(number)) => Ok(*number as i8),
-        _ => Err(RecalibrationReportError::UnexpectedCellType {
-            column: column.to_string(),
-        }),
+        other => Err(illegal_argument(format!(
+            "expected a Byte, String, or Long, but got {}",
+            shown(other)
+        ))),
     }
 }
 
-/// `asDouble(Object)`: a `Double`, or an `Integer` or `Long` widened.
-fn as_double(value: Option<&Value>, column: &str) -> Result<f64, RecalibrationReportError> {
+/// `decodeInteger(Object)`: an `Integer`, or a `String` parsed.
+///
+/// A `Long` is refused, though it is what a `%d` column gives: the `Value` column of the arguments
+/// is `%s`, so only an altered format brings one here.
+fn decode_integer(value: Option<&Value>) -> Result<i32, Refused> {
     match value {
-        Some(Value::Double(number)) => Ok(*number),
-        Some(Value::Int(number)) => Ok(*number as f64),
-        _ => Err(RecalibrationReportError::UnexpectedCellType {
-            column: column.to_string(),
-        }),
+        Some(Value::Str(text)) => java_int(text).map_err(Refused::Report),
+        other => Err(illegal_argument(format!(
+            "expected an Integer or a String but got {}",
+            shown(other)
+        ))),
+    }
+}
+
+/// `decodeBoolean(Object)`: a `Boolean`, or `Boolean.parseBoolean` of a `String`, which takes any
+/// text but `true` for false and refuses none.
+fn decode_boolean(value: Option<&Value>) -> Result<bool, Refused> {
+    match value {
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(Value::Str(text)) => Ok(text.eq_ignore_ascii_case("true")),
+        other => Err(illegal_argument(format!(
+            "expected a Boolean or a String but got {}",
+            shown(other)
+        ))),
+    }
+}
+
+/// `"" + value`, where a Java null is the word `null`.
+fn shown(value: Option<&Value>) -> String {
+    value.map_or("null".to_string(), java_to_string)
+}
+
+/// `asDouble(Object)`: a `Double`, or an `Integer` or `Long` widened.
+fn as_double(value: &Value) -> Result<f64, Refused> {
+    match value {
+        Value::Double(number) => Ok(*number),
+        Value::Int(number) => Ok(*number as f64),
+        other => Err(gatk_exception(format!(
+            "Object {} is expected to be either a double, long or integer but it's not either: \
+             class {}",
+            java_to_string(other),
+            class_of(other)
+        ))),
     }
 }
 
@@ -312,25 +419,19 @@ fn recal_datum(
     row: usize,
     has_estimated_q_reported: bool,
 ) -> Result<SharedDatum, RecalibrationReportError> {
-    let observations = as_long(
-        cell(table, row, NUMBER_OBSERVATIONS_COLUMN_NAME),
-        NUMBER_OBSERVATIONS_COLUMN_NAME,
-    )?;
-    let errors = as_double(
-        cell(table, row, NUMBER_ERRORS_COLUMN_NAME),
-        NUMBER_ERRORS_COLUMN_NAME,
-    )?;
+    let observations = as_long(cell(table, row, NUMBER_OBSERVATIONS_COLUMN_NAME)?)?;
+    let errors = as_double(cell(table, row, NUMBER_ERRORS_COLUMN_NAME)?)?;
     let reported = if has_estimated_q_reported {
         // The read group table alone carries this column, and it is a Double.
-        as_double(
-            cell(table, row, ESTIMATED_Q_REPORTED_COLUMN_NAME),
-            ESTIMATED_Q_REPORTED_COLUMN_NAME,
-        )?
+        match cell(table, row, ESTIMATED_Q_REPORTED_COLUMN_NAME)? {
+            Value::Double(number) => *number,
+            other => return Err(cast(other, "java.lang.Double")),
+        }
     } else {
         // `decodeByte(get(row, QUALITY_SCORE_COLUMN_NAME))`, and **not** `asDouble`. The writer
         // declares that column `%d`, so a parsed report hands back a Long and the decoder narrows
         // it with `byteValue()`; a `%s` column would hand back a String and be parsed as a byte.
-        decode_byte(table, row, QUALITY_SCORE_COLUMN_NAME)? as f64
+        decode_byte(Some(cell(table, row, QUALITY_SCORE_COLUMN_NAME)?))? as f64
     };
 
     let mut datum =
@@ -341,45 +442,49 @@ fn recal_datum(
     Ok(Rc::new(RefCell::new(datum)))
 }
 
-/// `QualityScoreCovariate.keyFromValue` on a row's `QualityScore` cell.
+/// `QualityScoreCovariate.keyFromValue` on a row's `QualityScore` cell. The key is the quality.
+fn quality_key(table: &Table, row: usize) -> Result<i32, Refused> {
+    key_of_quality(cell(table, row, QUALITY_SCORE_COLUMN_NAME)?)
+}
+
+/// The same on any cell: a `String` is parsed as a byte, a `Long` narrowed to an int, and anything
+/// else is cast to a `Byte`, which it never is.
 ///
-/// Through [`decode_byte`], whose `Long` branch is `byteValue()` where `keyFromValue`'s is
-/// `((Long) value).intValue()`. They agree for a quality from 0 to 127.
-fn quality_key(table: &Table, row: usize) -> Result<i32, RecalibrationReportError> {
-    decode_byte(table, row, QUALITY_SCORE_COLUMN_NAME).map(|quality| quality as i32)
-}
-
-/// The `EventType` a row names, by its one-letter representation.
-fn event_of(table: &Table, row: usize) -> Result<EventType, RecalibrationReportError> {
-    let name = match cell(table, row, EVENT_TYPE_COLUMN_NAME) {
-        Some(Value::Str(text)) => text.clone(),
-        other => format!("{other:?}"),
-    };
-    EventType::from_representation(&name).ok_or(RecalibrationReportError::UnknownEventType(name))
-}
-
-/// The text of a cell, which is what every key lookup is given.
-fn text_of(table: &Table, row: usize, column: &str) -> String {
-    match cell(table, row, column) {
-        Some(Value::Str(text)) => text.clone(),
-        Some(Value::Int(number)) => number.to_string(),
-        Some(Value::Double(number)) => number.to_string(),
-        Some(Value::Bool(flag)) => flag.to_string(),
-        Some(Value::Char(character)) => character.to_string(),
-        _ => "null".to_string(),
+/// A quality past the table is therefore no refusal here. It is one of the array it indexes.
+fn key_of_quality(value: &Value) -> Result<i32, Refused> {
+    match value {
+        Value::Str(text) => java_byte(text).map(i32::from).map_err(Refused::Report),
+        // `((Long) value).intValue()`.
+        Value::Int(number) => Ok(*number as i32),
+        other => Err(cast(other, "java.lang.Byte")),
     }
 }
 
+/// The `EventType` a row names, by its one-letter representation.
+fn event_of(table: &Table, row: usize) -> Result<EventType, Refused> {
+    let name = string(cell(table, row, EVENT_TYPE_COLUMN_NAME)?)?;
+    EventType::from_representation(name).ok_or_else(|| Refused::UnknownEventType(name.to_string()))
+}
+
+/// `ReadGroupCovariate.keyFromValue` on a row's `ReadGroup` cell: -1 for a group that `RecalTable0`
+/// does not name, which the array it indexes refuses. See the module note.
+fn group_key(
+    table: &Table,
+    row: usize,
+    covariates: &StandardCovariateList,
+) -> Result<i32, Refused> {
+    let name = string(cell(table, row, READGROUP_COLUMN_NAME)?)?;
+    Ok(covariates.read_group.key_from_value(name))
+}
+
+/// `parseReadGroupTable`: one datum per read group and event.
 fn parse_read_group_table(
     table: &Table,
     covariates: &StandardCovariateList,
     tables: &mut RecalibrationTables,
 ) -> Result<(), RecalibrationReportError> {
     for row in 0..table.rows.len() {
-        let group =
-            covariates
-                .read_group
-                .key_from_value(&text_of(table, row, READGROUP_COLUMN_NAME));
+        let group = group_key(table, row, covariates)?;
         let event = event_of(table, row)?.ordinal() as i32;
         let datum = recal_datum(table, row, true)?;
         tables
@@ -390,16 +495,14 @@ fn parse_read_group_table(
     Ok(())
 }
 
+/// `parseQualityScoreTable`: one datum per read group, reported quality and event.
 fn parse_quality_score_table(
     table: &Table,
     covariates: &StandardCovariateList,
     tables: &mut RecalibrationTables,
 ) -> Result<(), RecalibrationReportError> {
     for row in 0..table.rows.len() {
-        let group =
-            covariates
-                .read_group
-                .key_from_value(&text_of(table, row, READGROUP_COLUMN_NAME));
+        let group = group_key(table, row, covariates)?;
         // `QualityScoreCovariate.keyFromValue`, whose String branch is `Byte.parseByte`.
         let quality = quality_key(table, row)?;
         let event = event_of(table, row)?.ordinal() as i32;
@@ -412,31 +515,35 @@ fn parse_quality_score_table(
     Ok(())
 }
 
+/// `parseAllCovariatesTable`: one datum per read group, reported quality, covariate value and event,
+/// in the table of the covariate that the row names.
 fn parse_all_covariates_table(
     table: &Table,
     covariates: &StandardCovariateList,
     tables: &mut RecalibrationTables,
 ) -> Result<(), RecalibrationReportError> {
     for row in 0..table.rows.len() {
-        let group =
-            covariates
-                .read_group
-                .key_from_value(&text_of(table, row, READGROUP_COLUMN_NAME));
+        let group = group_key(table, row, covariates)?;
         let quality = quality_key(table, row)?;
-        let name = text_of(table, row, COVARIATE_NAME_COLUMN_NAME);
+        let name = string(cell(table, row, COVARIATE_NAME_COLUMN_NAME)?)?;
+        let value = cell(table, row, COVARIATE_VALUE_COLUMN_NAME)?;
         let kind = covariates
-            .covariate_by_parsed_name(&name)
-            .ok_or_else(|| RecalibrationReportError::UnknownCovariateName(name.clone()))?;
-        let value = text_of(table, row, COVARIATE_VALUE_COLUMN_NAME);
+            .covariate_by_parsed_name(name)
+            .ok_or_else(|| Refused::UnknownCovariateName(name.to_string()))?;
         let key = match kind {
-            CovariateKind::Context => covariates.context.key_from_value(&value),
-            CovariateKind::Cycle => covariates
-                .cycle
-                .key_from_value(value.parse::<i32>().unwrap_or(0))
-                .map_err(RecalibrationReportError::Covariate)?,
-            // The special covariates never appear in this table.
-            CovariateKind::ReadGroup => covariates.read_group.key_from_value(&value),
-            CovariateKind::QualityScore => value.parse::<i32>().unwrap_or(0),
+            CovariateKind::Context => covariates.context.key_from_value(string(value)?),
+            // A cycle past `maximum_cycle_value` is the covariate's to refuse.
+            CovariateKind::Cycle => {
+                let Value::Str(cycle) = value else {
+                    return Err(cast(value, "java.lang.Integer"));
+                };
+                let cycle = java_int(cycle).map_err(Refused::Report)?;
+                let key = covariates.cycle.key_from_value(cycle);
+                key.map_err(Refused::Covariate)?
+            }
+            // The special covariates are not in this table as it is written.
+            CovariateKind::ReadGroup => covariates.read_group.key_from_value(string(value)?),
+            CovariateKind::QualityScore => key_of_quality(value)?,
         };
         let event = event_of(table, row)?.ordinal() as i32;
         let datum = recal_datum(table, row, false)?;
@@ -456,20 +563,32 @@ fn parse_all_covariates_table(
 fn parse_quantization(table: &Table) -> Result<QuantizationInfo, RecalibrationReportError> {
     let mut quals = vec![0u8; 94];
     let mut counts = vec![0i64; 94];
-    for row in 0..table.rows.len() {
-        if row >= quals.len() {
-            break;
-        }
-        quals[row] = text_of(table, row, QUANTIZED_VALUE_COLUMN_NAME)
-            .parse::<i16>()
-            .map_err(|_| RecalibrationReportError::UnexpectedCellType {
-                column: QUANTIZED_VALUE_COLUMN_NAME.to_string(),
-            })? as u8;
-        counts[row] = text_of(table, row, QUANTIZED_COUNT_COLUMN_NAME)
-            .parse::<i64>()
-            .map_err(|_| RecalibrationReportError::UnexpectedCellType {
-                column: QUANTIZED_COUNT_COLUMN_NAME.to_string(),
-            })?;
+    let rows = table.rows.len();
+    for row in 0..rows {
+        let quantized = java_to_string(cell(table, row, QUANTIZED_VALUE_COLUMN_NAME)?);
+        let count = java_to_string(cell(table, row, QUANTIZED_COUNT_COLUMN_NAME)?);
+        let quantized = java_byte(&quantized).map_err(Refused::Report)?;
+        let count = java_long(&count).map_err(Refused::Report)?;
+        // The row number is narrowed to a byte before it is an index.
+        let at = row as i8;
+        let (Some(slot), Some(counted)) = (quals.get_mut(at as usize), counts.get_mut(at as usize))
+        else {
+            return Err(Refused::Java(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                format!("Index {at} out of bounds for length 94"),
+            ));
+        };
+        *slot = quantized as u8;
+        *counted = count;
+    }
+    // The qualities with no row are null, which is seen when the levels are counted.
+    if rows < quals.len() {
+        return Err(Refused::Java(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"java.lang.Byte.byteValue()\" because the return value of \
+             \"java.util.Iterator.next()\" is null"
+                .to_string(),
+        ));
     }
     Ok(QuantizationInfo::new(quals, counts))
 }
@@ -487,14 +606,31 @@ fn parse_arguments(
     let standard = "[ReadGroupCovariate, QualityScoreCovariate, ContextCovariate, CycleCovariate]";
 
     for row in 0..table.rows.len() {
-        let name = text_of(table, row, ARGUMENT_COLUMN_NAME);
-        let raw = text_of(table, row, ARGUMENT_VALUE_COLUMN_NAME);
+        let name = java_to_string(cell(table, row, ARGUMENT_COLUMN_NAME)?);
+        let value = cell(table, row, ARGUMENT_VALUE_COLUMN_NAME)?;
         // "if (value.equals("null")) value = null;", before any comparison.
-        let value = if raw == "null" { None } else { Some(raw) };
+        let null = Value::Str("null".to_string());
+        let value = Some(value).filter(|value| **value != null && **value != Value::Null);
+        // `(String) value`, of a null too.
+        let as_string = || value.map(string).transpose();
+        // The arguments of SOLiD data are read to be refused, a null included.
+        let not_solid = |only: &str| {
+            Refused::Java(
+                "org.broadinstitute.hellbender.exceptions.UserException",
+                format!("Solid is not supported. Only {only} is allowed as value for {name}"),
+            )
+        };
 
-        match (name.as_str(), value.as_deref()) {
-            ("covariate", Some(value)) => {
-                let found = format!("[{}]", value.split(',').collect::<Vec<_>>().join(", "));
+        match name.as_str() {
+            "covariate" => {
+                let Some(value) = value else { continue };
+                let value = java_to_string(value);
+                let mut found: Vec<&str> = value.split(',').collect();
+                // `String.split` leaves out the empty strings at the end.
+                while found.len() > 1 && found.last() == Some(&"") {
+                    found.pop();
+                }
+                let found = format!("[{}]", found.join(", "));
                 if found != standard {
                     return Err(RecalibrationReportError::NonStandardCovariates {
                         supported: standard.to_string(),
@@ -502,38 +638,45 @@ fn parse_arguments(
                     });
                 }
             }
-            ("mismatches_context_size", Some(value)) => {
-                arguments.mismatches_context_size = value.parse().unwrap_or(2);
+            "no_standard_covs" => {
+                if decode_boolean(value)? {
+                    return Err(Refused::Java(
+                        "org.broadinstitute.hellbender.exceptions.UserException",
+                        format!(
+                            "Non-standard covariates are not supported. Only the following are \
+                             supported {standard} but no_standard_covs was true"
+                        ),
+                    ));
+                }
             }
-            ("indels_context_size", Some(value)) => {
-                arguments.indels_context_size = value.parse().unwrap_or(3);
+            "solid_recal_mode" if as_string()? != Some("SET_Q_ZERO") => {
+                return Err(not_solid("SET_Q_ZERO"));
             }
-            ("maximum_cycle_value", Some(value)) => {
-                arguments.maximum_cycle_value = value.parse().unwrap_or(500);
+            "solid_nocall_strategy" if as_string()? != Some("THROW_EXCEPTION") => {
+                return Err(not_solid("THROW_EXCEPTION"));
             }
-            ("low_quality_tail", Some(value)) => {
-                arguments.low_qual_tail = value.parse::<i8>().unwrap_or(2) as u8;
+            "mismatches_context_size" => {
+                arguments.mismatches_context_size = decode_integer(value)?;
             }
-            ("mismatches_default_quality", Some(value)) => {
-                arguments.mismatches_default_quality = value.parse().unwrap_or(-1);
+            "indels_context_size" => arguments.indels_context_size = decode_integer(value)?,
+            "maximum_cycle_value" => arguments.maximum_cycle_value = decode_integer(value)?,
+            "low_quality_tail" => arguments.low_qual_tail = decode_byte(value)? as u8,
+            "mismatches_default_quality" => {
+                arguments.mismatches_default_quality = decode_byte(value)?;
             }
-            ("deletions_default_quality", Some(value)) => {
-                arguments.deletions_default_quality = value.parse().unwrap_or(45);
+            "deletions_default_quality" => {
+                arguments.deletions_default_quality = decode_byte(value)?;
             }
-            ("insertions_default_quality", Some(value)) => {
-                arguments.insertions_default_quality = value.parse().unwrap_or(45);
+            "insertions_default_quality" => {
+                arguments.insertions_default_quality = decode_byte(value)?;
             }
-            ("default_platform", value) => {
-                arguments.default_platform = value.map(str::to_string);
-            }
-            ("force_platform", value) => {
-                arguments.force_platform = value.map(str::to_string);
-            }
-            ("binary_tag_name", value) => {
-                arguments.binary_tag_name = value.map(str::to_string);
-            }
-            ("quantizing_levels", Some(value)) => {
-                quantizing_levels = value.parse().unwrap_or(16);
+            "quantizing_levels" => quantizing_levels = decode_integer(value)?,
+            "default_platform" => arguments.default_platform = as_string()?.map(str::to_string),
+            "force_platform" => arguments.force_platform = as_string()?.map(str::to_string),
+            "binary_tag_name" => arguments.binary_tag_name = as_string()?.map(str::to_string),
+            // Read, cast and left alone, as is a name that no comparison knows.
+            "recalibration_report" => {
+                as_string()?;
             }
             _ => {}
         }

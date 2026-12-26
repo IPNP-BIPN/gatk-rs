@@ -17,19 +17,22 @@
 //! A tool that changes a record's INFO hands Java's writer a map it built through copies, puts and
 //! removes, each copy presized for what it copies, so the order depends on every step. Such a
 //! tool describes its steps to [`rebuilt`], which replays them on the source record's keys and
-//! keeps the result under the line the tool writes ([`keep_rebuilt`]). `SelectVariants` does.
-//! Any other line a tool changed is parsed back and written as a record from `VCFCodec`, which is
-//! the `Origin::VcfCodec` the writer replays.
+//! keeps the result under the line the tool writes ([`keep_rebuilt`]). `SelectVariants` does, and
+//! through [`keep_built`] `VariantFiltration`, `FilterVariantTranches` and
+//! `AnnotateVcfWithBamDepth`. Any other line a tool changed is parsed back and written as a record
+//! from `VCFCodec`, which is the `Origin::VcfCodec` the writer replays.
 //!
-//! shortcut: a tool that changes INFO without describing its steps writes `VCFCodec`'s order over
-//! its text, and a BCF read, edited and written as BCF loses its floats' digits past the third;
-//! upgrade by routing that tool's records through [`rebuilt`].
+//! shortcut: a tool that changes INFO or adds a filter without describing its steps writes
+//! `VCFCodec`'s order over its text, and a BCF read, edited and written as BCF loses its floats'
+//! digits past the third; upgrade by routing that tool's records through [`keep_built`].
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 
 use gatk_engine::java_hash::JavaHashMap;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::output_file;
 use htsjdk_tribble::index_write::Feature;
 use htsjdk_vcf::bcf2::codec::read_bcf;
 use htsjdk_vcf::bcf2::decode::{fully_decode, VCF_CODEC_INFO};
@@ -87,7 +90,9 @@ fn keep_noted(kept: &mut HashMap<String, Vec<Kept>>) {
             bytes
         };
         // A file the tool could read is one this parses; one it could not wrote no BCF.
-        let Ok(file) = htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&bytes)) else {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = gatk_engine::vcf3::text(text);
+        let Ok(file) = gatk_engine::feature_reader::read_vcf(&text) else {
             continue;
         };
         let encoder = VcfEncoder::new(&file.header);
@@ -120,7 +125,7 @@ pub(crate) fn read_as_text(path: &str) -> Result<String, Thrown> {
     for record in file.records {
         let line = encoder
             .encode(&record)
-            .map_err(|error| thrown("java.lang.IllegalStateException", format!("{error:?}")))?;
+            .map_err(crate::runners::encode_refusal)?;
         text.push_str(&line);
         text.push('\n');
         kept.entry(line).or_default().push(Kept {
@@ -178,7 +183,7 @@ pub(crate) fn positions(text: &str) -> Result<(Vec<i64>, i64), Thrown> {
 /// The header and records a VCF text is written from: each line that renders a record read from
 /// a BCF over the same samples is that record, which `take` uses up; any other is parsed back.
 fn records_of(text: &str, take: bool) -> Result<(VcfHeader, Vec<Encoded>), Thrown> {
-    let file = htsjdk_vcf::reader::read_vcf(text)
+    let file = gatk_engine::feature_reader::read_vcf(text)
         .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?;
     let lines = text
         .split_inclusive('\n')
@@ -264,9 +269,10 @@ fn copy_of(order: &[String]) -> JavaHashMap<String, ()> {
 
 /// The record `BCF2Writer` is handed when a tool builds `written` from `source` through `steps`:
 /// `written`'s fields, with its INFO in the order of the map the steps end in and each value the
-/// Java object behind it, and with the codec's filter order. `value` gives a key's Java value where
-/// the text lost it; otherwise a key a step put carries the written value and any other the
-/// source's. `None` where the writer would refuse the record, which the text path then reports.
+/// Java object behind it, and with the codec's order for the filters it was read with, which those
+/// the tool added follow in `written`'s. `value` gives a key's Java value where the text lost it;
+/// otherwise a key a step put carries the written value and any other the source's. `None` where
+/// the writer would refuse the record, which the text path then reports.
 ///
 /// The record comes back fully decoded, as `Origin::Bcf2Codec` expects. A record from VCFCodec is
 /// decoded by the writer in Java, and `fullyDecode` copies its map twice more.
@@ -357,14 +363,15 @@ pub(crate) fn rebuilt(
             Some((key.clone(), java))
         })
         .collect();
-    let filters = source.filters.as_ref().map(|filters| {
+    let filters = written.filters.as_ref().map(|now| {
+        let filters = source.filters.as_deref().unwrap_or_default();
         let mut distinct: Vec<String> = Vec::new();
         for filter in filters {
             if !distinct.contains(filter) {
                 distinct.push(filter.clone());
             }
         }
-        match origin {
+        let mut order: Vec<String> = match origin {
             // `new HashSet<>(list)` over the codec's filter list.
             Origin::VcfCodec => {
                 let capacity = ((filters.len() as f32 / 0.75) as usize + 1).max(16);
@@ -374,7 +381,15 @@ pub(crate) fn rebuilt(
                     .collect()
             }
             Origin::Bcf2Codec => distinct,
+        };
+        // The builder's `LinkedHashSet`.
+        order.retain(|filter| now.contains(filter));
+        for filter in now {
+            if !order.contains(filter) {
+                order.push(filter.clone());
+            }
         }
+        order
     });
     let record = VariantContext {
         attributes,
@@ -423,6 +438,23 @@ pub(crate) fn keep_rebuilt(
     keep_under(header, as_written, kept);
 }
 
+/// [`keep_rebuilt`] of the record a tool built through `steps` from `source`, which [`source_of`]
+/// gave. Its genotypes are taken from the line, so they are not looked at here.
+pub(crate) fn keep_built(
+    header: &VcfHeader,
+    source: (VariantContext, Origin),
+    written: &VariantContext,
+    steps: &[Step],
+) {
+    let site = VariantContext {
+        genotypes: Vec::new().into(),
+        ..written.clone()
+    };
+    if let Some(record) = rebuilt(header, &source, &site, steps, |_| None) {
+        keep_rebuilt(header, record, source.1, written);
+    }
+}
+
 /// A record a tool holds as `origin` would, kept under the line it renders as, ahead of any record
 /// read with the same line: for a tool whose text loses what the record holds, as a sorted FILTER.
 pub(crate) fn keep_as(header: &VcfHeader, record: VariantContext, origin: Origin) {
@@ -462,7 +494,7 @@ pub(crate) fn write(
     md5: bool,
 ) -> Result<(), Thrown> {
     let refused = |error: htsjdk_vcf::bcf2::Bcf2Error| {
-        let _ = std::fs::write(output, b"");
+        let _ = output_file::write(Path::new(output), b"");
         thrown(error.class, error.message)
     };
     // A refusal names the record's source: VCFCodec's default name, `Unknown`, which the port's
@@ -491,8 +523,8 @@ pub(crate) fn write(
         ));
         bytes.extend(writer.encode(record, *origin).map_err(named(*read_by))?);
     }
-    std::fs::write(output, &bytes).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    output_file::write(Path::new(output), &bytes).map_err(|error| {
+        crate::runners::vcf_stream::unwritten(&java_absolute_path(output), error)
     })?;
     if md5 {
         crate::runners::write_file(
@@ -561,7 +593,7 @@ mod tests {
             ##contig=<ID=chr1,length=100>\n\
             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
             chr1\t5\t.\tA\tC\t9\t.\tReadPosRankSum=1.5;QD=2.0;MQ=60.0;DP=7;AN=2;AC=1\n";
-        let file = htsjdk_vcf::reader::read_vcf(text).unwrap();
+        let file = gatk_engine::feature_reader::read_vcf(text).unwrap();
         let record = VariantContext {
             genotypes: GenotypesContext::new(Vec::new()),
             ..file.records[0].clone()

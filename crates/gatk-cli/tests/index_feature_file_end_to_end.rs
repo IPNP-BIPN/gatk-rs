@@ -90,6 +90,21 @@ fn the_index_is_written_beside_its_input() {
     assert!(source.timestamp > 0);
 }
 
+/// htsjdk refuses to open an index that names `file://reads.vcf`: the name is a host to it.
+#[test]
+fn an_index_names_a_relative_input_by_its_absolute_uri() {
+    let text = golden();
+    let text_in = String::from_utf8(bytes(&text, "input", "plain")).expect("a text fixture");
+    let index = build(&text_in, &Source::new("reads.vcf"), "reads.vcf").expect("the index");
+    let here = std::env::current_dir().expect("a directory");
+    // A checkout in a folder whose name has a space is named with `%20`.
+    let here = here.display().to_string().replace(' ', "%20");
+    let uri = format!("file://{here}/reads.vcf\0");
+    assert!(index
+        .windows(uri.len())
+        .any(|bytes| bytes == uri.as_bytes()));
+}
+
 /// An explicit output is used as it is given.
 #[test]
 fn an_explicit_output_is_used_as_given() {
@@ -257,4 +272,34 @@ fn the_codec_is_chosen_by_content_for_a_vcf() {
         "{}",
         refused.stderr
     );
+}
+
+/// GATK indexes these, so its "no suitable codecs found" would be a lie.
+#[test]
+fn a_format_the_port_does_not_index_is_refused_in_the_ports_name() {
+    let dir = std::env::temp_dir().join(format!("gatk-rs-unindexed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, claimed) in [
+        ("a.interval_list", true),
+        ("a.table", true),
+        ("a.seg", true),
+        ("a.refseq", true),
+        ("a.txt", false),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, "chr1\t1\t2\n").unwrap();
+        let ran = gatk_cli::run(&args(&["IndexFeatureFile", "-I", path.to_str().unwrap()]));
+        assert_eq!(
+            ran.status,
+            if claimed { 3 } else { 2 },
+            "{name}: {}",
+            ran.stderr
+        );
+        assert_eq!(
+            ran.stderr.contains("gatk_rs::PortLimitation"),
+            claimed,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

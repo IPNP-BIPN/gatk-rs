@@ -188,7 +188,13 @@ def ipog(params, domain, t, constraints=()):
                 continue
             row[param] = best_value
             pending -= best_hit
-        rows = [r for r in rows if not r.pop("__drop__", False)]
+        dropped = [r for r in rows if r.pop("__drop__", False)]
+        rows = [r for r in rows if not any(r is d for d in dropped)]
+        # What only a dropped row covered is pending again.
+        for combo in itertools.combinations(covered_params, t) if dropped else ():
+            for indices in {tuple(r.get(p) for p in combo) for r in dropped}:
+                if None not in indices and not any(_covered_by(r, combo, indices) for r in rows):
+                    pending.add((combo, indices))
 
         # Vertical growth: one row per tuple still uncovered, merged where rows do not conflict.
         for combo, indices in sorted(pending, key=lambda x: (tuple(x[0]), x[1])):

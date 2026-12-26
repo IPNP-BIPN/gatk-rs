@@ -69,7 +69,7 @@ pub fn header_block(header: &SamHeader, level: u32) -> std::io::Result<Vec<u8>> 
     use std::io::Write;
     let block = write_bam_header_block(header)?;
     let plain = gatk_engine::bgzf::decompress_all(&block)
-        .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+        .map_err(|error| std::io::Error::other(format!("{error}")))?;
     let mut bgzf = gatk_engine::bgzf::writer(Vec::new(), level);
     bgzf.write_all(&plain)?;
     bgzf.into_inner_without_terminator()

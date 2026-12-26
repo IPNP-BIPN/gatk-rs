@@ -20,11 +20,11 @@ use htsjdk_bam::header::SequenceRecord;
 use std::io::{self, Write};
 
 /// `BlockCompressedIntervalStream.EMPTY_GZIP_BLOCK_WITH_INDEX_POINTER`, bytes 22..30 zero.
-const EMPTY_GZIP_BLOCK_WITH_INDEX_POINTER: [u8; 40] = [
+pub(crate) const EMPTY_GZIP_BLOCK_WITH_INDEX_POINTER: [u8; 40] = [
     31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 18, 0, 66, 67, 2, 0, 39, 0, 73, 80, 8, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
-const FILE_POINTER_OFFSET: usize = 22;
+pub(crate) const FILE_POINTER_OFFSET: usize = 22;
 
 /// `SVFeaturesHeader`: what the container's header block holds.
 pub struct SvFeaturesHeader<'a> {
@@ -68,7 +68,7 @@ struct IndexEntry {
 }
 
 /// `isNewBlock`: the two virtual offsets name different compressed blocks.
-fn is_new_block(before: u64, after: u64) -> bool {
+pub(crate) fn is_new_block(before: u64, after: u64) -> bool {
     (before ^ after) & !0xffff != 0
 }
 

@@ -10,18 +10,23 @@
 mod stream;
 
 use gatk_barclay::Parser;
+use gatk_engine::feature_reader::read_vcf;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
 use gatk_tools::split_vcfs::{split_stream, RecordType, Split, SplitError};
-use htsjdk_vcf::reader::read_vcf;
 
-use super::vcf_format_converter::output_type;
 use super::{
-    assert_readable, record_features, thrown, vcf_text, virtual_offsets, write_vcf, TabixChecks,
+    assert_readable, header_as_read, output_type, read_refusal, record_features, thrown, vcf_text,
+    virtual_offsets, write_vcf, TabixChecks,
 };
-use crate::runners::{argument, dictionary_from_any, flag, output_compression, write_variant_file};
+use crate::runners::{argument, flag, output_compression, write_variant_file};
 
-fn block(path: &str) -> bool {
-    path.ends_with(".vcf.gz") || path.ends_with(".vcf.bgz")
+fn block(output: &str) -> bool {
+    variant_format(output) == Some(VariantFormat::BlockCompressed)
+}
+
+fn bcf(output: &str) -> bool {
+    variant_format(output) == Some(VariantFormat::Bcf)
 }
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -29,14 +34,24 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let snp_output = argument(parser, "SNP_OUTPUT").unwrap_or_default();
     let indel_output = argument(parser, "INDEL_OUTPUT").unwrap_or_default();
     assert_readable(&input)?;
+    header_as_read(&input, &[&snp_output, &indel_output])?;
     // The streaming path writes text only; a BCF on either side takes the exact path.
-    let any_bcf = [&input, &snp_output, &indel_output]
-        .iter()
-        .any(|path| crate::bcf::is_bcf(path));
+    let any_bcf = crate::bcf::is_bcf(&input) || bcf(&snp_output) || bcf(&indel_output);
     if !any_bcf && stream::split(parser, &input, &snp_output, &indel_output) {
         return Ok(0);
     }
     exact(parser, &input, &snp_output, &indel_output)
+}
+
+/// `SEQUENCE_DICTIONARY`'s sequences and their lengths.
+fn given(parser: &Parser) -> Result<Option<Vec<(String, i32)>>, Thrown> {
+    let given = super::given_dictionary(parser)?;
+    Ok(given.map(|sequences| {
+        let sequences = sequences.into_iter();
+        sequences
+            .map(|record| (record.name, record.length))
+            .collect()
+    }))
 }
 
 /// The run with the whole input in hand, which is what decides every refusal.
@@ -48,17 +63,11 @@ fn exact(
 ) -> Result<i32, Thrown> {
     let text = vcf_text(input)?;
     let create_index = flag(parser, "CREATE_INDEX");
-    // Read through `SamReaderFactory`, as a SAM header.
-    let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => Some(
-            dictionary_from_any(&path)?
-                .into_iter()
-                .map(|record| (record.name.clone(), record.length))
-                .collect(),
-        ),
+    let given = given(parser)?;
+    let refuse = |error: SplitError| {
+        let refusal = thrown(error.java_class(), error.message());
+        read_refusal(&[input.to_string()], refusal)
     };
-    let refuse = |error: SplitError| thrown(error.java_class(), error.message());
     // The library's own dictionary check is the header's; a given dictionary answers it instead.
     // The reader and the dictionary refuse before the two writers are built and refuse a name.
     let written = split_stream(
@@ -75,7 +84,7 @@ fn exact(
     // `writeHeader` on both writers comes before the first record is read, and a BCF one refuses
     // a header with no contig line there.
     for output in [&snp_output, &indel_output] {
-        if crate::bcf::is_bcf(output) {
+        if bcf(output) {
             let header = read_vcf(&written.snps)
                 .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?
                 .header;
@@ -169,7 +178,7 @@ type Positions = (Box<dyn Fn(usize) -> i64>, i64);
 /// BGZF virtual offset, which at close is the start of the empty block that ends it, because the
 /// index is finalised before that block counts.
 fn file_positions(parser: &Parser, text: &str, output: &str) -> Result<Positions, Thrown> {
-    if crate::bcf::is_bcf(output) {
+    if bcf(output) {
         let (starts, end) = crate::bcf::positions(text)?;
         let at: std::collections::HashMap<usize, i64> = record_features(text)
             .map(|(offset, ..)| offset)
@@ -180,12 +189,19 @@ fn file_positions(parser: &Parser, text: &str, output: &str) -> Result<Positions
             end,
         ));
     }
+    // `vcf_text::written` makes a byte of each character.
+    let more: Vec<usize> = (text.bytes().enumerate())
+        .filter(|(_, byte)| byte & 0xc0 == 0x80)
+        .map(|(offset, _)| offset)
+        .collect();
+    let place = move |offset| offset - more.partition_point(|&at| at < offset);
     if !block(output) {
-        return Ok((Box::new(|offset| offset as i64), text.len() as i64));
+        let end = place(text.len()) as i64;
+        return Ok((Box::new(move |offset| place(offset) as i64), end));
     }
     let (level, _) = output_compression(parser);
     let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-    std::io::Write::write_all(&mut writer, text.as_bytes())
+    std::io::Write::write_all(&mut writer, &gatk_engine::vcf_text::written(text))
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
     let compressed = writer
         .finish()
@@ -193,7 +209,9 @@ fn file_positions(parser: &Parser, text: &str, output: &str) -> Result<Positions
     let end = compressed
         .len()
         .saturating_sub(gatk_engine::bgzf::EOF_BLOCK.len());
-    Ok((Box::new(virtual_offsets(&compressed)), (end as i64) << 16))
+    let at = virtual_offsets(&compressed);
+    let end = (end as i64) << 16;
+    Ok((Box::new(move |offset| at(place(offset))), end))
 }
 
 #[cfg(test)]

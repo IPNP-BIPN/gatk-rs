@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use gatk_engine::lean_record::AsRead;
+use htsjdk_bam::cigar::CigarElement;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::TagValue;
 
 /// How an item goes to a run on disk and comes back.
 pub trait Spill: Sized {
@@ -351,12 +353,20 @@ impl SortedRead {
                 + 2 * record.read_bases.len()
                 + 128,
         );
+        // What SAM text has room for and a BAM record reads back as something else: a zero inside a
+        // text, and an operation of more than 28 bits.
+        let changes = || {
+            let ends = |value: &TagValue| matches!(value, TagValue::Str(it) if it.contains('\0'));
+            let long = |element: &CigarElement| element.length >= 1 << 28;
+            record.tags.iter().any(|(_, value)| ends(value))
+                || record.cigar.elements.iter().any(long)
+        };
         match record.encode_into(&mut bytes) {
-            Ok(()) => SortedRead::Encoded {
+            Ok(()) if !changes() => SortedRead::Encoded {
                 place: file_order(record.reference_index, record.alignment_start),
                 bytes: bytes.into_boxed_slice(),
             },
-            Err(_) => SortedRead::Whole(Box::new(record)),
+            _ => SortedRead::Whole(Box::new(record)),
         }
     }
 
@@ -398,6 +408,16 @@ impl SortedRead {
                 _ => unreachable!("a read this run encoded decodes"),
             },
             SortedRead::Whole(record) => *record,
+        }
+    }
+
+    /// The reference index of the read, and of its mate.
+    pub fn contigs(&self) -> [i32; 2] {
+        match self {
+            SortedRead::Encoded { bytes, .. } => {
+                [REFERENCE_INDEX, MATE_REFERENCE_INDEX].map(|at| int(bytes, at))
+            }
+            SortedRead::Whole(record) => [record.reference_index, record.mate_reference_index],
         }
     }
 
@@ -621,7 +641,9 @@ impl Spill for SortedRead {
                 out.extend_from_slice(&(qualities.len() as u32).to_le_bytes());
                 out.extend_from_slice(&qualities);
                 record.encode_into(out).map_err(|error| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+                    let (class, message) = crate::sam_output::not_encoded(&record.read_name, error);
+                    let refusal = format!("{class}: {message}");
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, refusal)
                 })
             }
         }
@@ -859,6 +881,18 @@ mod tests {
         }
         assert!(SortedRead::unspill(&mut input).unwrap().is_none());
         assert_eq!(input.bytes().count(), 0);
+    }
+
+    #[test]
+    fn a_read_that_bam_would_change_is_kept_whole() {
+        let mut text = reads().remove(0);
+        let tag = htsjdk_bam::tag::Tag::new(b"RG");
+        text.tags.insert(tag, TagValue::Str("g1\0".to_string()));
+        let mut long = reads().remove(0);
+        long.cigar.elements[0].length = 1 << 28;
+        for read in [text, long] {
+            assert_eq!(SortedRead::new(read.clone()).into_record(), read);
+        }
     }
 
     #[test]

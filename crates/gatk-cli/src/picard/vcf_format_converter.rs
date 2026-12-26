@@ -1,8 +1,7 @@
 //! `VcfFormatConverter.doWork`, over [`gatk_tools::vcf_format_converter`].
 //!
-//! The output's format is the writer builder's guess from its name: `.vcf` is text, `.vcf.gz` and
-//! `.vcf.bgz` are BGZF, `.bcf` is `BCF2Writer`'s (see [`crate::bcf`]), and anything else is the
-//! builder's refusal. `REQUIRE_INDEX` looks for the index the reader would open: a `.tbi` beside a
+//! The output's format is the writer builder's guess from its name: see [`super::output_type`]; a
+//! BCF is `BCF2Writer`'s (see [`crate::bcf`]). `REQUIRE_INDEX` looks for the index the reader would open: a `.tbi` beside a
 //! block-compressed name, else `.idx`, which is a BCF's too.
 
 use gatk_barclay::Parser;
@@ -10,7 +9,8 @@ use gatk_tools::main_entry::Thrown;
 use gatk_tools::vcf_format_converter::{convert, Arguments, Input};
 
 use super::{
-    absolute, assert_readable, assert_writable, thrown, vcf_lines, vcf_text, write_vcf, VcfStream,
+    absolute, assert_readable, assert_writable, read_refusal, thrown, vcf_lines, vcf_text,
+    write_vcf, VcfStream,
 };
 use crate::runners::{argument, flag};
 use crate::vcf_stream::{Body, Records};
@@ -43,8 +43,12 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
             create_index,
         },
     )
-    .map_err(|error| thrown(error.java_class(), error.message()))?;
-    output_type(&output)?;
+    .map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     write_vcf(parser, &output, &converted, create_index)?;
     Ok(0)
 }
@@ -54,7 +58,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
 fn streamed(parser: &Parser, input: &str, output: &str, create_index: bool) -> Option<()> {
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
     let has_dictionary = file
         .header
         .lines
@@ -63,26 +67,9 @@ fn streamed(parser: &Parser, input: &str, output: &str, create_index: bool) -> O
     if create_index && !has_dictionary {
         return None;
     }
-    output_type(output).ok()?;
     let mut out = VcfStream::create(parser, output, &file.header, create_index, None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    for record in Records::new(Body::Stream(lines), &file, header_lines).deferring(&file) {
         out.write(&record.ok()?)?;
     }
     out.finish(parser)
-}
-
-/// `VariantContextWriterBuilder.build()`'s refusal of a name it cannot infer a format from.
-pub(super) fn output_type(output: &str) -> Result<(), Thrown> {
-    if [".vcf", ".vcf.gz", ".vcf.bgz", ".bcf"]
-        .iter()
-        .any(|extension| output.ends_with(extension))
-    {
-        return Ok(());
-    }
-    Err(thrown(
-        "java.lang.IllegalArgumentException",
-        "Output format type is not set, or could not be inferred from the output path. If a \
-         path was used, does it have a valid VCF extension (.vcf, .vcf.gz, .vcf.bgz, .bcf)?"
-            .to_string(),
-    ))
 }

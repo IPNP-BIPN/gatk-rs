@@ -143,7 +143,8 @@ fn evidence_row(label: &str, tumor_log_odds: Option<&[f64]>) -> String {
         &genotypes([vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]]),
         &alternates(),
         1,
-    );
+    )
+    .expect("one depth per allele");
     let list = probabilities
         .iter()
         .map(|value| java_double_to_string(*value))

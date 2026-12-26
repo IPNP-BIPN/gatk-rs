@@ -126,10 +126,38 @@ pub fn trim_interval_to_contig(
 pub enum ParseError {
     /// The query names no contig the dictionary declares.
     UnknownContig(String),
-    /// Two valid readings, for instance a contig literally named like an interval query.
-    Ambiguous(String),
-    /// The positions are not a valid interval, or did not parse as numbers.
-    MalformedPositions(String),
+    /// Two valid readings, for instance a contig literally named like an interval query, and their
+    /// contigs.
+    Ambiguous(String, String),
+    /// The positions are not a valid interval, or did not parse as numbers, and what Java says of it.
+    MalformedPositions(String, String),
+    /// A whole contig whose length the dictionary does not say, as one read from a feature index
+    /// or from a `##contig` line without one: `SimpleInterval` refuses `1-0`.
+    NoLength(String),
+}
+
+impl ParseError {
+    /// The message of the `UserException.MalformedGenomeLoc`.
+    pub fn message(&self) -> String {
+        let said = match self {
+            ParseError::UnknownContig(query) => {
+                format!("Query interval \"{query}\" is not valid for this input.")
+            }
+            ParseError::Ambiguous(query, contigs) => format!(
+                "The query interval \"{query}\" is ambiguous and can be interpreted as a query \
+                 against more than one contig: \"{contigs}\". The ambiguity can be resolved by \
+                 providing the interval in a BED file (using zero-based, half-open coordinates)."
+            ),
+            ParseError::MalformedPositions(query, what) => {
+                format!("Failed to parse Genome Location string: {query}: {what}")
+            }
+            ParseError::NoLength(contig) => format!(
+                "Failed to parse Genome Location string: {contig}: Invalid interval. \
+                 Contig:{contig} start:1 end:0"
+            ),
+        };
+        format!("Badly formed genome unclippedLoc: {said}")
+    }
 }
 
 /// `IntervalUtils.getResolvedIntervals`: every valid reading of one query string.
@@ -147,59 +175,76 @@ pub fn resolved_intervals(query: &str, header: &SamHeader) -> Vec<SimpleInterval
         });
     }
 
-    // The last colon, not the first: a contig name may contain colons of its own.
-    let Some(last_colon) = query.rfind(CONTIG_SEPARATOR) else {
-        return resolved;
-    };
-    let prefix = &query[..last_colon];
-    let Some(prefix_sequence) = header.sequences.iter().find(|s| s.name == prefix) else {
-        return resolved;
-    };
-
-    let last_dash = query.rfind(START_END_SEPARATOR);
-    let positions = if let Some(rest) = query.strip_suffix(END_OF_CONTIG) {
-        // "prefix:nnn+" runs to the end of the contig.
-        SimpleInterval::parse_position(&rest[last_colon + 1..])
-            .map(|start| (start, prefix_sequence.length))
-    } else if last_dash.is_some_and(|dash| dash > last_colon) {
-        let dash = last_dash.unwrap();
-        SimpleInterval::parse_position(&query[last_colon + 1..dash])
-            .zip(SimpleInterval::parse_position(&query[dash + 1..]))
-    } else {
-        SimpleInterval::parse_position(&query[last_colon + 1..]).map(|start| (start, start))
-    };
-
     // A number that does not parse is only an error when there is no other reading: a query that
     // is also a contig name survives its own malformed suffix, with a warning upstream.
-    if let Some((start, end)) = positions {
-        if SimpleInterval::is_valid(start, end) {
-            resolved.push(SimpleInterval {
-                contig: prefix.to_string(),
-                start,
-                end,
-            });
-        }
+    if let Some(Ok(interval)) = on_contig(query, header) {
+        resolved.push(interval);
     }
     resolved
+}
+
+/// The reading of `query` as positions on the contig before its last colon, `None` where the
+/// dictionary has no such contig, or why the positions are refused.
+fn on_contig(query: &str, header: &SamHeader) -> Option<Result<SimpleInterval, String>> {
+    // The last colon, not the first: a contig name may contain colons of its own.
+    let last_colon = query.rfind(CONTIG_SEPARATOR)?;
+    let contig = &query[..last_colon];
+    let sequence = header.sequences.iter().find(|s| s.name == contig)?;
+    let position = |text: &str| {
+        SimpleInterval::parse_position(text)
+            .ok_or_else(|| format!("For input string: \"{}\"", text.replace(',', "")))
+    };
+    let last_dash = query.rfind(START_END_SEPARATOR);
+    let positions = || -> Result<(i32, i32), String> {
+        Ok(if let Some(rest) = query.strip_suffix(END_OF_CONTIG) {
+            // "prefix:nnn+" runs to the end of the contig.
+            (position(&rest[last_colon + 1..])?, sequence.length)
+        } else if let Some(dash) = last_dash.filter(|dash| *dash > last_colon) {
+            (
+                position(&query[last_colon + 1..dash])?,
+                position(&query[dash + 1..])?,
+            )
+        } else {
+            let start = position(&query[last_colon + 1..])?;
+            (start, start)
+        })
+    };
+    Some(positions().and_then(|(start, end)| {
+        SimpleInterval::new(contig, start, end)
+            .ok_or_else(|| format!("Invalid interval. Contig:{contig} start:{start} end:{end}"))
+    }))
 }
 
 /// `GenomeLocParser.parseGenomeLoc`: one query string to one interval, or an error.
 pub fn parse_interval(query: &str, header: &SamHeader) -> Result<SimpleInterval, ParseError> {
     let query = query.trim();
     let resolved = resolved_intervals(query, header);
+    if resolved.iter().any(|interval| interval.end < 1) {
+        return Err(ParseError::NoLength(query.to_string()));
+    }
     match resolved.len() {
         // The reference distinguishes these two: an unknown contig and a malformed position are
         // different messages, and the second only surfaces when nothing else parsed.
-        0 => {
-            let contig = query.split(CONTIG_SEPARATOR).next().unwrap_or(query);
-            if header.sequences.iter().any(|s| s.name == contig) {
-                Err(ParseError::MalformedPositions(query.to_string()))
-            } else {
-                Err(ParseError::UnknownContig(query.to_string()))
+        0 => Err(match on_contig(query, header) {
+            Some(Err(what)) => ParseError::MalformedPositions(query.to_string(), what),
+            _ => ParseError::UnknownContig(query.to_string()),
+        }),
+        1 => {
+            let mut only = resolved.into_iter().next().unwrap();
+            // The end that a `SimpleInterval` of a whole contig prints: the contig's own is meant.
+            if only.end == i32::MAX {
+                let own = header.sequences.iter().find(|s| s.name == only.contig);
+                only.end = own.map_or(only.end, |sequence| sequence.length);
             }
+            Ok(only)
         }
-        1 => Ok(resolved.into_iter().next().unwrap()),
-        _ => Err(ParseError::Ambiguous(query.to_string())),
+        _ => {
+            let contigs: Vec<&str> = resolved.iter().map(|one| one.contig.as_str()).collect();
+            Err(ParseError::Ambiguous(
+                query.to_string(),
+                contigs.join(" or "),
+            ))
+        }
     }
 }
 
@@ -346,6 +391,15 @@ mod tests {
         assert_eq!((parsed.start, parsed.end), (1900, 2000));
     }
 
+    /// `new SimpleInterval("chr1")` prints as `chr1:1-2147483647`, and GATK's tests give that to `-L`.
+    #[test]
+    fn the_largest_end_is_the_end_of_the_contig() {
+        let parsed = parse_interval("chr1:1900-2147483647", &header()).unwrap();
+        assert_eq!((parsed.start, parsed.end), (1900, 2000));
+        let one_less = parse_interval("chr1:1900-2147483646", &header()).unwrap();
+        assert_eq!(one_less.end, 2147483646);
+    }
+
     #[test]
     fn commas_are_stripped_from_positions() {
         let parsed = parse_interval("chr1:1,000-1,200", &header()).unwrap();
@@ -375,8 +429,31 @@ mod tests {
         header.sequences.push(SequenceRecord::new("chr1:100", 500));
         assert_eq!(
             parse_interval("chr1:100", &header),
-            Err(ParseError::Ambiguous("chr1:100".to_string()))
+            Err(ParseError::Ambiguous(
+                "chr1:100".to_string(),
+                "chr1:100 or chr1".to_string()
+            ))
         );
+    }
+
+    /// GATK 4.7.0.0's words.
+    #[test]
+    fn malformed_positions_say_what_java_says() {
+        for (query, what) in [
+            ("20-10", "Invalid interval. Contig:chr1 start:20 end:10"),
+            ("0-5", "Invalid interval. Contig:chr1 start:0 end:5"),
+            ("x-5", "For input string: \"x\""),
+            ("5-x", "For input string: \"x\""),
+            ("5-", "For input string: \"\""),
+            ("-5", "For input string: \"\""),
+        ] {
+            let refused = parse_interval(&format!("chr1:{query}"), &header()).unwrap_err();
+            let expected = format!(
+                "Badly formed genome unclippedLoc: Failed to parse Genome Location string: \
+                 chr1:{query}: {what}"
+            );
+            assert_eq!(refused.message(), expected);
+        }
     }
 
     /// Adjacent intervals merge under ALL and stay apart under OVERLAPPING_ONLY.

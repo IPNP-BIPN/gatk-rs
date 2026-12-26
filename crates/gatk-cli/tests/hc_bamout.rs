@@ -74,6 +74,15 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
     dir.join("input.bam").to_string_lossy().to_string()
 }
 
+fn sam_text(bam: &std::path::Path) -> String {
+    let bytes = std::fs::read(bam).expect("the bamout");
+    let raw = gatk_engine::bgzf::decompress_all(&bytes).expect("a BGZF file");
+    let mut reader = htsjdk_bam::reader::BamReader::new(&raw).expect("a BAM");
+    let header = reader.header.text.clone();
+    let records: Vec<_> = reader.by_ref().map(|r| r.expect("a record")).collect();
+    htsjdk_bam::sam_file::write_sam(&header, &records).expect("SAM text")
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
@@ -91,6 +100,12 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     };
     let (e2e_reference, e2e_bam) = set("e2e", &["chr1", "chr2"]);
     let e2e = (e2e_bam.as_str(), e2e_reference.as_str());
+    let no_reference = [
+        "--use-pdhmm",
+        "--disable-optimizations",
+        "-L",
+        "chr1:1100-1350",
+    ];
     let runs: Vec<Run<'_>> = vec![
         ("hc-bamout", "HaplotypeCaller", e2e, vec![]),
         (
@@ -139,6 +154,32 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
                 "-L",
                 "chr1:1100-1350",
             ],
+        ),
+        (
+            "hc-bamout-pdhmm-no-reference",
+            "HaplotypeCaller",
+            e2e,
+            no_reference.to_vec(),
+        ),
+        (
+            "hc-bamout-pdhmm-no-reference-no-reads",
+            "HaplotypeCaller",
+            e2e,
+            [
+                &no_reference[..],
+                &["--bam-writer-type", "CALLED_HAPLOTYPES_NO_READS"],
+            ]
+            .concat(),
+        ),
+        (
+            "hc-bamout-pdhmm-no-reference-all",
+            "HaplotypeCaller",
+            e2e,
+            [
+                &no_reference[..],
+                &["--bam-writer-type", "ALL_POSSIBLE_HAPLOTYPES"],
+            ]
+            .concat(),
         ),
         ("ramped-bamout", "RampedHaplotypeCaller", e2e, vec![]),
         ("mutect2-bamout", "Mutect2", e2e, vec![]),
@@ -189,6 +230,8 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
                 "{case}: {}",
                 outcome.stderr
             );
+            // What was written before the refusal stays.
+            assert_eq!(sam_text(&bamout), section(&text, "bam", case), "{case}");
             continue;
         }
         assert_eq!(outcome.status, 0, "{case}: {}", outcome.stderr);
@@ -205,13 +248,11 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .collect();
         assert_eq!(body, section(&text, "out", case), "{case}");
         // The bamout, as SAM text, and its index.
-        let bytes = std::fs::read(&bamout).expect("the bamout");
-        let raw = gatk_engine::bgzf::decompress_all(&bytes).expect("a BGZF file");
-        let mut reader = htsjdk_bam::reader::BamReader::new(&raw).expect("a BAM");
-        let header = reader.header.text.clone();
-        let records: Vec<_> = reader.by_ref().map(|r| r.expect("a record")).collect();
-        let sam = htsjdk_bam::sam_file::write_sam(&header, &records).expect("SAM text");
-        assert_eq!(sam, section(&text, "bam", case), "{case} bamout");
+        assert_eq!(
+            sam_text(&bamout),
+            section(&text, "bam", case),
+            "{case} bamout"
+        );
         let indexed = dir.join(format!("bamout-{case}.bai")).exists();
         assert_eq!(
             indexed.to_string(),

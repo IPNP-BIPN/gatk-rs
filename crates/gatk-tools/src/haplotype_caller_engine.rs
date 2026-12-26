@@ -16,8 +16,10 @@
 //!
 //! The force-calling and pileup-detection branches are not ported.
 
+use gatk_engine::alignment_state::MalformedRead;
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
-use gatk_engine::locus_iterator::AlignmentContext;
+use gatk_engine::interval::SimpleInterval;
+use gatk_engine::locus_iterator::{pieces_of, AlignmentContext, Piece};
 use gatk_engine::math_utils::{max_element_index, qual_to_prob};
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::read_pileup::ReadPileup;
@@ -30,6 +32,7 @@ use htsjdk_vcf::variant::{Genotype, VariantContext};
 
 use crate::calculate_genotype_posteriors::gls_to_pls;
 use crate::genotyping_engine::{Configuration, EngineError, GenotypingEngine, SubsetMethod};
+use crate::reference_confidence_model::RefVsAnyTerms;
 
 /// `HaplotypeCallerEngine.AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD`.
 const AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD: f64 = 6.0;
@@ -76,7 +79,7 @@ pub struct IsActiveArguments {
     pub indel_heterozygosity: f64,
     pub heterozygosity_standard_deviation: f64,
     pub standard_confidence_for_calling: f64,
-    pub max_alternate_alleles: usize,
+    pub max_alternate_alleles: i32,
     pub min_base_quality_score: u8,
     pub ref_model_deletion_quality: u8,
     /// `flowBasedModel`: a likelihood engine of the flow-based kind, under which a deletion below
@@ -122,6 +125,7 @@ impl RunningAverage {
 }
 
 /// The active-region evaluator: `isActive` with the engine it builds for it.
+#[derive(Clone)]
 pub struct ActiveRegionEvaluator {
     arguments: IsActiveArguments,
     ploidy: usize,
@@ -129,7 +133,9 @@ pub struct ActiveRegionEvaluator {
     engine: GenotypingEngine,
     samples: Vec<String>,
     // What each pileup element adds to each genotype, per quality and alternate-ness.
-    terms: crate::reference_confidence_model::RefVsAnyTerms,
+    terms: RefVsAnyTerms,
+    /// The last locus' likelihoods, to be written over.
+    likelihoods: Vec<f64>,
 }
 
 impl ActiveRegionEvaluator {
@@ -147,10 +153,12 @@ impl ActiveRegionEvaluator {
         };
         let calculator = AlleleFrequencyCalculator::make_calculator(&priors);
         let configuration = Configuration {
-            standard_confidence_for_calling: MAXMIN_CONFIDENCE_FOR_ACTIVE_REGION_DISCOVERY
-                .min(arguments.standard_confidence_for_calling),
+            standard_confidence_for_calling: gatk_engine::math_utils::java_min(
+                MAXMIN_CONFIDENCE_FOR_ACTIVE_REGION_DISCOVERY,
+                arguments.standard_confidence_for_calling,
+            ),
             max_alternate_alleles: arguments.max_alternate_alleles,
-            sample_ploidy: ploidy,
+            sample_ploidy: ploidy as i32,
             annotate_number_of_alleles_discovered: false,
             emit_all_active_sites: false,
             allele_specific: false,
@@ -165,12 +173,17 @@ impl ActiveRegionEvaluator {
             AlleleFrequencyCalculator::make_calculator(&priors),
         );
         ActiveRegionEvaluator {
+            terms: RefVsAnyTerms::new(
+                ploidy,
+                arguments.min_base_quality_score,
+                arguments.active_region_alt_multiplier,
+            ),
             arguments,
             ploidy,
             calculator,
             engine,
             samples,
-            terms: crate::reference_confidence_model::RefVsAnyTerms::new(ploidy),
+            likelihoods: Vec::new(),
         }
     }
 
@@ -212,33 +225,86 @@ impl ActiveRegionEvaluator {
                 original_active_prob: 0.0,
             });
         }
+        // `QualityUtils.qualToProbLog10` has no row for the byte -1.
+        if self.arguments.ref_model_deletion_quality == u8::MAX
+            && (context.pileup.elements.iter()).any(|element| element.is_deletion())
+            && !(self.arguments.flow_based_model
+                && self.arguments.min_base_quality_score as i8 >= -1)
+        {
+            return Err(EngineError::Runtime {
+                class: "java.lang.ArrayIndexOutOfBoundsException".to_string(),
+                message: "Index 255 out of bounds for length 255".to_string(),
+            });
+        }
         let mut soft_clips = RunningAverage::default();
-        // `splitContextBySampleName`: the one sample takes the whole pileup, as is; its genotype
-        // is read back only for its likelihoods, which are the PLs over -10.
+        // `splitContextBySampleName`: the one sample takes the whole pileup, as is.
         let (prob, first_gls) = if self.samples.len() == 1 {
             let mut first_gls =
                 self.ref_vs_any_likelihoods(&context.pileup, ref_base, &mut soft_clips);
-            pls_as_gls_in_place(&mut first_gls);
-            let prob = self
-                .calculator
-                .calculate_single_sample_biallelic_non_ref_posterior(&first_gls, true);
-            (prob, first_gls)
+            (self.only_sample_prob(&mut first_gls), first_gls)
         } else {
             self.multi_sample_prob(context, ref_base, header, &mut soft_clips)?
         };
-        let mean = soft_clips.mean();
-        let kind = if mean > AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD {
-            ActivityType::HighQualitySoftClips
-        } else {
-            ActivityType::None
-        };
-        let max = max_element_index(&first_gls, 0, first_gls.len());
-        Ok(ActivityState {
-            prob,
-            kind,
-            result_value: Some(mean),
-            original_active_prob: first_gls[max] - first_gls[0],
-        })
+        let state = activity_state(prob, &first_gls, &soft_clips);
+        self.likelihoods = first_gls;
+        Ok(state)
+    }
+
+    /// [`Self::is_active`] of each locus of `interval`, `None` where no read covers it, for a run
+    /// of one sample: what its pileups add up to, added up one read after the other
+    /// ([`pieces_of`]).
+    ///
+    /// `reads`, in the order of the pileups, hold all those over the interval, and `bases` are the
+    /// reference's there.
+    pub fn are_active(
+        &mut self,
+        reads: &[&BamRecord],
+        interval: &SimpleInterval,
+        bases: &[u8],
+    ) -> Result<Vec<Option<ActivityState>>, MalformedRead> {
+        let count = (interval.start..=interval.end).count();
+        let width = self.terms.width;
+        // Of each locus: whether a read covers it, its sums, and its soft clips.
+        let (mut covered, mut sums) = (vec![false; count], vec![0.0; count * width]);
+        let mut soft_clips = vec![RunningAverage::default(); count];
+        for read in reads {
+            pieces_of(read, (interval.start, interval.end), |piece| match piece {
+                Piece::Run(run) => {
+                    let at = (run.locus - interval.start) as usize;
+                    let ref_bases = &bases[at..][..run.bases.len()];
+                    covered[at..at + run.bases.len()].fill(true);
+                    (self.terms).add_run(&mut sums[at * width..], &run, ref_bases);
+                }
+                Piece::One(position, element) => {
+                    let at = (position - interval.start) as usize;
+                    covered[at] = true;
+                    self.add(
+                        &element,
+                        bases[at],
+                        &mut sums[at * width..(at + 1) * width],
+                        &mut soft_clips[at],
+                    );
+                }
+            })?;
+        }
+        let loci = covered.into_iter().zip(sums.chunks_exact_mut(width));
+        let states = loci.zip(&soft_clips).map(|((covered, sums), soft_clips)| {
+            covered.then(|| {
+                self.terms.take_ploidy_off(sums);
+                let likelihoods = &mut sums[..=self.ploidy];
+                let prob = self.only_sample_prob(likelihoods);
+                activity_state(prob, likelihoods, soft_clips)
+            })
+        });
+        Ok(states.collect())
+    }
+
+    /// The active probability of the one sample, whose genotype is read back only for its
+    /// likelihoods: these become the PLs over -10.
+    fn only_sample_prob(&self, likelihoods: &mut [f64]) -> f64 {
+        pls_as_gls_in_place(likelihoods);
+        self.calculator
+            .calculate_single_sample_biallelic_non_ref_posterior(likelihoods, true)
     }
 
     /// [`Self::is_active`] past the split, with more than one sample: the active probability and
@@ -300,43 +366,61 @@ impl ActiveRegionEvaluator {
         ref_base: u8,
         soft_clips: &mut RunningAverage,
     ) -> Vec<f64> {
-        let count = self.ploidy + 1;
-        let log10_ploidy = self.terms.log10_ploidy;
-        let mut likelihoods = vec![0.0; count];
-        let mut read_count = 0usize;
+        let mut likelihoods = std::mem::take(&mut self.likelihoods);
+        likelihoods.clear();
+        likelihoods.resize(self.terms.width, 0.0);
         for element in &pileup.elements {
-            let qual = if element.is_deletion() {
-                self.arguments.ref_model_deletion_quality
-            } else {
-                element.qual()
-            };
-            if (qual as i8) <= (self.arguments.min_base_quality_score as i8)
-                && (self.arguments.flow_based_model || !element.is_deletion())
-            {
-                continue;
-            }
-            read_count += 1;
-            let is_alt = is_alt_before_assembly(element, ref_base);
-            let weight = if is_alt {
-                self.arguments.active_region_alt_multiplier
-            } else {
-                1.0
-            };
-            for (slot, term) in likelihoods.iter_mut().zip(self.terms.get(qual, is_alt)) {
-                *slot += weight * term;
-            }
-            if is_alt && element.is_next_to_soft_clip() {
-                soft_clips.add(f64::from(count_high_quality_soft_clips(
-                    element.read,
-                    HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD,
-                )));
-            }
+            self.add(element, ref_base, &mut likelihoods, soft_clips);
         }
-        let denominator = read_count as f64 * log10_ploidy;
-        for value in &mut likelihoods {
-            *value -= denominator;
-        }
+        self.terms.take_ploidy_off(&mut likelihoods);
+        likelihoods.pop();
         likelihoods
+    }
+
+    /// What one element of the pileup adds to its sums.
+    #[inline]
+    fn add(
+        &mut self,
+        element: &PileupElement<'_>,
+        ref_base: u8,
+        sums: &mut [f64],
+        soft_clips: &mut RunningAverage,
+    ) {
+        let qual = if element.is_deletion() {
+            self.arguments.ref_model_deletion_quality
+        } else {
+            element.qual()
+        };
+        if (qual as i8) <= (self.arguments.min_base_quality_score as i8)
+            && (self.arguments.flow_based_model || !element.is_deletion())
+        {
+            return;
+        }
+        let is_alt = is_alt_before_assembly(element, ref_base);
+        self.terms.add(sums, qual, is_alt);
+        if is_alt && element.is_next_to_soft_clip() {
+            soft_clips.add(f64::from(count_high_quality_soft_clips(
+                element.read,
+                HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD,
+            )));
+        }
+    }
+}
+
+/// `ActivityProfileState`, from the active probability and the first genotype's likelihoods.
+fn activity_state(prob: f64, first_gls: &[f64], soft_clips: &RunningAverage) -> ActivityState {
+    let mean = soft_clips.mean();
+    let kind = if mean > AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD {
+        ActivityType::HighQualitySoftClips
+    } else {
+        ActivityType::None
+    };
+    let max = max_element_index(first_gls, 0, first_gls.len());
+    ActivityState {
+        prob,
+        kind,
+        result_value: Some(mean),
+        original_active_prob: first_gls[max] - first_gls[0],
     }
 }
 

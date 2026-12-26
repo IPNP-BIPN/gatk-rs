@@ -16,13 +16,16 @@ use gatk_engine::assembly_based_caller_utils::{finalize_region, FinalizeArgument
 use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimResult};
 use gatk_engine::assembly_result_set::{AssemblyResultSet, ResultSetError};
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::java_exception::PORT_FAILURE;
 use gatk_engine::read_pileup::sample_name;
 use gatk_engine::read_realignment::realign_reads_to_their_best_haplotype;
 use gatk_engine::read_threading_assembler::{
     AssemblerError, AssemblerSettings, ReadThreadingAssembler,
 };
+use gatk_engine::reference::ContigBases;
 use gatk_engine::smith_waterman::{
     SmithWatermanAligner, SwParameters, ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS,
     NEW_SW_PARAMETERS, STANDARD_NGS,
@@ -35,7 +38,8 @@ use crate::reference_confidence_model::{calculate_ref_confidence_records, RefRec
 
 use crate::genotyping_engine::GenotypingEngine;
 use crate::hc_genotyping::{
-    assign_genotype_likelihoods_full, CallAnnotator, HcGenotypingArguments,
+    assign_genotype_likelihoods_full, BamoutTags, CallAnnotator, Features, HcGenotypingArguments,
+    RegionResources,
 };
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
@@ -54,6 +58,24 @@ pub enum RegionAssemblyError {
     NoVariationPresent,
     /// A later stage of `callRegion`, with its message.
     Calling(String),
+}
+
+impl AsException for RegionAssemblyError {
+    fn exception(&self) -> String {
+        match self {
+            Self::Finalize(error) => error.exception(),
+            Self::Assembler(error) => error.exception(),
+            Self::IllegalState(message) => format!("java.lang.IllegalStateException: {message}"),
+            Self::NoVariationPresent => {
+                "java.lang.IllegalStateException: There is no variation present.".to_string()
+            }
+            // A stage that names no class of its own is one GATK has no text for.
+            Self::Calling(message) => match class_and_message(message) {
+                Some(_) => message.clone(),
+                None => format!("{PORT_FAILURE}: {message}"),
+            },
+        }
+    }
 }
 
 /// `HaplotypeCallerEngine.READ_LENGTH_FILTER_THRESHOLD`.
@@ -88,7 +110,7 @@ pub fn assembly_region_rows(region: &AssemblyRegion) -> String {
 pub struct CallRegionContext<'a> {
     pub header: &'a SamHeader,
     pub samples: &'a [String],
-    pub contig_bases: &'a [u8],
+    pub contig_bases: ContigBases<'a>,
     pub assembly: &'a RegionAssemblyArguments,
     pub assembler: &'a ReadThreadingAssembler,
     pub aligner: &'a (dyn SmithWatermanAligner + Sync),
@@ -98,7 +120,7 @@ pub struct CallRegionContext<'a> {
     pub stepwise_engine: Option<&'a crate::flow_likelihood_engine::ReadLikelihoodEngine>,
     pub genotyping: &'a HcGenotypingArguments,
     /// `--mapping-quality-threshold-for-genotyping`, 20 by default.
-    pub mapping_quality_threshold: u8,
+    pub mapping_quality_threshold: i32,
     /// RampedHaplotypeCaller's off ramp: the region's state is written to it at the ramp's point,
     /// and the region answers no calls.
     pub off_ramp: Option<&'a std::sync::Mutex<crate::ramp_files::OffRamp>>,
@@ -150,6 +172,8 @@ pub struct PdContext<'a> {
     pub gga_fallback: bool,
     /// `informativeReadOverlapMargin` with `--use-pdhmm-overlap-optimization`, else -1.
     pub overlap_range: i32,
+    /// GKL's kernel in place of the Java one.
+    pub native: Option<gatk_engine::pd_pair_hmm::GklPdPairHmm>,
     /// `PDPairHMMLikelihoodCalculationEngine`, built from the likelihood arguments.
     pub engine: &'a gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine,
     /// `--pdhmm-results-file`'s text.
@@ -175,12 +199,8 @@ pub fn call_region(
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
 ) -> Result<Vec<VariantContext>, RegionAssemblyError> {
-    Ok(
-        genotype_region(prepare_region(region, context)?, context, engine, annotator)?
-            .into_iter()
-            .map(RefRecord::into_variant_context)
-            .collect(),
-    )
+    let prepared = prepare_region(region, context)?;
+    genotype_region(prepared, context, engine, annotator).map(RefRecord::build)
 }
 
 /// What `callRegion` has once the likelihoods are in hand: the calls already, when it stopped
@@ -323,10 +343,10 @@ pub fn prepare_region(
         set.set_padded_reference_loc(padded_loc.clone());
         set.set_region_for_genotyping(genotyping);
         for haplotype in haplotypes {
-            set.add(haplotype).map_err(|e| calling(format!("{e:?}")))?;
+            set.add(haplotype).map_err(|e| calling(e.exception()))?;
         }
         set.set_full_reference_with_padding(
-            context.contig_bases[padded_loc.start as usize - 1..padded_loc.end as usize].to_vec(),
+            context.contig_bases.bases(padded_loc.start, padded_loc.end),
         );
         // The reads are still assembled, for the region they leave to genotype.
         let untrimmed = assemble_reads(
@@ -346,13 +366,13 @@ pub fn prepare_region(
         );
         let events = set
             .variation_events(context.genotyping.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let padded = region.padded_span().clone();
-        let padded_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+        let padded_bases = &context.contig_bases.bases(padded.start, padded.end);
         let trimmed = context
             .trimmer
             .trim(&region, &events, padded_bases, padded.start)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // `getVariantRegion()` validates rather than answers: no variation is an error here.
         if trimmed.variant_span.is_none() {
             return Err(calling(
@@ -362,12 +382,12 @@ pub fn prepare_region(
         let variant_region = context
             .trimmer
             .variant_region(&trimmed, &region, context.header)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // "assembler bailing out": a trim the set refuses is a region with no calls.
         let assembly = match set.trim_to(variant_region) {
             Ok(assembly) => assembly,
             Err(ResultSetError::IllegalState(_)) => return Ok(Prepared::Done(Vec::new())),
-            Err(e) => return Err(calling(format!("{e:?}"))),
+            Err(e) => return Err(calling(e.exception())),
         };
         if context.ramps_debug_post_assembler_on {
             debug_assembly = Some(assembly);
@@ -410,7 +430,7 @@ pub fn prepare_region(
         {
             for event in untrimmed
                 .variation_events(context.genotyping.max_mnp_distance)
-                .map_err(|e| calling(format!("{e:?}")))?
+                .map_err(|e| calling(e.exception()))?
             {
                 queue.lock().expect("a sink").add_event(&event);
             }
@@ -426,7 +446,7 @@ pub fn prepare_region(
                 if !haplotype.is_reference() {
                     untrimmed
                         .add(haplotype)
-                        .map_err(|e| calling(format!("{e:?}")))?;
+                        .map_err(|e| calling(e.exception()))?;
                 }
             }
         }
@@ -456,7 +476,7 @@ pub fn prepare_region(
         }
         let mut events = untrimmed
             .variation_events(context.genotyping.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         // `goodAndBadPileupEvents`: the bad ones leave the trimmer's events, the good ones join.
         if let Some((detection, loci)) = context.pileup {
             let (good, bad) = crate::pileup_based_alleles::good_and_bad_pileup_events(
@@ -475,11 +495,11 @@ pub fn prepare_region(
             events = crate::pileup_based_alleles::events_for_trimming(&events, &given, &[]);
         }
         let padded = region.padded_span().clone();
-        let padded_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+        let padded_bases = &context.contig_bases.bases(padded.start, padded.end);
         let trimmed = context
             .trimmer
             .trim(&region, &events, padded_bases, padded.start)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let variant_region = match (post_filter, context.on_ramp) {
             // The genotyping region the likelihoods were computed over, from the ramp.
             (true, Some(ramp)) => {
@@ -491,7 +511,7 @@ pub fn prepare_region(
                     .map_err(calling)?;
                 region
                     .trim(&span, &padded_span, context.header)
-                    .map_err(|e| calling(format!("{e:?}")))?
+                    .map_err(|e| calling(e.exception()))?
             }
             _ => {
                 if trimmed.variant_span.is_none() {
@@ -515,12 +535,12 @@ pub fn prepare_region(
                         .trimmer
                         .variant_region(&trimmed, &region, context.header)
                 }
-                .map_err(|e| calling(format!("{e:?}")))?
+                .map_err(|e| calling(e.exception()))?
             }
         };
         let assembly = untrimmed
             .trim_to(variant_region)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         (assembly, trimmed)
     };
     // `addGivenAlleles`, HaplotypeCaller's only.
@@ -541,7 +561,7 @@ pub fn prepare_region(
         // `getVariationEvents(0)`, then what `--print-pileupcalling-status` prints.
         let assembly_variants = assembly
             .variation_events(0)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         if pd.arguments.debug {
             use crate::pd_haplotypes::event_string;
             use crate::tool_stdout::println;
@@ -622,11 +642,11 @@ pub fn prepare_region(
         let left = context
             .trimmer
             .non_variant_left_flank_region(&trimmed, &region, context.header)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let right = context
             .trimmer
             .non_variant_right_flank_region(&trimmed, &region, context.header)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(e.exception()))?;
         let padded_loc = assembly
             .padded_reference_loc()
             .expect("a trimmed set has its padded reference")
@@ -841,14 +861,10 @@ pub fn prepare_region(
                     context.samples,
                     &reads,
                     pd.overlap_range,
+                    pd.native,
                     results.as_deref_mut(),
                 )
-                .map_err(|e| match e {
-                    gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineError::Thrown(m) => {
-                        calling(m)
-                    }
-                    other => calling(format!("{other:?}")),
-                })?
+                .map_err(|e| calling(e.exception()))?
         }
         // Without stepwise filtering nothing scores the reads again, so the likelihoods keep them.
         (_, None) => first_engine
@@ -887,7 +903,9 @@ pub fn prepare_region(
     let padded_span = region.padded_span().clone();
     let collapsing = (threshold > 0
         && crate::haplotype_collapsing::needs_collapsing(
-            &context.contig_bases[padded_span.start as usize - 1..padded_span.end as usize],
+            &context
+                .contig_bases
+                .bases(padded_span.start, padded_span.end),
             threshold,
         ))
     .then(|| crate::haplotype_collapsing::HaplotypeCollapsing {
@@ -993,7 +1011,7 @@ pub fn prepare_region(
                 &context.assembly.read_to_haplotype_sw
             },
         )
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(e.exception()))?;
     }
     // Each read of the first sample, with its likelihoods: GATK prints `readLikelihoods`, which
     // `filterAlleles` leaves alone, so under the filter it is the matrix before it (unfiltered,
@@ -1084,29 +1102,72 @@ pub fn genotype_region(
         Prepared::Done(calls) => return Ok(calls),
         Prepared::Genotype(g) => g,
     };
-    finish_region(
-        g.region,
-        context,
-        engine,
-        annotator,
-        &mut g.haplotypes,
-        &g.likelihoods,
-        &g.assembly,
-        &g.ref_loc,
-        &g.reference_haplotype,
-        &g.genotyping_region,
-        &g.filtered,
-        &g.trimmed,
-        g.ramp_flanks,
-        &g.suspicious,
-        // The ramped engine hands `assignGenotypeLikelihoods` its filtered `readLikelihoods` as the
-        // pre-filtering matrix too, so its annotations see the kept haplotypes and no filtered count.
-        g.pre_filtering
-            .as_ref()
-            .filter(|_| !context.genotyping.ramped_engine)
-            .map(|(l, h)| (l, h.as_slice())),
-        &g.given,
-    )
+    let mut tags = context.bamout.map(|_| BamoutTags::default());
+    let calls = region_calls(&mut g, context, engine, annotator, tags.as_mut())?;
+    // `writeReadsAlignedToHaplotypes`, with the called haplotypes and the read tags genotyping
+    // left.
+    if let (Some(writer), Some(tags)) = (context.bamout, &tags) {
+        let called: Vec<Haplotype> = (tags.called.iter())
+            .map(|&h| g.haplotypes[h].clone())
+            .collect();
+        let reference = (context.disable_optimizations).then(|| g.assembly.reference_haplotype());
+        writer
+            .lock()
+            .expect("a sink")
+            .write_region(
+                &g.haplotypes,
+                &g.ref_loc,
+                &called,
+                reference,
+                &g.likelihoods,
+                g.genotyping_region.span(),
+                &|sample, index| tags.supported_for(sample, index).map(str::to_string),
+            )
+            .map_err(RegionAssemblyError::Calling)?;
+    }
+    finish_region(*g, context, calls)
+}
+
+/// A region genotyped before the ones ahead of it are.
+pub enum Ahead {
+    /// Its records, and the engine they left.
+    Called(Vec<RefRecord>, Box<GenotypingEngine>),
+    /// Its calls hang on the regions before it, which [`genotype_region`] has to have seen.
+    InTurn(Prepared),
+}
+
+/// [`genotype_region`] on any thread, for a region whose calls hang on nothing before it: they
+/// draw from no generator, drop no `*` an earlier deletion may cover and ask for no feature that
+/// could not be read ahead (`resources`). Not for a bamout, whose
+/// regions are written in order.
+pub fn genotype_ahead(
+    prepared: Prepared,
+    context: &CallRegionContext<'_>,
+    engine: &GenotypingEngine,
+    annotator: &crate::variant_annotator_engine::Engine,
+    resources: Option<&RegionResources>,
+) -> Result<Ahead, RegionAssemblyError> {
+    let mut g = match prepared {
+        Prepared::Genotype(g) => g,
+        done => return Ok(Ahead::InTurn(done)),
+    };
+    let Some(resources) = resources else {
+        return Ok(Ahead::InTurn(Prepared::Genotype(g)));
+    };
+    let mut engine = engine.apart();
+    let untouched = gatk_engine::java_random::JavaRandom::new(0);
+    let mut random = untouched.clone();
+    let annotator = CallAnnotator {
+        engine: annotator,
+        resources: Features::Read(resources),
+        random: &mut random,
+    };
+    let calls = region_calls(&mut g, context, &mut engine, Some(annotator), None);
+    if engine.is_unsure() || random != untouched {
+        return Ok(Ahead::InTurn(Prepared::Genotype(g)));
+    }
+    let calls = finish_region(*g, context, calls?)?;
+    Ok(Ahead::Called(calls, Box::new(engine)))
 }
 
 /// `--flow-assembly-collapse-hmer-size` as given (`raw`) and as `assembleReads` resolves -1
@@ -1142,37 +1203,24 @@ pub(crate) fn uncollapse(
         .collect();
     *likelihoods = likelihoods
         .marginalize(&new_to_old)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.exception())?;
     *haplotypes = new_to_old.into_iter().map(|(h, _)| h).collect();
     Ok(())
 }
 
-/// The genotyping and, in reference-confidence mode, the flanks and the per-base records: what
-/// `callRegion` does once the likelihoods are in hand, whether computed or read from an on ramp.
-#[allow(clippy::too_many_arguments)]
-fn finish_region(
-    region: AssemblyRegion,
+/// The genotyping: what `callRegion` does first once the likelihoods are in hand, whether computed
+/// or read from an on ramp. It leaves `g` as it found it but for the event maps it builds again.
+fn region_calls(
+    g: &mut ToGenotype,
     context: &CallRegionContext<'_>,
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
-    haplotypes: &mut [Haplotype],
-    likelihoods: &AlleleLikelihoods<BamRecord, Haplotype>,
-    assembly: &AssemblyResultSet,
-    ref_loc: &SimpleInterval,
-    reference_haplotype: &Haplotype,
-    genotyping_region: &AssemblyRegion,
-    filtered: &[Vec<BamRecord>],
-    trimmed: &TrimResult,
-    ramp_flanks: Option<(Option<AssemblyRegion>, Option<AssemblyRegion>)>,
-    suspicious: &std::collections::BTreeSet<i32>,
-    pre_filtering: Option<(&AlleleLikelihoods<BamRecord, Haplotype>, &[Haplotype])>,
-    given: &[gatk_engine::event_map::Event],
-) -> Result<Vec<RefRecord>, RegionAssemblyError> {
-    let calling = |e: String| RegionAssemblyError::Calling(e);
+    bamout_tags: Option<&mut BamoutTags>,
+) -> Result<Vec<VariantContext>, RegionAssemblyError> {
     // `genotype()`'s `filterNonPassingReads`, in the ramped engine: after the likelihoods.
     use gatk_engine::genotyper_debug as debugger;
     if context.genotyping.ramped_engine && debugger::is_enabled() {
-        for read in genotyping_region.reads() {
+        for read in g.genotyping_region.reads() {
             if fails_genotyping_filters(read, context.mapping_quality_threshold, context.keep_rg) {
                 debugger::println(&format!(
                     "Filtered before assembly the read: {}",
@@ -1181,51 +1229,38 @@ fn finish_region(
             }
         }
     }
-    let contig_length = context.contig_bases.len() as i32;
-    let mut bamout_tags = context
-        .bamout
-        .map(|_| crate::hc_genotyping::BamoutTags::default());
-    let calls = assign_genotype_likelihoods_full(
+    assign_genotype_likelihoods_full(
         engine,
         context.genotyping,
-        haplotypes,
-        likelihoods,
+        &mut g.haplotypes,
+        &g.likelihoods,
         context.samples,
-        assembly.full_reference_with_padding(),
-        ref_loc,
-        genotyping_region.span(),
-        contig_length,
+        g.assembly.full_reference_with_padding(),
+        &g.ref_loc,
+        g.genotyping_region.span(),
+        g.region.padded_span(),
+        context.contig_bases.length(),
         annotator,
-        filtered,
-        suspicious,
-        pre_filtering,
-        given,
-        bamout_tags.as_mut(),
+        &g.filtered,
+        &g.suspicious,
+        // The ramped engine hands `assignGenotypeLikelihoods` its filtered `readLikelihoods` as the
+        // pre-filtering matrix too, so its annotations see the kept haplotypes and no filtered count.
+        (g.pre_filtering.as_ref())
+            .filter(|_| !context.genotyping.ramped_engine)
+            .map(|(l, h)| (l, h.as_slice())),
+        &g.given,
+        bamout_tags,
     )
-    .map_err(|e| calling(format!("{e:?}")))?;
-    // `writeReadsAlignedToHaplotypes`, with the called haplotypes and the read tags genotyping
-    // left.
-    if let (Some(writer), Some(tags)) = (context.bamout, &bamout_tags) {
-        let called: Vec<Haplotype> = tags.called.iter().map(|&h| haplotypes[h].clone()).collect();
-        let reference = if context.disable_optimizations {
-            assembly.reference_haplotype()
-        } else {
-            None
-        };
-        writer
-            .lock()
-            .expect("a sink")
-            .write_region(
-                haplotypes,
-                ref_loc,
-                &called,
-                reference,
-                likelihoods,
-                genotyping_region.span(),
-                &|read| tags.supported_for(read).map(str::to_string),
-            )
-            .map_err(calling)?;
-    }
+    .map_err(engine_failure)
+}
+
+/// In reference-confidence mode, the flanks and the per-base records around the calls.
+fn finish_region(
+    g: ToGenotype,
+    context: &CallRegionContext<'_>,
+    calls: Vec<VariantContext>,
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
+    let calling = |e: String| RegionAssemblyError::Calling(e);
     if !context.genotyping.emit_reference_confidence {
         return Ok(calls.into_iter().map(RefRecord::Call).collect());
     }
@@ -1237,21 +1272,21 @@ fn finish_region(
             .any(|g| g.alleles.iter().any(|a| !a.is_no_call()))
     });
     if !contains_calls {
-        return reference_model_for_no_variation(region, false, context);
+        return reference_model_for_no_variation(g.region, false, context);
     }
     // The left flank, the genotyping region base by base with its calls, then the right flank.
     let mut result = Vec::new();
-    let (left, right) = match ramp_flanks {
+    let (left, right) = match g.ramp_flanks {
         Some(flanks) => flanks,
         None => (
             context
                 .trimmer
-                .non_variant_left_flank_region(trimmed, &region, context.header)
-                .map_err(|e| calling(format!("{e:?}")))?,
+                .non_variant_left_flank_region(&g.trimmed, &g.region, context.header)
+                .map_err(|e| calling(e.exception()))?,
             context
                 .trimmer
-                .non_variant_right_flank_region(trimmed, &region, context.header)
-                .map_err(|e| calling(format!("{e:?}")))?,
+                .non_variant_right_flank_region(&g.trimmed, &g.region, context.header)
+                .map_err(|e| calling(e.exception()))?,
         ),
     };
     if let Some(flank) = left {
@@ -1260,17 +1295,17 @@ fn finish_region(
     let sample = &context.samples[0];
     // `Utils.nonNull(refHaplotype, message)`, an `IllegalArgumentException`: a set of partially
     // determined haplotypes has none.
-    if assembly.reference_haplotype().is_none() {
+    if g.assembly.reference_haplotype().is_none() {
         return Err(calling(
             "java.lang.IllegalArgumentException: refHaplotype cannot be null".to_string(),
         ));
     }
     result.extend(
         calculate_ref_confidence_records(
-            &reference_haplotype.bases(),
-            genotyping_region.span(),
-            genotyping_region.padded_span().start,
-            likelihoods
+            &g.reference_haplotype.bases(),
+            g.genotyping_region.span(),
+            g.genotyping_region.padded_span().start,
+            g.likelihoods
                 .sample_evidence(0)
                 .unwrap_or(&[])
                 .iter()
@@ -1278,9 +1313,7 @@ fn finish_region(
             sample,
             context.genotyping.sample_ploidy,
             &calls,
-            context.header,
             &context.genotyping.ref_confidence,
-            None,
             context.genotyping.population.as_ref(),
         )
         .map_err(engine_failure)?,
@@ -1327,13 +1360,17 @@ fn reference_model_for_no_variation(
     }
     region.retain_reads(|read| !fails_genotyping_filters(read, threshold, keep_rg));
     let padded = region.padded_span().clone();
-    let ref_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
+    let ref_bases = &context.contig_bases.bases(padded.start, padded.end);
     let sample = &context.samples[0];
+    // With one sample, the correction of overlapping mates has refused any read not of it.
+    let one_sample =
+        context.samples.len() == 1 && !context.assembly.do_not_correct_overlapping_base_qualities;
     let evidence: Vec<&BamRecord> = region
         .reads()
         .iter()
         .filter(|read| {
-            gatk_engine::read_group::attribute(read, context.header, "SM") == Some(sample.as_str())
+            let own = || gatk_engine::read_group::attribute(read, context.header, "SM");
+            one_sample || own() == Some(sample.as_str())
         })
         .collect();
     calculate_ref_confidence_records(
@@ -1344,9 +1381,7 @@ fn reference_model_for_no_variation(
         sample,
         context.genotyping.sample_ploidy,
         &[],
-        context.header,
         &context.genotyping.ref_confidence,
-        None,
         context.genotyping.population.as_ref(),
     )
     .map_err(engine_failure)
@@ -1355,16 +1390,11 @@ fn reference_model_for_no_variation(
 /// A reference exception as `class: message`, with the class fully qualified, which is how the
 /// caller recognises one; a limitation as it was.
 fn engine_failure(error: crate::genotyping_engine::EngineError) -> RegionAssemblyError {
-    match error {
-        crate::genotyping_engine::EngineError::Runtime { class, message } => {
-            RegionAssemblyError::Calling(format!("{}: {message}", qualified_class(&class)))
-        }
-        other => RegionAssemblyError::Calling(format!("{other:?}")),
-    }
+    RegionAssemblyError::Calling(error.exception())
 }
 
 /// A class the engine names short, fully qualified.
-pub(crate) fn qualified_class(class: &str) -> String {
+pub fn qualified_class(class: &str) -> String {
     match class {
         "GATKException" => "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
         short if !short.contains('.') => format!("java.lang.{short}"),
@@ -1376,21 +1406,45 @@ pub(crate) fn qualified_class(class: &str) -> String {
 /// mate on another contig.
 fn fails_genotyping_filters(
     read: &BamRecord,
-    mapping_quality_threshold: u8,
+    mapping_quality_threshold: i32,
     keep_rg: Option<&str>,
 ) -> bool {
     unclipped_read_length(read) < READ_LENGTH_FILTER_THRESHOLD
-        || read.mapping_quality < mapping_quality_threshold
+        || i32::from(read.mapping_quality) < mapping_quality_threshold
         || !gatk_readfilter::mate_on_same_contig_or_no_mapped_mate(read)
-        || keep_rg.is_some_and(|keep| read_group(read) != Some(keep))
+        || keep_rg.is_some_and(|keep| {
+            let tag = htsjdk_bam::tag::Tag::new(b"RG");
+            read.tags.with_str(tag, |group| group != Some(keep))
+        })
 }
 
-/// The read's `RG`.
-fn read_group(read: &BamRecord) -> Option<&str> {
-    match read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(group)) => Some(group.as_str()),
-        _ => None,
-    }
+/// The `finalizeRegion` of `assembleReads`.
+///
+/// GATK has it make the hard-clipped copy of every read, which pileup detection alone reads. When
+/// nothing will read them they are left out, unless making one could fail, as GATK then does, where
+/// the read itself does not.
+fn finalize_for_assembly(
+    region: &mut AssemblyRegion,
+    arguments: &RegionAssemblyArguments,
+    header: &SamHeader,
+    samples: &[String],
+) -> Result<(), RegionAssemblyError> {
+    let mut arguments = finalize_arguments(arguments);
+    arguments.track_hardclipped_reads |= !region
+        .reads()
+        .iter()
+        .all(|read| clips_cleanly(read, header, samples));
+    finalize_region(region, &arguments, header, samples).map_err(RegionAssemblyError::Finalize)
+}
+
+/// Whether the read's hard-clipped copy can only fail as the read itself does: what the callers'
+/// own default filters ask of its CIGAR, and a sample that is called.
+fn clips_cleanly(read: &BamRecord, header: &SamHeader, samples: &[String]) -> bool {
+    let sample = gatk_engine::read_group::attribute(read, header, "SM");
+    gatk_readfilter::good_cigar(read)
+        && gatk_readfilter::cigar_contains_no_n_operator(read)
+        && gatk_readfilter::read_length_equals_cigar_length(read)
+        && samples.iter().any(|called| Some(called.as_str()) == sample)
 }
 
 /// The `finalizeRegion` switches HaplotypeCaller passes.
@@ -1402,9 +1456,9 @@ fn finalize_arguments(arguments: &RegionAssemblyArguments) -> FinalizeArguments 
         correct_overlapping_base_qualities: !arguments.do_not_correct_overlapping_base_qualities,
         soft_clip_low_quality_ends: arguments.soft_clip_low_quality_ends,
         override_softclip_fragment_check: arguments.override_softclip_fragment_check,
-        track_hardclipped_reads: true,
+        track_hardclipped_reads: arguments.track_hardclipped_reads,
         headerless_reads: arguments.headerless_reads,
-        record_softclip_span: true,
+        record_softclip_span: arguments.record_softclip_span,
     }
 }
 
@@ -1430,6 +1484,11 @@ pub struct RegionAssemblyArguments {
     pub kmer_length_for_read_error_correction: i32,
     /// HaplotypeCallerSpark's and ReadsPipelineSpark's reads, which carry no header.
     pub headerless_reads: bool,
+    /// Whether pileup detection reads the hard-clipped copies of a region's reads.
+    pub track_hardclipped_reads: bool,
+    /// Whether something reads the soft span a reverted read had: a reference model that leaves
+    /// soft-clipped bases out, or a file the reads are written to.
+    pub record_softclip_span: bool,
 }
 
 impl Default for RegionAssemblyArguments {
@@ -1447,6 +1506,8 @@ impl Default for RegionAssemblyArguments {
             error_correct_reads: false,
             kmer_length_for_read_error_correction: 25,
             headerless_reads: false,
+            track_hardclipped_reads: true,
+            record_softclip_span: true,
         }
     }
 }
@@ -1570,18 +1631,17 @@ pub fn padded_reference_loc(
 }
 
 /// `assembleReads(region, ...)`: the region finalized in place, then assembled against
-/// `contig_bases`, the whole of the region's contig.
+/// `contig_bases`, the region's contig.
 pub fn assemble_reads(
     region: &mut AssemblyRegion,
     arguments: &RegionAssemblyArguments,
     header: &SamHeader,
     samples: &[String],
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
     assembler: &ReadThreadingAssembler,
     aligner: &dyn SmithWatermanAligner,
 ) -> Result<AssemblyResultSet, RegionAssemblyError> {
-    finalize_region(region, &finalize_arguments(arguments), header, samples)
-        .map_err(RegionAssemblyError::Finalize)?;
+    finalize_for_assembly(region, arguments, header, samples)?;
     // `new NearbyKmerErrorCorrector(kmerLength, ...)`, built for each region when the pileup
     // corrector is off.
     if arguments.error_correct_reads
@@ -1593,9 +1653,9 @@ pub fn assemble_reads(
             arguments.kmer_length_for_read_error_correction
         )));
     }
-    let contig_length = contig_bases.len() as i32;
+    let contig_length = contig_bases.length();
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
-    let full_reference = contig_bases[ref_loc.start as usize - 1..ref_loc.end as usize].to_vec();
+    let full_reference = contig_bases.bases(ref_loc.start, ref_loc.end);
     let ref_haplotype = reference_haplotype(region, contig_bases, &ref_loc)?;
     assembler
         .run_local_assembly(
@@ -1637,24 +1697,17 @@ fn assemble_bypassed(
     region: &mut AssemblyRegion,
     context: &CallRegionContext<'_>,
 ) -> Result<AssemblyResultSet, RegionAssemblyError> {
-    finalize_region(
-        region,
-        &finalize_arguments(context.assembly),
-        context.header,
-        context.samples,
-    )
-    .map_err(RegionAssemblyError::Finalize)?;
-    let contig_length = context.contig_bases.len() as i32;
+    finalize_for_assembly(region, context.assembly, context.header, context.samples)?;
+    let contig_length = context.contig_bases.length();
     let ref_loc = padded_reference_loc(region, REFERENCE_PADDING_FOR_ASSEMBLY, contig_length);
-    let full_reference =
-        context.contig_bases[ref_loc.start as usize - 1..ref_loc.end as usize].to_vec();
+    let full_reference = context.contig_bases.bases(ref_loc.start, ref_loc.end);
     let ref_haplotype = reference_haplotype(region, context.contig_bases, &ref_loc)?;
     let mut set = AssemblyResultSet::new();
     set.set_region_for_genotyping(region.clone());
     set.set_full_reference_with_padding(full_reference);
     set.set_padded_reference_loc(ref_loc);
     set.add(ref_haplotype)
-        .map_err(|e| RegionAssemblyError::Calling(format!("{e:?}")))?;
+        .map_err(|e| RegionAssemblyError::Calling(e.exception()))?;
     Ok(set)
 }
 
@@ -1662,7 +1715,7 @@ fn assemble_bypassed(
 /// reference haplotype aligned at their offset into the padded reference.
 pub fn reference_haplotype(
     region: &AssemblyRegion,
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
     ref_loc: &SimpleInterval,
 ) -> Result<Haplotype, RegionAssemblyError> {
     let padded = region.padded_span();
@@ -1672,9 +1725,9 @@ pub fn reference_haplotype(
             "Bad alignment start in createReferenceHaplotype {alignment_start}"
         )));
     }
-    let bases = &contig_bases[padded.start as usize - 1..padded.end as usize];
-    let mut haplotype = Haplotype::new(bases, true)
-        .map_err(|e| RegionAssemblyError::IllegalState(e.to_string()))?;
+    let bases = &contig_bases.bases(padded.start, padded.end);
+    let mut haplotype =
+        Haplotype::new(bases, true).map_err(|e| RegionAssemblyError::Calling(e.exception()))?;
     haplotype.set_genome_location(padded.clone());
     haplotype.set_alignment_start_hap_wrt_ref(alignment_start);
     haplotype
@@ -1682,6 +1735,99 @@ pub fn reference_haplotype(
             length: bases.len() as u32,
             op: Op::M,
         }]))
-        .map_err(|e| RegionAssemblyError::IllegalState(format!("{e:?}")))?;
+        .map_err(|e| RegionAssemblyError::Calling(e.exception()))?;
     Ok(haplotype)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_engine::java_random::JavaRandom;
+    use htsjdk_bam::header::{ReadGroup, SequenceRecord};
+    use htsjdk_bam::tag::{Tag, TagValue, Tags};
+
+    /// A read of any make: clips, indels and skips wherever they may stand, a base, a quality or
+    /// its read group missing now and then.
+    fn draw(random: &mut JavaRandom) -> BamRecord {
+        let mut below = |bound: i32| random.next_int_bound(bound);
+        let mut cigar = String::new();
+        for (op, one_in) in [
+            "H", "S", "D", "M", "I", "M", "S", "N", "D", "M", "D", "S", "H",
+        ]
+        .into_iter()
+        .zip([6, 2, 40, 1, 4, 2, 60, 40, 6, 2, 40, 2, 6])
+        {
+            if below(one_in) == 0 {
+                cigar += &format!("{}{op}", 1 + below(40));
+            }
+        }
+        let cigar = htsjdk_bam::text_parse::parse_cigar(&cigar).unwrap();
+        let length = cigar.read_length() as usize - usize::from(below(60) == 0);
+        let missing = usize::from(below(60) == 0);
+        let start = 100 + below(200);
+        let paired = u16::from(below(4) > 0);
+        let mut tags = Tags::new();
+        let group = if below(60) == 0 { "unknown" } else { "rg" };
+        tags.insert(Tag::new(b"RG"), TagValue::Str(group.to_string()));
+        BamRecord {
+            read_name: format!("r{}", below(3)),
+            flags: paired * (1 + 2 + 32 * below(2) as u16) + 16 * below(2) as u16,
+            reference_index: 0,
+            alignment_start: start,
+            mapping_quality: 60,
+            read_bases: (0..length).map(|_| b"ACGT"[below(4) as usize]).collect(),
+            base_qualities: (missing..length).map(|_| 4 + below(36) as u8).collect(),
+            cigar,
+            mate_reference_index: i32::from(paired) - 1,
+            mate_alignment_start: i32::from(paired) * (start - 40 + below(80)),
+            inferred_insert_size: below(300) - 150,
+            tags,
+        }
+    }
+
+    /// Whatever the switches, a region whose reads all clip cleanly comes out of finalization the
+    /// same with their hard-clipped copies or without; of the others, the copies alone can fail.
+    #[test]
+    fn reads_that_clip_cleanly_need_no_copies() {
+        let mut header = SamHeader::default();
+        header.sequences.push(SequenceRecord::new("chr1", 1000));
+        let mut group = ReadGroup::new("rg");
+        group.attributes.set("SM", "s");
+        header.read_groups.push(group);
+        let samples = ["s".to_string()];
+        let mut random = JavaRandom::new(5);
+        let (mut clean, mut copies_failed) = (0, 0);
+        for round in 0..20_000 {
+            let mut reads: Vec<BamRecord> = (0..3).map(|_| draw(&mut random)).collect();
+            reads.sort_by_key(|read| read.alignment_start);
+            let span = SimpleInterval::new("chr1", 190, 250).unwrap();
+            let mut region = AssemblyRegion::with_padding(span, true, 40, &header).unwrap();
+            for read in reads {
+                // One that does not reach the region is no read of it.
+                let _ = region.add(read, &header);
+            }
+            let finalized = |track: bool| {
+                let mut region = region.clone();
+                let arguments = FinalizeArguments {
+                    dont_use_soft_clipped_bases: round % 3 == 0,
+                    soft_clip_low_quality_ends: round % 5 == 0,
+                    override_softclip_fragment_check: round % 7 < 3,
+                    track_hardclipped_reads: track,
+                    ..finalize_arguments(&RegionAssemblyArguments::default())
+                };
+                finalize_region(&mut region, &arguments, &header, &samples)
+                    .map(|()| region.reads().to_vec())
+            };
+            let (with, without) = (finalized(true), finalized(false));
+            let mut reads = region.reads().iter();
+            if reads.all(|read| clips_cleanly(read, &header, &samples)) {
+                assert_eq!(with, without, "round {round}");
+                clean += 1;
+            } else {
+                copies_failed += usize::from(with.is_err() && without.is_ok());
+            }
+        }
+        assert!(clean > 10_000, "{clean}");
+        assert!(copies_failed > 10, "{copies_failed}");
+    }
 }

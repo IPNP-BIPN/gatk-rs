@@ -35,6 +35,8 @@ enum Kind {
 /// One file found in a golden, named by where it was found.
 struct Found {
     at: String,
+    /// The name the dump gives the file (`file <name>=<base64>`), empty where it gives none.
+    name: String,
     bytes: Vec<u8>,
 }
 
@@ -130,10 +132,15 @@ fn scan(golden: &Path) -> Vec<(Kind, Found)> {
                         .find(|&j| !is_base64(bytes[j]))
                         .unwrap_or(bytes.len());
                     let bytes = gatk_corpus::decode_base64(&line[i..end]);
+                    let name = line[..i]
+                        .strip_suffix('=')
+                        .and_then(|l| l.rsplit([' ', '\t']).next())
+                        .unwrap_or_default();
                     out.push((
                         kind,
                         Found {
-                            at: at(&format!("{i}")),
+                            at: at(format!("{i} {name}").trim_end()),
+                            name: name.to_string(),
                             bytes,
                         },
                     ));
@@ -151,6 +158,7 @@ fn scan(golden: &Path) -> Vec<(Kind, Found)> {
                 Kind::Vcf,
                 Found {
                     at: at(&format!("{start}")),
+                    name: String::new(),
                     bytes,
                 },
             ));
@@ -1047,6 +1055,141 @@ const KNOWN: &[(&str, &str, &str)] = &[
          checkCrcs is false), and htsjdk-bgzf does as htsjdk does",
     ),
     (
+        "bgzf: pathseq_kmers.txt.gz:",
+        "htsjdk-rs Ok(65536), noodles Err(\"invalid data\")",
+        "blocks that go on past the 65536 bytes they declare, on purpose (`window1` and on): \
+         htsjdk-bgzf stops at what is declared, as GATK does",
+    ),
+    (
+        "bgzf: pathseq_kmers.txt.gz:",
+        "htsjdk-rs Err(IncorrectHeaderSize), noodles Ok(39)",
+        "a file cut nine bytes into a block's header on purpose (`bgzf-cut`): noodles takes that \
+         for the end of the file, and GATK, whose answer the golden holds, refuses it as \
+         htsjdk-bgzf does",
+    ),
+    (
+        "bgzf: damaged_files.txt.gz:",
+        "cut-in-",
+        "files cut inside a block's header on purpose: noodles takes that for the end of the \
+         file, and htsjdk-bgzf refuses it as htsjdk does; GATK's answer is in the golden",
+    ),
+    (
+        "bgzf: damaged_files.txt.gz:",
+        "bytes-after.",
+        "bytes that are no block after the last one, on purpose: noodles takes them for the end \
+         of the file, and htsjdk-bgzf refuses them as htsjdk does; GATK's answer is in the golden",
+    ),
+    (
+        "bgzf: damaged_files.txt.gz:",
+        "-crc.",
+        "a wrong CRC32 written on purpose: noodles checks it and htsjdk does not, as above",
+    ),
+    (
+        "bgzf: side_files.txt.gz:",
+        "tbi-raw-crc/",
+        "a wrong CRC32 written on purpose: noodles checks it and htsjdk does not, as above",
+    ),
+    (
+        "bam: damaged_files.txt.gz:",
+        "cut-",
+        "a BAM cut inside a record or its header, at a place its blocks do not show, on \
+         purpose; GATK's answer to it is in the golden",
+    ),
+    (
+        "bai: side_files.txt.gz:",
+        "bai-cut-",
+        "an index cut short: noodles goes without the count of unplaced reads, which htsjdk-rs \
+         asks for, on purpose; GATK's answer to it is in the golden",
+    ),
+    (
+        "bai: side_files.txt.gz:",
+        "bai-contigs-",
+        "an index that counts more contigs than it holds, on purpose; GATK's answer to it is in \
+         the golden",
+    ),
+    (
+        "bai: side_files.txt.gz:",
+        "bai-bins-",
+        "an index that counts other bins than it holds, on purpose; GATK's answer to it is in \
+         the golden",
+    ),
+    (
+        "bai: side_files.txt.gz:",
+        "bai-chunks-",
+        "an index that counts other chunks than it holds, on purpose; GATK's answer to it is in \
+         the golden",
+    ),
+    (
+        "bai query: side_files.txt.gz:",
+        "bai-bin-other/",
+        "an index whose first bin has another number, on purpose; GATK's answer to it is in the \
+         golden",
+    ),
+    (
+        "bai query: side_files.txt.gz:",
+        "bai-chunk-",
+        "an index whose first chunk is empty, or starts elsewhere, on purpose; GATK's answer to \
+         it is in the golden",
+    ),
+    (
+        "tbi: side_files.txt.gz:",
+        "tbi-cut-",
+        "indexes cut short on purpose; GATK's answer to each is in the golden",
+    ),
+    (
+        "tbi: side_files.txt.gz:",
+        "tbi-contigs-",
+        "an index that counts another number of contigs than it holds (-1 or 3), on purpose; \
+         GATK's answer to it is in the golden",
+    ),
+    (
+        "tbi: side_files.txt.gz:",
+        "tbi-format/",
+        "an index that gives another file format, on purpose; GATK's answer to it is in the \
+         golden",
+    ),
+    (
+        "tbi: side_files.txt.gz:",
+        "tbi-names-length/",
+        "an index that gives another length for its contig names, on purpose; GATK's answer to \
+         it is in the golden",
+    ),
+    (
+        "tbi: side_files.txt.gz:",
+        "tbi-bins-",
+        "an index that counts other bins than it holds, on purpose; GATK's answer to it is in \
+         the golden",
+    ),
+    (
+        "tbi query: side_files.txt.gz:",
+        "tbi-contigs-",
+        "an index that counts fewer contigs than the VCF has (0 or 1), on purpose; GATK's \
+         answer to it is in the golden",
+    ),
+    (
+        "tbi query: side_files.txt.gz:",
+        "tbi-name-other/",
+        "an index that names another contig than the VCF, on purpose; GATK's answer to it is in \
+         the golden",
+    ),
+    (
+        "tbi query: side_files.txt.gz:",
+        "tbi-chunk-later/",
+        "an index that starts a chunk past the first records, on purpose; GATK's answer to it \
+         is in the golden",
+    ),
+    (
+        "csi: side_files.txt.gz:",
+        "csi-cut-",
+        "indexes cut short on purpose; GATK's answer to each is in the golden",
+    ),
+    (
+        "csi: side_files.txt.gz:",
+        "csi-contigs-",
+        "indexes that count other contigs than they hold (-1 and 3), on purpose; GATK's answer \
+         to each is in the golden",
+    ),
+    (
         "vcf: apply_vqsr_site_filtering.txt.gz:",
         "InvalidValue(\"VQSLOD\", InvalidFloat",
         "an input made malformed on purpose (VQSLOD=nonsense); htsjdk decodes INFO lazily and \
@@ -1059,6 +1202,27 @@ const KNOWN: &[(&str, &str, &str)] = &[
          `AS_UNIQ_ALT_READ_COUNT=22|0`, `|`-separated, under a `Number=A,Type=Integer` header; \
          htsjdk decodes INFO lazily and never parses it, noodles parses it as the spec says",
     ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "InvalidValue(\"AC\", InvalidInteger",
+        "a population callset made malformed on purpose (AC=4.0); htsjdk decodes INFO lazily and \
+         GATK's answer to it is what the golden holds",
+    ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "MissingValue(\"AC\")",
+        "the same with AC given no value",
+    ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "InvalidValue(\"AN\", InvalidInteger",
+        "the same with AN=40,41",
+    ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "MissingValue(\"AN\")",
+        "the same with AN given no value",
+    ),
 ];
 
 #[test]
@@ -1068,8 +1232,9 @@ fn noodles_reads_what_htsjdk_rs_reads() {
         let items = scan(&golden);
         let mut bams: Vec<Bam> = Vec::new();
         let mut bais: Vec<Found> = Vec::new();
-        // A .tbi follows the BGZF VCF it indexes in every dump that carries both.
-        let mut last_vcf_gz: Option<Found> = None;
+        // A .tbi follows the BGZF VCF it indexes in every dump that carries both: the last one of
+        // its name, or the last one where the dump names no such file.
+        let mut vcf_gzs: Vec<Found> = Vec::new();
         for (kind, found) in items {
             match kind {
                 Kind::Bai => bais.push(found),
@@ -1105,7 +1270,12 @@ fn noodles_reads_what_htsjdk_rs_reads() {
                             bams.push((found, header, records));
                         }
                     } else if inflated.starts_with(b"TBI\x01") {
-                        check_tabix(&found, last_vcf_gz.as_ref(), &mut report);
+                        let base = |f: &Found| f.name.rsplit('/').next().unwrap().to_string();
+                        let indexed = vcf_gzs
+                            .iter()
+                            .rfind(|v| !v.name.is_empty() && base(&found) == base(v) + ".tbi")
+                            .or(vcf_gzs.last());
+                        check_tabix(&found, indexed, &mut report);
                     } else if inflated.starts_with(b"CSI\x01") {
                         report.count("csi");
                         if let Err(e) = csi::io::Reader::new(found.bytes.as_slice()).read_index() {
@@ -1113,7 +1283,7 @@ fn noodles_reads_what_htsjdk_rs_reads() {
                         }
                     } else if inflated.starts_with(b"##fileformat=VCF") {
                         compare_vcf(&found, &inflated, &mut report);
-                        last_vcf_gz = Some(found);
+                        vcf_gzs.push(found);
                     } else {
                         report.count("bgzf, other content");
                     }
@@ -1143,7 +1313,7 @@ fn noodles_reads_what_htsjdk_rs_reads() {
             known.get(&i).copied().unwrap_or(0)
         );
     }
-    for d in unknown.iter().take(200) {
+    for d in unknown.iter() {
         eprintln!("{d}");
     }
     assert!(

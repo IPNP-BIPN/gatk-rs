@@ -141,6 +141,11 @@ pub enum EngineError {
     Covariate(CovariateError),
     Nested(NestedArrayError),
     Datum(RecalDatumError),
+    /// `Arrays.fill` over the bases of a known site that ends before it starts.
+    ReversedSite {
+        from: usize,
+        to: usize,
+    },
     /// `new QuantizationInfo` after the last read, on `--quantizing-levels`.
     Quantizer(crate::qual_quantizer::QuantizerError),
 }
@@ -167,9 +172,10 @@ impl EngineError {
             EngineError::Clip(error) => error.java_class(),
             EngineError::Covariate(error) => error.java_class(),
             EngineError::Quantizer(error) => error.java_class(),
-            EngineError::RoundToZeroPlaces | EngineError::Nested(_) | EngineError::Datum(_) => {
-                "java.lang.IllegalArgumentException"
-            }
+            EngineError::Nested(error) => error.java_class(),
+            EngineError::RoundToZeroPlaces
+            | EngineError::Datum(_)
+            | EngineError::ReversedSite { .. } => "java.lang.IllegalArgumentException",
         }
     }
 
@@ -206,6 +212,7 @@ impl EngineError {
             EngineError::Covariate(error) => error.message(),
             EngineError::Nested(error) => error.message(),
             EngineError::Datum(error) => error.message(),
+            EngineError::ReversedSite { from, to } => format!("fromIndex({from}) > toIndex({to})"),
             EngineError::Quantizer(error) => error.message(),
         }
     }
@@ -379,23 +386,30 @@ fn store_errors_in_block(i: i64, block_start: i64, error_array: &[i32], fraction
 /// The conversion from a reference coordinate to a read offset goes through
 /// `getReadIndexForReferenceCoordinate`, whose **deletion case steps back one base**, and a start
 /// past the read's length collapses the whole range to the end.
-pub fn calculate_known_sites(record: &BamRecord, known_sites: &[SimpleInterval]) -> Vec<bool> {
+pub fn calculate_known_sites(
+    record: &BamRecord,
+    known_sites: &[SimpleInterval],
+) -> Result<Vec<bool>, EngineError> {
     let spans: Vec<(i32, i32)> = known_sites
         .iter()
         .map(|site| (site.start, site.end))
         .collect();
     let mut covered = Vec::new();
-    known_sites_into(record, &spans, &mut covered);
-    covered
+    known_sites_into(record, &spans, &mut covered)?;
+    Ok(covered)
 }
 
 /// [`calculate_known_sites`] over the sites' `(start, end)` on the read's contig, into `covered`.
-fn known_sites_into(record: &BamRecord, known_sites: &[(i32, i32)], covered: &mut Vec<bool>) {
+fn known_sites_into(
+    record: &BamRecord,
+    known_sites: &[(i32, i32)],
+    covered: &mut Vec<bool>,
+) -> Result<(), EngineError> {
     let read_length = record.read_bases.len();
     covered.clear();
     covered.resize(read_length, false);
     if known_sites.is_empty() {
-        return;
+        return Ok(());
     }
     let soft_start = crate::read_utils::soft_start(record);
     let soft_end = crate::read_utils::soft_end(record);
@@ -421,10 +435,12 @@ fn known_sites_into(record: &BamRecord, known_sites: &[(i32, i32)], covered: &mu
         }
         let from = feature_start.max(0) as usize;
         let to = (feature_end + 1).min(read_length as i32).max(0) as usize;
-        for slot in covered.iter_mut().take(to).skip(from) {
-            *slot = true;
+        if from > to {
+            return Err(EngineError::ReversedSite { from, to });
         }
+        covered[from..to].fill(true);
     }
+    Ok(())
 }
 
 /// `calculateSkipArray(read, knownSites)`: a base is skipped when it is not a regular base, when its
@@ -433,14 +449,14 @@ pub fn calculate_skip_array(
     record: &BamRecord,
     known_sites: &[SimpleInterval],
     preserve_qscores_less_than: i32,
-) -> Vec<bool> {
+) -> Result<Vec<bool>, EngineError> {
     let spans: Vec<(i32, i32)> = known_sites
         .iter()
         .map(|site| (site.start, site.end))
         .collect();
     let mut skip = Vec::new();
-    skip_into(record, &spans, preserve_qscores_less_than, &mut skip);
-    skip
+    skip_into(record, &spans, preserve_qscores_less_than, &mut skip)?;
+    Ok(skip)
 }
 
 /// [`calculate_skip_array`] over the sites' spans, into `skip`.
@@ -449,8 +465,8 @@ fn skip_into(
     known_sites: &[(i32, i32)],
     preserve_qscores_less_than: i32,
     skip: &mut Vec<bool>,
-) {
-    known_sites_into(record, known_sites, skip);
+) -> Result<(), EngineError> {
+    known_sites_into(record, known_sites, skip)?;
     // A base past the qualities is of quality 0.
     let qualities = record.base_qualities.iter().chain(std::iter::repeat(&0));
     for ((known, base), &quality) in skip.iter_mut().zip(&record.read_bases).zip(qualities) {
@@ -459,6 +475,7 @@ fn skip_into(
         // Java's qualities are signed bytes: one of 128 or more is below any threshold.
         *known |= !regular | (i32::from(quality as i8) < preserve_qscores_less_than);
     }
+    Ok(())
 }
 
 /// Some of one contig's bases: `bases` are the contig's from the zero-based `start` on, and
@@ -673,7 +690,7 @@ impl BaseRecalibrationEngine {
                 known_sites,
                 self.arguments.preserve_qscores_less_than,
                 skip,
-            );
+            )?;
             let errors = match &baq_array {
                 None => Errors::Marks([is_snp, is_insertion, is_deletion].map(|marks| &marks[..])),
                 Some(baq_array) => Errors::Fractions([
@@ -754,7 +771,7 @@ impl BaseRecalibrationEngine {
             known_sites,
             self.arguments.preserve_qscores_less_than,
             &mut scratch.skip,
-        );
+        )?;
         let fractions = match baq_array {
             None => None,
             Some(baq_array) => Some(calculate_fractional_error_array(

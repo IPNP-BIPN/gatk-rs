@@ -30,6 +30,8 @@ import org.broadinstitute.hellbender.cmdline.CommandLineProgram;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 public class ExpandedCommandLineDump {
 
@@ -69,7 +71,7 @@ public class ExpandedCommandLineDump {
         }
     }
 
-    public static void main(final String[] args) {
+    public static void main(final String[] args) throws Exception {
         // The shortest line there is: one required argument and every default behind it.
         run("PrintReads", "input-and-output", "-I", "/dev/null", "-O", "/dev/null");
         // The same two arguments under their long names, which changes nothing: the line is always
@@ -108,6 +110,14 @@ public class ExpandedCommandLineDump {
                 "--resource:hapmap,known=false,training=true,truth=true,prior=15", "/dev/null",
                 "--resource:omni,prior=12,truth=true,training=true,known=false", "/dev/null",
                 "--resource:dbsnp", "/dev/null");
+        // Without a tag, a FeatureInput prints its path resolved and a list file prints as typed.
+        run("VariantRecalibrator", "untagged-resource",
+                "-V", "/dev/null", "-O", "/dev/null", "--tranches-file", "/dev/null",
+                "-an", "QD", "-mode", "SNP", "--resource", "file:///dev/null");
+        final Path list = Path.of("tests/data/inputs.list");
+        Files.createDirectories(list.getParent());
+        Files.writeString(list, "/dev/null\n/dev/null\n");
+        run("PrintReads", "a-list-file", "-I", list.toString(), "-O", "/dev/null");
 
         System.out.print(buf);
     }

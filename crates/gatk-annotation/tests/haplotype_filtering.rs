@@ -94,8 +94,8 @@ fn by_fragment(
     filtered: i32,
 ) -> AlleleLikelihoods<Fragment, Haplotype> {
     let fragments = vec![
-        Fragment::create_and_avoid_failure(&[read("r0", 100)]).expect("a fragment"),
-        Fragment::create_and_avoid_failure(&[read("r1", 101)]).expect("a fragment"),
+        Fragment::create_and_avoid_failure(&[&read("r0", 100)]).expect("a fragment"),
+        Fragment::create_and_avoid_failure(&[&read("r1", 101)]).expect("a fragment"),
     ];
     let alleles = AlleleList::new(&haplotypes);
     let count = alleles.number_of_alleles();

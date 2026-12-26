@@ -67,6 +67,7 @@ use htsjdk_bam::text_parse::parse_cigar;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use gatk_readfilter::{not_duplicate, paired, primary_line, with_header, Parameterized};
 
+use crate::external_sort::{ExternalSorter, SortedRead};
 use crate::sam_output::{header_for_sam_writer, Options};
 
 /// `GATKTool.getToolName()` for this tool.
@@ -134,9 +135,12 @@ pub fn original_alignment_value(read: &BamRecord, header: &SamHeader) -> String 
     } else {
         "+"
     };
-    let edit_distance = match read.tags.get(Tag::new(EDIT_DISTANCE_TAG)) {
-        Some(TagValue::Int(value)) => value.to_string(),
-        Some(other) => format!("{other:?}"),
+    let edit_distance = match gatk_readfilter::attribute_as_integer(read, EDIT_DISTANCE_TAG) {
+        Some(Some(value)) => value.to_string(),
+        Some(None) => gatk_engine::java_exception::throw(
+            "org.broadinstitute.hellbender.exceptions.GATKException$ReadAttributeTypeMismatch",
+            "Attribute NM not of (or convertible to) type integer".to_string(),
+        ),
         None => String::new(),
     };
     format!(
@@ -171,8 +175,12 @@ fn sequence_index(header: &SamHeader, name: &str) -> Option<i32> {
 /// The `OA` is built from the read as it stands, before anything is cleared, and the copy is the
 /// thing that changes: the reference returns a copy and leaves its argument alone.
 pub fn do_distant_mate_alterations(read: &BamRecord, header: &SamHeader) -> BamRecord {
-    let mut copy = read.clone();
-    let original = original_alignment_value(read, header);
+    move_to_mate(read.clone(), header)
+}
+
+/// [`do_distant_mate_alterations`] for a caller with no more use for the read.
+fn move_to_mate(mut copy: BamRecord, header: &SamHeader) -> BamRecord {
+    let original = original_alignment_value(&copy, header);
     copy.tags.remove(Tag::new(EDIT_DISTANCE_TAG));
     copy.tags
         .insert(Tag::new(ORIGINAL_ALIGNMENT_TAG), TagValue::Str(original));
@@ -180,8 +188,8 @@ pub fn do_distant_mate_alterations(read: &BamRecord, header: &SamHeader) -> BamR
     copy.tags
         .insert(Tag::new(DISTANT_MATE_TAG), TagValue::Str(String::new()));
     // `setPosition` clears the unmapped flag and `setIsUnmapped` sets it again, in that order.
-    copy.reference_index = read.mate_reference_index;
-    copy.alignment_start = read.mate_alignment_start;
+    copy.reference_index = copy.mate_reference_index;
+    copy.alignment_start = copy.mate_alignment_start;
     copy.flags &= !READ_UNMAPPED;
     // `SAMRecord.NO_ALIGNMENT_CIGAR`.
     copy.cigar = htsjdk_bam::cigar::Cigar::default();
@@ -311,21 +319,70 @@ pub fn print_distant_mates_with(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), ReadsError> {
-    let records = crate::read_walker::traverse(source, &options.intervals, filter)?;
-    let input_header = source.header().clone();
-    let mut altered: Vec<BamRecord> = records
-        .iter()
-        .map(|record| do_distant_mate_alterations(record, &input_header))
-        .collect();
-    crate::sam_output::sort_as_written(source.header(), &mut altered);
+    let moved = moved_reads(source, options, filter, &std::env::temp_dir())?;
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
-    crate::sam_output::write_records_with(
+    crate::sam_output::write_stream(
+        Vec::new(),
         &header,
-        &altered,
+        moved,
         options.create_output_bam_index,
         level,
         deflater,
     )
+}
+
+/// [`print_distant_mates_with`] straight to `output`, holding neither the reads nor the BAM.
+#[allow(clippy::too_many_arguments)]
+pub fn print_distant_mates_to(
+    output: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<std::io::Result<crate::sam_output::Written>, ReadsError> {
+    let moved = moved_reads(source, options, filter, tmp_dir)?;
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::write_bam_file(
+        output,
+        &header,
+        moved,
+        options.create_output_bam_index,
+        level,
+        deflater,
+        md5,
+    )
+}
+
+/// What the sort holds before it spills to `tmp_dir`, as htsjdk's `SortingCollection` does past
+/// `maxRecordsInRam`.
+pub(crate) const SORT_BUDGET: usize = 64 << 20;
+
+/// Every read the traversal reaches, moved onto its mate, in the header's order.
+fn moved_reads<'a>(
+    source: &'a ReadsDataSource,
+    options: &Options,
+    filter: &'a dyn Fn(&BamRecord) -> bool,
+    tmp_dir: &std::path::Path,
+) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
+    let unspilled = |error: std::io::Error| ReadsError::Io(error.to_string());
+    let header = source.header();
+    let moved = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?
+        .map(|read| Ok(move_to_mate(read?, header)));
+    let compare: fn(&SortedRead, &SortedRead) -> Ordering = match header.attributes.get("SO") {
+        Some("coordinate") => SortedRead::by_coordinate,
+        Some("queryname") => SortedRead::by_query_name,
+        _ => return Ok(Box::new(moved)),
+    };
+    let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, tmp_dir);
+    for read in moved {
+        sorter.push(SortedRead::new(read?)).map_err(unspilled)?;
+    }
+    let sorted = sorter.finish().map_err(unspilled)?;
+    let sorted = sorted.map(move |read| read.map(SortedRead::into_record).map_err(unspilled));
+    Ok(Box::new(sorted))
 }
 
 /// The output order of a set of altered records, for a caller that wants the order without the

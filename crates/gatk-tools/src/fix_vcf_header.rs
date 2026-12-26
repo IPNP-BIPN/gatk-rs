@@ -34,12 +34,12 @@
 //! input's samples are kept and the header file's are discarded, so a sites-only header still
 //! writes the input's columns.
 
-use htsjdk_vcf::encoder::EncodeError;
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
-use htsjdk_vcf::reader::read_vcf;
 use htsjdk_vcf::standard_header_lines::{standard_format_line, PRIMARY_KEYS};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
+use std::collections::HashSet;
 
 /// The descriptions the tool invents, one per kind of line.
 pub const FILTER_DESCRIPTION: &str =
@@ -60,14 +60,7 @@ pub enum FixError {
         reader: String,
         input: String,
     },
-    /// A key the fixing did not declare, met by the writer at the record that uses it.
-    MissingFromHeader {
-        key: String,
-        field: String,
-        contig: String,
-        start: i64,
-    },
-    /// The reader refused.
+    /// The reader refused, or the writer: a key the fixing did not declare.
     Vcf(String, String),
 }
 
@@ -77,7 +70,6 @@ impl FixError {
             FixError::DifferentSampleCount | FixError::SampleMismatch { .. } => {
                 "picard.PicardException"
             }
-            FixError::MissingFromHeader { .. } => "java.lang.IllegalStateException",
             FixError::Vcf(class, _) => class,
         }
     }
@@ -92,16 +84,6 @@ impl FixError {
                 reader,
                 input,
             } => format!("Mismatch in the {index}th sample: '{reader}' != '{input}'"),
-            FixError::MissingFromHeader {
-                key,
-                field,
-                contig,
-                start,
-            } => format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
-                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
-                 by default."
-            ),
             FixError::Vcf(_, message) => message.clone(),
         }
     }
@@ -176,7 +158,8 @@ pub fn fix(input: &str, check_first_n_records: i32) -> Result<String, FixError> 
 pub struct Invented {
     existing: VcfHeader,
     added: Vec<HeaderLine>,
-    seen: Vec<(String, String)>,
+    /// The names met, of filters, of INFO and of FORMAT.
+    seen: [HashSet<String>; 3],
 }
 
 impl Invented {
@@ -184,35 +167,40 @@ impl Invented {
         Invented {
             existing: existing.clone(),
             added: Vec::new(),
-            seen: Vec::new(),
+            seen: Default::default(),
         }
     }
 
     pub fn look(&mut self, record: &VariantContext) {
-        let existing = &self.existing;
+        let Invented {
+            existing,
+            added,
+            seen: [filters, infos, formats],
+        } = self;
+        let mut meet =
+            |seen: &mut HashSet<String>, key, id: &str, line: &dyn Fn() -> HeaderLine| {
+                if !seen.contains(id) {
+                    seen.insert(id.to_string());
+                    if !has_line(existing, key, id) {
+                        added.push(line());
+                    }
+                }
+            };
         // `getFilters()` is empty for a passing record, so PASS invents nothing.
-        for filter in record.filters.iter().flatten() {
-            let key = ("FILTER".to_string(), filter.clone());
-            if !has_line(existing, "FILTER", filter) && !self.seen.contains(&key) {
-                self.added.push(invented_filter(filter));
-                self.seen.push(key);
-            }
+        for id in record.filters.iter().flatten() {
+            meet(filters, "FILTER", id, &|| invented_filter(id));
         }
         for (id, _) in &record.attributes {
-            let key = ("INFO".to_string(), id.clone());
-            if !has_line(existing, "INFO", id) && !self.seen.contains(&key) {
-                self.added.push(invented("INFO", id, INFO_DESCRIPTION));
-                self.seen.push(key);
-            }
+            meet(infos, "INFO", id, &|| {
+                invented("INFO", id, INFO_DESCRIPTION)
+            });
         }
         for genotype in &record.genotypes {
             // `getExtendedAttributes()`, which is everything but the typed fields.
             for (id, _) in &genotype.extended {
-                let key = ("FORMAT".to_string(), id.clone());
-                if !has_line(existing, "FORMAT", id) && !self.seen.contains(&key) {
-                    self.added.push(invented("FORMAT", id, FORMAT_DESCRIPTION));
-                    self.seen.push(key);
-                }
+                meet(formats, "FORMAT", id, &|| {
+                    invented("FORMAT", id, FORMAT_DESCRIPTION)
+                });
             }
         }
     }
@@ -328,21 +316,8 @@ fn write(
 ) -> Result<String, FixError> {
     let mut header = header.clone();
     header.samples = samples;
-    write_vcf(&header, &file.records).map_err(|error| match error {
-        EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => FixError::MissingFromHeader {
-            key,
-            field: field.to_string(),
-            contig,
-            start,
-        },
-        other => FixError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{other:?}"),
-        ),
+    write_vcf(&header, &file.records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        FixError::Vcf(class.to_string(), message)
     })
 }

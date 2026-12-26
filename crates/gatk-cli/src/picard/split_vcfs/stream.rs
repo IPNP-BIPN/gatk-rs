@@ -13,9 +13,9 @@
 //! * The input is read with `next_block`'s checks on every block, as `decompress_all` reads it,
 //!   and split into lines at `\n`, which no UTF-8 sequence contains, so the lossy decoding of
 //!   each piece is the lossy decoding of the whole.
-//! * Each piece is parsed as the header followed by its lines, so every record is parsed against
-//!   the same header as in the whole file; only a refusal's line number would differ, and a
-//!   refusal is the exact path's.
+//! * Every record is parsed against the header, as in the whole file; only a refusal's line number
+//!   would differ, and a refusal is the exact path's. The sample columns are copied, never parsed,
+//!   as Picard copies them.
 //! * Each record is encoded with the header's encoder, as `write_vcf` encodes it, after the
 //!   header's own text.
 //! * A text file's `.idx` is [`OnTheFlyIndex`], which the exact path's index is built by too.
@@ -27,71 +27,54 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
+use std::path::Path;
 
 use gatk_barclay::Parser;
 use gatk_engine::bgzf::{Reader as BgzfReader, Writer as BgzfWriter, WriterExt as _};
+use gatk_engine::feature_reader::read_vcf;
 use gatk_tools::feature_codec::{feature_of_line, Codec};
-use gatk_tools::index_feature_file::default_output;
+use gatk_tools::output_file::{special, Scratch};
 use gatk_tools::split_vcfs::{record_type, RecordType};
 use htsjdk_tribble::index_write::Feature;
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
 use htsjdk_vcf::encoder::VcfEncoder;
 use htsjdk_vcf::header::HeaderLine;
-use htsjdk_vcf::reader::read_vcf;
 
-use super::super::vcf_format_converter::output_type;
-use super::block;
+use super::super::output_type;
+use super::{block, given};
 use crate::runners::{
-    argument, dictionary_from_any, flag, header_dictionary, java_absolute_path, modified_millis,
-    output_compression, OnTheFlyIndex,
+    flag, header_dictionary, java_absolute_path, modified_millis, output_compression, OnTheFlyIndex,
 };
+use crate::vcf_stream::{Body, Records};
 
-/// How much text each parse takes: enough that the header parsed again with every piece is lost
-/// in it, little enough that the records of one piece are a few megabytes.
-const PIECE: usize = 1 << 22;
+/// How much text is read at a time.
+const PIECE: usize = 1 << 20;
 
 /// The run, streamed. `false` when the exact path has to answer instead; nothing is left behind.
 pub(super) fn split(parser: &Parser, input: &str, snp_output: &str, indel_output: &str) -> bool {
     let create_index = flag(parser, "CREATE_INDEX");
-    // The builder's shared tabix creator (#1450) is the exact path's alone.
-    if snp_output == indel_output || (create_index && block(snp_output) && !block(indel_output)) {
+    let outputs = [snp_output, indel_output];
+    // The builder's shared tabix creator (#1450) is the exact path's alone, and so is a pipe, which
+    // could not take the exact path's output after this one's.
+    if snp_output == indel_output
+        || (create_index && block(snp_output) && !block(indel_output))
+        || outputs.iter().any(|output| special(Path::new(output)))
+    {
         return false;
     }
-    let outputs = [snp_output, indel_output];
-    let temps = outputs.map(|output| format!("{output}.split-vcfs-part"));
-    let finished = run(parser, input, outputs, &temps, create_index).is_some();
-    if !finished {
-        for temp in &temps {
-            let _ = std::fs::remove_file(temp);
-        }
-    }
-    finished
+    run(parser, input, outputs, create_index).is_some()
 }
 
-fn run(
-    parser: &Parser,
-    input: &str,
-    outputs: [&str; 2],
-    temps: &[String; 2],
-    create_index: bool,
-) -> Option<()> {
+fn run(parser: &Parser, input: &str, outputs: [&str; 2], create_index: bool) -> Option<()> {
     output_type(outputs[0]).ok()?;
     output_type(outputs[1]).ok()?;
-    let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => Some(
-            dictionary_from_any(&path)
-                .ok()?
-                .into_iter()
-                .map(|record| (record.name.clone(), record.length))
-                .collect(),
-        ),
-    };
+    let given = given(parser).ok()?;
     let strict = flag(parser, "STRICT");
 
     let mut lines = Lines::open(input)?;
     let header_text = lines.header()?;
-    let header = read_vcf(&header_text).ok()?.header;
+    let file = read_vcf(&header_text).ok()?;
+    let header = &file.header;
     let has_dictionary = header
         .lines
         .iter()
@@ -99,33 +82,31 @@ fn run(
     if create_index && given.is_none() && !has_dictionary {
         return None;
     }
-    let encoder = VcfEncoder::new(&header);
+    let encoder = VcfEncoder::new(header);
     let written_header = header.write();
 
     let (level, deflater) = output_compression(parser);
     let sink = |at: usize| {
         let compression = block(outputs[at]).then_some((level, deflater));
-        Sink::create(&temps[at], compression, create_index)
+        Sink::create(outputs[at], compression, create_index)
     };
     let (mut snps, mut indels) = (sink(0)?, sink(1)?);
     snps.write(&written_header)?;
     indels.write(&written_header)?;
 
-    let mut text = header_text.clone();
     let mut line = String::new();
     while let Some(piece) = lines.piece(PIECE)? {
-        text.truncate(header_text.len());
-        text.push_str(&piece);
-        for record in &read_vcf(&text).ok()?.records {
+        for record in Records::new(Body::Text(piece.lines()), &file, 0).deferring(&file) {
+            let record = record.ok()?;
             // The indel test runs first, though no record can answer both.
-            let sink = match record_type(record) {
+            let sink = match record_type(&record) {
                 RecordType::Indel => &mut indels,
                 RecordType::Snp => &mut snps,
                 _ if strict => return None,
                 _ => continue,
             };
             line.clear();
-            encoder.encode_into(record, &mut line).ok()?;
+            encoder.encode_into(&record, &mut line).ok()?;
             line.push('\n');
             sink.write(&line)?;
         }
@@ -140,6 +121,8 @@ fn run(
 /// The input's text, a line-aligned piece at a time.
 struct Lines {
     source: Source,
+    /// The file's length.
+    length: u64,
     buffer: Vec<u8>,
     ended: bool,
 }
@@ -151,18 +134,29 @@ enum Source {
 }
 
 impl Lines {
-    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does.
+    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does. `None` for
+    /// a gzip that is not in blocks, which is left to it.
     fn open(path: &str) -> Option<Lines> {
         let mut file = File::open(path).ok()?;
-        let mut magic = [0u8; 2];
-        let compressed = file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+        let mut first = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(18)
+            .read_to_end(&mut first)
+            .ok()?;
+        let compressed = first.starts_with(&[0x1f, 0x8b]);
+        let named = crate::runners::has_block_compressed_extension(path);
+        if (compressed || named) && !htsjdk_bgzf::read::is_valid_block_header(&first) {
+            return None;
+        }
         let file = File::open(path).ok()?;
+        let length = file.metadata().ok()?.len();
         Some(Lines {
             source: if compressed {
                 Source::Block(Box::new(BgzfReader::new(file)))
             } else {
                 Source::Plain(file)
             },
+            length,
             buffer: Vec::new(),
             ended: false,
         })
@@ -183,6 +177,10 @@ impl Lines {
                 let read = data.len();
                 self.buffer.extend_from_slice(data);
                 std::io::BufRead::consume(reader, read);
+                // It takes a piece of a block for the end of the file.
+                if read == 0 && reader.position() < self.length {
+                    return None;
+                }
                 Some(read > 0)
             }
         }
@@ -235,14 +233,14 @@ impl Lines {
     }
 }
 
-/// One output: a scratch file renamed into place once it is complete, and its index as it grows.
+/// One output: a scratch file put in place once it is complete, and its index as it grows.
 struct Sink {
-    temp: String,
-    body: Body,
+    scratch: Scratch,
+    body: Written,
     index: Index,
 }
 
-enum Body {
+enum Written {
     Text(BufWriter<File>),
     Block(Box<BgzfWriter<BufWriter<File>>>),
 }
@@ -256,16 +254,17 @@ enum Index {
 impl Sink {
     /// `compression` is the run's level and deflater for a block-compressed file, `None` for text.
     fn create(
-        temp: &str,
+        output: &str,
         compression: Option<(u32, htsjdk_bgzf::Deflater)>,
         create_index: bool,
     ) -> Option<Sink> {
-        let file = BufWriter::with_capacity(1 << 20, File::create(temp).ok()?);
+        let (scratch, file) = Scratch::create(Path::new(output)).ok()?;
+        let file = BufWriter::with_capacity(1 << 20, file);
         // Serially: the index asks for the file pointer before every record, which waits for the
         // blocks in flight anyway, and one thread is what the reference uses.
         let (body, index) = if let Some((level, _)) = compression {
             (
-                Body::Block(Box::new(gatk_engine::bgzf::writer(file, level))),
+                Written::Block(Box::new(gatk_engine::bgzf::writer(file, level))),
                 if create_index {
                     Index::Tabix(TabixIndexCreator::new(TabixFormat::VCF), Order::default())
                 } else {
@@ -274,7 +273,7 @@ impl Sink {
             )
         } else {
             (
-                Body::Text(file),
+                Written::Text(file),
                 if create_index {
                     Index::Tribble(OnTheFlyIndex::new())
                 } else {
@@ -283,7 +282,7 @@ impl Sink {
             )
         };
         Some(Sink {
-            temp: temp.to_string(),
+            scratch,
             body,
             index,
         })
@@ -291,16 +290,17 @@ impl Sink {
 
     /// Text that ends in a newline: the header, or one record.
     fn write(&mut self, text: &str) -> Option<()> {
+        let bytes = gatk_engine::vcf_text::written(text);
         match (&mut self.body, &mut self.index) {
-            (Body::Text(file), index) => {
+            (Written::Text(file), index) => {
                 if let Index::Tribble(index) = index {
                     for line in text.split_inclusive('\n') {
                         index.add_line(line);
                     }
                 }
-                file.write_all(text.as_bytes()).ok()
+                file.write_all(&bytes).ok()
             }
-            (Body::Block(writer), index) => {
+            (Written::Block(writer), index) => {
                 if let Index::Tabix(creator, order) = index {
                     for line in text.split_inclusive('\n') {
                         let Some(feature) = feature_of_line(line, Codec::Vcf) else {
@@ -319,12 +319,12 @@ impl Sink {
                         creator.add_feature(entry, at).ok()?;
                     }
                 }
-                writer.write_all(text.as_bytes()).ok()
+                writer.write_all(&bytes).ok()
             }
         }
     }
 
-    /// `close()`: the file renamed into place, then its index written beside it.
+    /// `close()`: the file put in place, then its index written beside it.
     fn finish(
         self,
         output: &str,
@@ -333,19 +333,19 @@ impl Sink {
         dictionary: &[(String, i32)],
     ) -> Option<()> {
         match (self.body, self.index) {
-            (Body::Text(file), index) => {
+            (Written::Text(file), index) => {
                 let file = file.into_inner().ok()?;
                 let size = file.metadata().ok()?.len() as i64;
                 drop(file);
-                std::fs::rename(&self.temp, output).ok()?;
+                self.scratch.put_in_place(Path::new(output)).ok()?;
                 if let Index::Tribble(index) = index {
                     let path = java_absolute_path(output);
                     let bytes = index.finish(dictionary, &path, size, modified_millis(output));
-                    std::fs::write(default_output(output), bytes).ok()?;
+                    std::fs::write(format!("{output}.idx"), bytes).ok()?;
                 }
                 Some(())
             }
-            (Body::Block(writer), index) => {
+            (Written::Block(writer), index) => {
                 let file = writer.finish().ok()?.into_inner().ok()?;
                 let size = file.metadata().ok()?.len();
                 drop(file);
@@ -359,9 +359,9 @@ impl Sink {
                     }
                     _ => None,
                 };
-                std::fs::rename(&self.temp, output).ok()?;
+                self.scratch.put_in_place(Path::new(output)).ok()?;
                 if let Some(tabix) = tabix {
-                    std::fs::write(default_output(output), tabix).ok()?;
+                    std::fs::write(format!("{output}.tbi"), tabix).ok()?;
                 }
                 Some(())
             }

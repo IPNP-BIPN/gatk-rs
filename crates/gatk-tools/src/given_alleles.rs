@@ -11,6 +11,7 @@
 //! one allele a prefix of the other) is genotyped and emitted whatever its confidence.
 
 use gatk_engine::assembly_result_set::AssemblyResultSet;
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::event_map::Event;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
@@ -103,11 +104,11 @@ fn split_to_events(vc: &VariantContext) -> Result<Vec<Event>, String> {
                 attributes: Vec::new(),
             };
             trim_alleles(&variant, false, true)
-                .map_err(|e| format!("{e:?}"))?
+                .map_err(|e| e.exception())?
                 .alleles
         };
         let make =
-            |a: &TrimAllele| Allele::create(&a.bases, a.is_reference).map_err(|e| format!("{e:?}"));
+            |a: &TrimAllele| Allele::create(&a.bases, a.is_reference).map_err(|e| e.exception());
         out.push(
             Event::new(
                 &vc.contig,
@@ -189,7 +190,7 @@ pub fn add_given_alleles(
     if given.is_empty() {
         return Ok(());
     }
-    let error = |e: gatk_engine::assembly_result_set::ResultSetError| format!("{e:?}");
+    let error = |e: gatk_engine::assembly_result_set::ResultSetError| e.exception();
     let reference = assembly
         .reference_haplotype()
         .cloned()

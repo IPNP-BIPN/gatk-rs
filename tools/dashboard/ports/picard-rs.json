@@ -264,7 +264,7 @@
       "id": "commandline",
       "status": "oracle-backed",
       "tools": [],
-      "cases": 1
+      "cases": 2
     },
     {
       "id": "qualityscoredistribution",
@@ -1098,7 +1098,7 @@
     }
   ],
   "source": "picard-rs origin/main",
-  "commit": "3a2921df16b8227b5a911b65d2d00405e2f949f3",
+  "commit": "444e84be2d2cf027366a2b929bc0bce51a014d41",
   "coverage": {
     "AccumulateQualityYieldMetrics": {
       "rows": 6,
@@ -1106,6 +1106,7 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 6,
       "t": 2,
       "share": 1.0
@@ -1114,8 +1115,11 @@
       "rows": 15,
       "accepted": 12,
       "rejected": 3,
-      "distinct_outputs": 4,
+      "distinct_outputs": 12,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1126,6 +1130,9 @@
       "rejected": 3,
       "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1136,6 +1143,9 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1146,6 +1156,10 @@
       "rejected": 8,
       "distinct_outputs": 13,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -1156,6 +1170,7 @@
       "rejected": 4,
       "distinct_outputs": 14,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -1166,6 +1181,7 @@
       "rejected": 6,
       "distinct_outputs": 1,
       "distinct_rejections": 2,
+      "normalised": [],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1176,6 +1192,9 @@
       "rejected": 10,
       "distinct_outputs": 6,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -1186,6 +1205,7 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1196,6 +1216,7 @@
       "rejected": 6,
       "distinct_outputs": 2,
       "distinct_rejections": 2,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1206,6 +1227,7 @@
       "rejected": 9,
       "distinct_outputs": 3,
       "distinct_rejections": 2,
+      "normalised": [],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -1214,8 +1236,11 @@
       "rows": 19,
       "accepted": 19,
       "rejected": 0,
-      "distinct_outputs": 12,
+      "distinct_outputs": 19,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -1226,6 +1251,7 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 6,
       "t": 2,
       "share": 1.0
@@ -1236,6 +1262,7 @@
       "rejected": 9,
       "distinct_outputs": 1,
       "distinct_rejections": 4,
+      "normalised": [],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1246,6 +1273,9 @@
       "rejected": 11,
       "distinct_outputs": 8,
       "distinct_rejections": 10,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -1256,6 +1286,10 @@
       "rejected": 11,
       "distinct_outputs": 1,
       "distinct_rejections": 7,
+      "normalised": [
+        "error-log-time",
+        "stderr-frame"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -1266,6 +1300,9 @@
       "rejected": 6,
       "distinct_outputs": 2,
       "distinct_rejections": 1,
+      "normalised": [
+        "stderr-frame"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1276,6 +1313,9 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1284,8 +1324,11 @@
       "rows": 10,
       "accepted": 10,
       "rejected": 0,
-      "distinct_outputs": 5,
+      "distinct_outputs": 10,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1294,8 +1337,12 @@
       "rows": 20,
       "accepted": 20,
       "rejected": 0,
-      "distinct_outputs": 17,
+      "distinct_outputs": 20,
       "distinct_rejections": 0,
+      "normalised": [
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -1304,8 +1351,12 @@
       "rows": 11,
       "accepted": 6,
       "rejected": 5,
-      "distinct_outputs": 3,
+      "distinct_outputs": 6,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -1314,8 +1365,12 @@
       "rows": 12,
       "accepted": 9,
       "rejected": 3,
-      "distinct_outputs": 3,
+      "distinct_outputs": 9,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1324,8 +1379,12 @@
       "rows": 9,
       "accepted": 6,
       "rejected": 3,
-      "distinct_outputs": 4,
+      "distinct_outputs": 6,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1334,8 +1393,13 @@
       "rows": 27,
       "accepted": 22,
       "rejected": 5,
-      "distinct_outputs": 13,
+      "distinct_outputs": 22,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 27,
       "t": 2,
       "share": 1.0
@@ -1344,8 +1408,12 @@
       "rows": 12,
       "accepted": 8,
       "rejected": 4,
-      "distinct_outputs": 4,
+      "distinct_outputs": 8,
       "distinct_rejections": 1,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1354,8 +1422,12 @@
       "rows": 17,
       "accepted": 10,
       "rejected": 7,
-      "distinct_outputs": 9,
+      "distinct_outputs": 10,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -1364,8 +1436,11 @@
       "rows": 14,
       "accepted": 10,
       "rejected": 4,
-      "distinct_outputs": 8,
+      "distinct_outputs": 10,
       "distinct_rejections": 2,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -1374,8 +1449,12 @@
       "rows": 14,
       "accepted": 8,
       "rejected": 6,
-      "distinct_outputs": 5,
+      "distinct_outputs": 8,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -1384,8 +1463,11 @@
       "rows": 14,
       "accepted": 13,
       "rejected": 1,
-      "distinct_outputs": 11,
+      "distinct_outputs": 13,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -1394,8 +1476,13 @@
       "rows": 22,
       "accepted": 12,
       "rejected": 10,
-      "distinct_outputs": 10,
+      "distinct_outputs": 12,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 22,
       "t": 2,
       "share": 1.0
@@ -1404,8 +1491,11 @@
       "rows": 15,
       "accepted": 9,
       "rejected": 6,
-      "distinct_outputs": 6,
+      "distinct_outputs": 9,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1414,8 +1504,13 @@
       "rows": 16,
       "accepted": 9,
       "rejected": 7,
-      "distinct_outputs": 8,
+      "distinct_outputs": 9,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 16,
       "t": 2,
       "share": 1.0
@@ -1424,8 +1519,12 @@
       "rows": 18,
       "accepted": 9,
       "rejected": 9,
-      "distinct_outputs": 8,
+      "distinct_outputs": 9,
       "distinct_rejections": 5,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -1434,8 +1533,11 @@
       "rows": 10,
       "accepted": 10,
       "rejected": 0,
-      "distinct_outputs": 5,
+      "distinct_outputs": 10,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1446,6 +1548,9 @@
       "rejected": 4,
       "distinct_outputs": 8,
       "distinct_rejections": 2,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1454,8 +1559,12 @@
       "rows": 12,
       "accepted": 8,
       "rejected": 4,
-      "distinct_outputs": 7,
+      "distinct_outputs": 8,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1464,8 +1573,12 @@
       "rows": 22,
       "accepted": 16,
       "rejected": 6,
-      "distinct_outputs": 14,
+      "distinct_outputs": 16,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 22,
       "t": 2,
       "share": 1.0
@@ -1474,8 +1587,13 @@
       "rows": 27,
       "accepted": 18,
       "rejected": 9,
-      "distinct_outputs": 14,
+      "distinct_outputs": 18,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 27,
       "t": 2,
       "share": 1.0
@@ -1484,8 +1602,13 @@
       "rows": 19,
       "accepted": 10,
       "rejected": 9,
-      "distinct_outputs": 9,
+      "distinct_outputs": 10,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "hashset-order",
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -1494,8 +1617,12 @@
       "rows": 28,
       "accepted": 12,
       "rejected": 16,
-      "distinct_outputs": 11,
+      "distinct_outputs": 12,
       "distinct_rejections": 6,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 28,
       "t": 2,
       "share": 1.0
@@ -1504,8 +1631,12 @@
       "rows": 19,
       "accepted": 10,
       "rejected": 9,
-      "distinct_outputs": 9,
+      "distinct_outputs": 10,
       "distinct_rejections": 4,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -1514,8 +1645,12 @@
       "rows": 18,
       "accepted": 14,
       "rejected": 4,
-      "distinct_outputs": 10,
+      "distinct_outputs": 14,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -1524,8 +1659,11 @@
       "rows": 10,
       "accepted": 10,
       "rejected": 0,
-      "distinct_outputs": 6,
+      "distinct_outputs": 10,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1536,6 +1674,10 @@
       "rejected": 8,
       "distinct_outputs": 2,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1544,8 +1686,12 @@
       "rows": 22,
       "accepted": 16,
       "rejected": 6,
-      "distinct_outputs": 14,
+      "distinct_outputs": 16,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 22,
       "t": 2,
       "share": 1.0
@@ -1556,6 +1702,10 @@
       "rejected": 5,
       "distinct_outputs": 18,
       "distinct_rejections": 1,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 23,
       "t": 2,
       "share": 1.0
@@ -1566,6 +1716,9 @@
       "rejected": 6,
       "distinct_outputs": 3,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1576,6 +1729,9 @@
       "rejected": 6,
       "distinct_outputs": 1,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1586,6 +1742,9 @@
       "rejected": 26,
       "distinct_outputs": 3,
       "distinct_rejections": 10,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 32,
       "t": 2,
       "share": 1.0
@@ -1594,8 +1753,11 @@
       "rows": 11,
       "accepted": 7,
       "rejected": 4,
-      "distinct_outputs": 3,
-      "distinct_rejections": 3,
+      "distinct_outputs": 7,
+      "distinct_rejections": 4,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -1606,6 +1768,7 @@
       "rejected": 3,
       "distinct_outputs": 3,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1614,8 +1777,11 @@
       "rows": 13,
       "accepted": 5,
       "rejected": 8,
-      "distinct_outputs": 3,
+      "distinct_outputs": 5,
       "distinct_rejections": 5,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1624,8 +1790,11 @@
       "rows": 9,
       "accepted": 6,
       "rejected": 3,
-      "distinct_outputs": 2,
+      "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1636,6 +1805,9 @@
       "rejected": 9,
       "distinct_outputs": 2,
       "distinct_rejections": 5,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1646,6 +1818,7 @@
       "rejected": 2,
       "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1654,8 +1827,11 @@
       "rows": 9,
       "accepted": 6,
       "rejected": 3,
-      "distinct_outputs": 2,
+      "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1664,8 +1840,12 @@
       "rows": 24,
       "accepted": 9,
       "rejected": 15,
-      "distinct_outputs": 8,
+      "distinct_outputs": 9,
       "distinct_rejections": 14,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 24,
       "t": 2,
       "share": 1.0
@@ -1674,8 +1854,12 @@
       "rows": 20,
       "accepted": 7,
       "rejected": 13,
-      "distinct_outputs": 6,
+      "distinct_outputs": 7,
       "distinct_rejections": 7,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -1684,8 +1868,12 @@
       "rows": 13,
       "accepted": 13,
       "rejected": 0,
-      "distinct_outputs": 8,
+      "distinct_outputs": 13,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content",
+        "start-time"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1694,8 +1882,11 @@
       "rows": 14,
       "accepted": 14,
       "rejected": 0,
-      "distinct_outputs": 9,
+      "distinct_outputs": 14,
       "distinct_rejections": 0,
+      "normalised": [
+        "start-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -1706,6 +1897,9 @@
       "rejected": 0,
       "distinct_outputs": 12,
       "distinct_rejections": 0,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -1714,8 +1908,12 @@
       "rows": 30,
       "accepted": 17,
       "rejected": 13,
-      "distinct_outputs": 16,
+      "distinct_outputs": 17,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "start-time"
+      ],
       "matched": 30,
       "t": 2,
       "share": 1.0
@@ -1726,6 +1924,7 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 7,
       "t": 2,
       "share": 1.0
@@ -1736,6 +1935,10 @@
       "rejected": 14,
       "distinct_outputs": 7,
       "distinct_rejections": 4,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -1746,6 +1949,7 @@
       "rejected": 0,
       "distinct_outputs": 4,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1756,6 +1960,10 @@
       "rejected": 21,
       "distinct_outputs": 4,
       "distinct_rejections": 18,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 26,
       "t": 2,
       "share": 1.0
@@ -1766,6 +1974,9 @@
       "rejected": 7,
       "distinct_outputs": 12,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -1774,8 +1985,12 @@
       "rows": 12,
       "accepted": 5,
       "rejected": 7,
-      "distinct_outputs": 2,
+      "distinct_outputs": 5,
       "distinct_rejections": 3,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1786,6 +2001,10 @@
       "rejected": 5,
       "distinct_outputs": 4,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1796,6 +2015,10 @@
       "rejected": 12,
       "distinct_outputs": 9,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -1806,6 +2029,9 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -1816,6 +2042,10 @@
       "rejected": 17,
       "distinct_outputs": 7,
       "distinct_rejections": 7,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 33,
       "t": 2,
       "share": 1.0
@@ -1824,8 +2054,13 @@
       "rows": 12,
       "accepted": 8,
       "rejected": 4,
-      "distinct_outputs": 6,
+      "distinct_outputs": 8,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1836,6 +2071,9 @@
       "rejected": 5,
       "distinct_outputs": 9,
       "distinct_rejections": 1,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -1846,6 +2084,9 @@
       "rejected": 0,
       "distinct_outputs": 11,
       "distinct_rejections": 0,
+      "normalised": [
+        "line-prefixes"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -1856,6 +2097,11 @@
       "rejected": 17,
       "distinct_outputs": 10,
       "distinct_rejections": 8,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 30,
       "t": 2,
       "share": 1.0
@@ -1866,6 +2112,11 @@
       "rejected": 17,
       "distinct_outputs": 12,
       "distinct_rejections": 9,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 31,
       "t": 2,
       "share": 1.0
@@ -1876,6 +2127,7 @@
       "rejected": 0,
       "distinct_outputs": 5,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 8,
       "t": 2,
       "share": 1.0
@@ -1884,8 +2136,9 @@
       "rows": 34,
       "accepted": 16,
       "rejected": 18,
-      "distinct_outputs": 12,
+      "distinct_outputs": 16,
       "distinct_rejections": 8,
+      "normalised": [],
       "matched": 34,
       "t": 2,
       "share": 1.0
@@ -1896,6 +2149,7 @@
       "rejected": 3,
       "distinct_outputs": 3,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 8,
       "t": 2,
       "share": 1.0
@@ -1906,6 +2160,7 @@
       "rejected": 4,
       "distinct_outputs": 5,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -1916,6 +2171,10 @@
       "rejected": 1,
       "distinct_outputs": 16,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -1926,6 +2185,9 @@
       "rejected": 4,
       "distinct_outputs": 5,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1936,6 +2198,7 @@
       "rejected": 3,
       "distinct_outputs": 1,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 6,
       "t": 2,
       "share": 1.0
@@ -1944,8 +2207,13 @@
       "rows": 47,
       "accepted": 21,
       "rejected": 26,
-      "distinct_outputs": 19,
+      "distinct_outputs": 21,
       "distinct_rejections": 9,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 47,
       "t": 2,
       "share": 1.0
@@ -1954,8 +2222,13 @@
       "rows": 30,
       "accepted": 6,
       "rejected": 24,
-      "distinct_outputs": 5,
+      "distinct_outputs": 6,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 30,
       "t": 2,
       "share": 1.0
@@ -1964,8 +2237,13 @@
       "rows": 28,
       "accepted": 16,
       "rejected": 12,
-      "distinct_outputs": 4,
+      "distinct_outputs": 16,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 28,
       "t": 2,
       "share": 1.0
@@ -1974,8 +2252,12 @@
       "rows": 12,
       "accepted": 9,
       "rejected": 3,
-      "distinct_outputs": 3,
+      "distinct_outputs": 9,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -1986,6 +2268,10 @@
       "rejected": 15,
       "distinct_outputs": 21,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 38,
       "t": 2,
       "share": 1.0
@@ -1996,6 +2282,7 @@
       "rejected": 0,
       "distinct_outputs": 8,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -2006,6 +2293,9 @@
       "rejected": 17,
       "distinct_outputs": 1,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -2016,6 +2306,9 @@
       "rejected": 11,
       "distinct_outputs": 13,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 28,
       "t": 2,
       "share": 1.0
@@ -2026,6 +2319,7 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 7,
       "t": 2,
       "share": 1.0
@@ -2036,6 +2330,7 @@
       "rejected": 0,
       "distinct_outputs": 5,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 8,
       "t": 2,
       "share": 1.0
@@ -2044,8 +2339,11 @@
       "rows": 12,
       "accepted": 12,
       "rejected": 0,
-      "distinct_outputs": 4,
+      "distinct_outputs": 12,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -2054,8 +2352,12 @@
       "rows": 15,
       "accepted": 10,
       "rejected": 5,
-      "distinct_outputs": 3,
+      "distinct_outputs": 10,
       "distinct_rejections": 2,
+      "normalised": [
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -2066,6 +2368,9 @@
       "rejected": 6,
       "distinct_outputs": 7,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -2076,6 +2381,9 @@
       "rejected": 0,
       "distinct_outputs": 2,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -2086,6 +2394,9 @@
       "rejected": 8,
       "distinct_outputs": 1,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -2096,6 +2407,10 @@
       "rejected": 2,
       "distinct_outputs": 5,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -2106,6 +2421,10 @@
       "rejected": 5,
       "distinct_outputs": 14,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 21,
       "t": 2,
       "share": 1.0
@@ -2116,6 +2435,10 @@
       "rejected": 2,
       "distinct_outputs": 2,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -2126,6 +2449,7 @@
       "rejected": 16,
       "distinct_outputs": 3,
       "distinct_rejections": 7,
+      "normalised": [],
       "matched": 19,
       "t": 2,
       "share": 1.0
@@ -2136,6 +2460,9 @@
       "rejected": 16,
       "distinct_outputs": 2,
       "distinct_rejections": 6,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 18,
       "t": 2,
       "share": 1.0
@@ -2146,6 +2473,7 @@
       "rejected": 0,
       "distinct_outputs": 6,
       "distinct_rejections": 0,
+      "normalised": [],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -2156,6 +2484,9 @@
       "rejected": 3,
       "distinct_outputs": 4,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -2166,6 +2497,9 @@
       "rejected": 3,
       "distinct_outputs": 4,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -2174,8 +2508,13 @@
       "rows": 35,
       "accepted": 9,
       "rejected": 26,
-      "distinct_outputs": 7,
+      "distinct_outputs": 9,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 35,
       "t": 2,
       "share": 1.0
@@ -2186,6 +2525,10 @@
       "rejected": 9,
       "distinct_outputs": 4,
       "distinct_rejections": 3,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 14,
       "t": 2,
       "share": 1.0
@@ -2196,6 +2539,10 @@
       "rejected": 3,
       "distinct_outputs": 2,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time"
+      ],
       "matched": 10,
       "t": 2,
       "share": 1.0
@@ -2206,6 +2553,9 @@
       "rejected": 5,
       "distinct_outputs": 5,
       "distinct_rejections": 2,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 12,
       "t": 2,
       "share": 1.0
@@ -2216,6 +2566,9 @@
       "rejected": 0,
       "distinct_outputs": 3,
       "distinct_rejections": 0,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 9,
       "t": 2,
       "share": 1.0
@@ -2226,6 +2579,9 @@
       "rejected": 1,
       "distinct_outputs": 9,
       "distinct_rejections": 1,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 13,
       "t": 2,
       "share": 1.0
@@ -2236,6 +2592,9 @@
       "rejected": 13,
       "distinct_outputs": 12,
       "distinct_rejections": 9,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 25,
       "t": 2,
       "share": 1.0
@@ -2244,8 +2603,13 @@
       "rows": 26,
       "accepted": 16,
       "rejected": 10,
-      "distinct_outputs": 13,
+      "distinct_outputs": 16,
       "distinct_rejections": 6,
+      "normalised": [
+        "bgzf-content",
+        "error-log-time",
+        "start-time"
+      ],
       "matched": 26,
       "t": 2,
       "share": 1.0
@@ -2256,6 +2620,9 @@
       "rejected": 6,
       "distinct_outputs": 5,
       "distinct_rejections": 4,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 17,
       "t": 2,
       "share": 1.0
@@ -2266,6 +2633,7 @@
       "rejected": 7,
       "distinct_outputs": 1,
       "distinct_rejections": 7,
+      "normalised": [],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -2276,6 +2644,9 @@
       "rejected": 9,
       "distinct_outputs": 6,
       "distinct_rejections": 5,
+      "normalised": [
+        "bgzf-content"
+      ],
       "matched": 16,
       "t": 2,
       "share": 1.0
@@ -2286,6 +2657,7 @@
       "rejected": 3,
       "distinct_outputs": 7,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 15,
       "t": 2,
       "share": 1.0
@@ -2296,6 +2668,7 @@
       "rejected": 3,
       "distinct_outputs": 6,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 11,
       "t": 2,
       "share": 1.0
@@ -2306,9 +2679,3107 @@
       "rejected": 9,
       "distinct_outputs": 4,
       "distinct_rejections": 1,
+      "normalised": [],
       "matched": 14,
       "t": 2,
       "share": 1.0
     }
+  },
+  "normalisations": {
+    "bgzf-content": "decode",
+    "start-time": "mask",
+    "line-prefixes": "mask",
+    "error-log-time": "mask",
+    "run-frame": "mask",
+    "stderr-frame": "mask",
+    "hashset-order": "mask",
+    "bam-index-content": "decode",
+    "tribble-time": "mask",
+    "pdf-pages": "mask",
+    "fdlibm-math": "mask"
+  },
+  "fuzz": {
+    "AccumulateQualityYieldMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 240,
+      "probes_total": 245,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 6,
+      "t": 2,
+      "timed_out": false
+    },
+    "AccumulateVariantCallingMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 315,
+      "probes_total": 320,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "AddCommentsToBam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 221,
+      "probes_total": 226,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "AddOATag": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 230,
+      "probes_total": 235,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "AddOrReplaceReadGroups": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 275,
+      "probes_total": 281,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 21,
+      "t": 2,
+      "timed_out": false
+    },
+    "BaitDesigner": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 464,
+      "probes_total": 469,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "BamIndexStats": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 215,
+      "probes_total": 220,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "BamToBfq": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 356,
+      "probes_total": 359,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 17,
+      "t": 2,
+      "timed_out": false
+    },
+    "BedToIntervalList": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 241,
+      "probes_total": 246,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "BpmToNormalizationManifestCsv": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 441,
+      "probes_total": 446,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "BuildBamIndex": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 226,
+      "probes_total": 231,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "CalculateFingerprintMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 940,
+      "probes_total": 945,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 19,
+      "t": 2,
+      "timed_out": false
+    },
+    "CalculateReadGroupChecksum": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 203,
+      "probes_total": 208,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 6,
+      "t": 2,
+      "timed_out": false
+    },
+    "CheckDuplicateMarking": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 267,
+      "probes_total": 273,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "CheckFingerprint": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 13,
+      "minimized": 0,
+      "probes_from_seeds": 957,
+      "probes_total": 983,
+      "raced": 0,
+      "replayed": 13,
+      "seeds": 19,
+      "t": 2,
+      "timed_out": false
+    },
+    "CheckIlluminaDirectory": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 739,
+      "probes_total": 754,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 17,
+      "t": 2,
+      "timed_out": false
+    },
+    "CheckTerminatorBlock": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 206,
+      "probes_total": 211,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "CleanSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 231,
+      "probes_total": 236,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "ClusterCrosscheckMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 299,
+      "probes_total": 304,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectAlignmentSummaryMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 693,
+      "probes_total": 693,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 20,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectArraysVariantCallingMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 683,
+      "probes_total": 697,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 11,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectBaseDistributionByCycle": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 361,
+      "probes_total": 374,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectDuplicateMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 352,
+      "probes_total": 359,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectGcBiasMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 578,
+      "probes_total": 587,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 27,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectHiSeqXPfFailMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 1059,
+      "probes_total": 1078,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectHsMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 955,
+      "probes_total": 963,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 17,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectIlluminaBasecallingMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 973,
+      "probes_total": 978,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectIlluminaLaneMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 586,
+      "probes_total": 591,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectIndependentReplicateMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 559,
+      "probes_total": 564,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectInsertSizeMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 11,
+      "minimized": 0,
+      "probes_from_seeds": 503,
+      "probes_total": 512,
+      "raced": 0,
+      "replayed": 11,
+      "seeds": 22,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectJumpingLibraryMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 311,
+      "probes_total": 325,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectMultipleMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 1118,
+      "probes_total": 1118,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 16,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectOxoGMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 431,
+      "probes_total": 435,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectQualityYieldMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 287,
+      "probes_total": 292,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectQualityYieldMetricsFlow": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 521,
+      "probes_total": 527,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectQualityYieldMetricsSNVQ": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 376,
+      "probes_total": 381,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectRawWgsMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 737,
+      "probes_total": 740,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 22,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectRnaSeqMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 13,
+      "minimized": 0,
+      "probes_from_seeds": 887,
+      "probes_total": 897,
+      "raced": 0,
+      "replayed": 13,
+      "seeds": 27,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectRrbsMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 9,
+      "minimized": 0,
+      "probes_from_seeds": 523,
+      "probes_total": 530,
+      "raced": 0,
+      "replayed": 9,
+      "seeds": 19,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectSamErrorMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 14,
+      "minimized": 0,
+      "probes_from_seeds": 795,
+      "probes_total": 872,
+      "raced": 0,
+      "replayed": 14,
+      "seeds": 28,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectSequencingArtifactMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 11,
+      "minimized": 0,
+      "probes_from_seeds": 749,
+      "probes_total": 750,
+      "raced": 0,
+      "replayed": 11,
+      "seeds": 19,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectTargetedPcrMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 926,
+      "probes_total": 927,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectUmiPrevalenceMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 3,
+      "minimized": 0,
+      "probes_from_seeds": 284,
+      "probes_total": 289,
+      "raced": 0,
+      "replayed": 3,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectVariantCallingMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 643,
+      "probes_total": 655,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectWgsMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 9,
+      "minimized": 0,
+      "probes_from_seeds": 734,
+      "probes_total": 737,
+      "raced": 0,
+      "replayed": 9,
+      "seeds": 22,
+      "t": 2,
+      "timed_out": false
+    },
+    "CollectWgsMetricsWithNonZeroCoverage": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 707,
+      "probes_total": 712,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 23,
+      "t": 2,
+      "timed_out": false
+    },
+    "CombineGenotypingArrayVcfs": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 315,
+      "probes_total": 320,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "CompareGtcFiles": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 641,
+      "probes_total": 646,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "CompareMetrics": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 13,
+      "minimized": 0,
+      "probes_from_seeds": 387,
+      "probes_total": 396,
+      "raced": 0,
+      "replayed": 13,
+      "seeds": 32,
+      "t": 2,
+      "timed_out": false
+    },
+    "CompareSAMs": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 460,
+      "probes_total": 465,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 11,
+      "t": 2,
+      "timed_out": false
+    },
+    "ConvertHaplotypeDatabaseToVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 408,
+      "probes_total": 413,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "ConvertSequencingArtifactToOxoG": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 333,
+      "probes_total": 335,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "CreateBafRegressMetricsFile": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 242,
+      "probes_total": 247,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "CreateExtendedIlluminaManifest": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 9,
+      "minimized": 0,
+      "probes_from_seeds": 944,
+      "probes_total": 950,
+      "raced": 0,
+      "replayed": 9,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "CreateSequenceDictionary": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 293,
+      "probes_total": 300,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "CreateVerifyIDIntensityContaminationMetricsFile": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 248,
+      "probes_total": 253,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "CrosscheckFingerprints": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 14,
+      "minimized": 0,
+      "probes_from_seeds": 1252,
+      "probes_total": 1253,
+      "raced": 0,
+      "replayed": 14,
+      "seeds": 24,
+      "t": 2,
+      "timed_out": false
+    },
+    "CrosscheckReadGroupFingerprints": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 919,
+      "probes_total": 919,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 20,
+      "t": 2,
+      "timed_out": false
+    },
+    "DownsampleSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 284,
+      "probes_total": 289,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "EstimateLibraryComplexity": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 9,
+      "minimized": 0,
+      "probes_from_seeds": 668,
+      "probes_total": 668,
+      "raced": 0,
+      "replayed": 9,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    },
+    "ExtractFingerprint": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 704,
+      "probes_total": 714,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "ExtractIlluminaBarcodes": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 16,
+      "minimized": 0,
+      "probes_from_seeds": 1425,
+      "probes_total": 1426,
+      "raced": 0,
+      "replayed": 16,
+      "seeds": 30,
+      "t": 2,
+      "timed_out": false
+    },
+    "ExtractSequences": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 223,
+      "probes_total": 228,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 7,
+      "t": 2,
+      "timed_out": false
+    },
+    "FastqToSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 347,
+      "probes_total": 352,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 21,
+      "t": 2,
+      "timed_out": false
+    },
+    "FifoBuffer": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 206,
+      "probes_total": 216,
+      "raced": 1,
+      "replayed": 6,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "FilterSamReads": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 301,
+      "probes_total": 305,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 26,
+      "t": 2,
+      "timed_out": false
+    },
+    "FilterVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 349,
+      "probes_total": 354,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 20,
+      "t": 2,
+      "timed_out": false
+    },
+    "FindMendelianViolations": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 676,
+      "probes_total": 682,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "FixMateInformation": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 273,
+      "probes_total": 278,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "FixVcfHeader": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 330,
+      "probes_total": 334,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 21,
+      "t": 2,
+      "timed_out": false
+    },
+    "GatherBamFiles": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 225,
+      "probes_total": 230,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "GatherVcfs": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 12,
+      "minimized": 0,
+      "probes_from_seeds": 366,
+      "probes_total": 371,
+      "raced": 0,
+      "replayed": 12,
+      "seeds": 33,
+      "t": 2,
+      "timed_out": false
+    },
+    "GenotypeConcordance": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 881,
+      "probes_total": 903,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "GtcToVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 1115,
+      "probes_total": 1120,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "IdentifyContaminant": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 706,
+      "probes_total": 716,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "IlluminaBasecallsToFastq": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 9,
+      "minimized": 0,
+      "probes_from_seeds": 1631,
+      "probes_total": 1633,
+      "raced": 0,
+      "replayed": 9,
+      "seeds": 30,
+      "t": 2,
+      "timed_out": false
+    },
+    "IlluminaBasecallsToSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 20,
+      "minimized": 0,
+      "probes_from_seeds": 2088,
+      "probes_total": 2100,
+      "raced": 0,
+      "replayed": 20,
+      "seeds": 31,
+      "t": 2,
+      "timed_out": false
+    },
+    "IntervalListToBed": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 226,
+      "probes_total": 231,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 8,
+      "t": 2,
+      "timed_out": false
+    },
+    "IntervalListTools": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 12,
+      "minimized": 0,
+      "probes_from_seeds": 412,
+      "probes_total": 434,
+      "raced": 0,
+      "replayed": 12,
+      "seeds": 34,
+      "t": 2,
+      "timed_out": false
+    },
+    "LiftOverHaplotypeMap": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 3,
+      "minimized": 0,
+      "probes_from_seeds": 403,
+      "probes_total": 408,
+      "raced": 0,
+      "replayed": 3,
+      "seeds": 8,
+      "t": 2,
+      "timed_out": false
+    },
+    "LiftOverIntervalList": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 3,
+      "minimized": 0,
+      "probes_from_seeds": 241,
+      "probes_total": 246,
+      "raced": 0,
+      "replayed": 3,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "LiftoverVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 11,
+      "minimized": 0,
+      "probes_from_seeds": 535,
+      "probes_total": 542,
+      "raced": 0,
+      "replayed": 11,
+      "seeds": 17,
+      "t": 2,
+      "timed_out": false
+    },
+    "MakeSitesOnlyVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 246,
+      "probes_total": 251,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "MakeVcfSampleNameMap": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 239,
+      "probes_total": 244,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 6,
+      "t": 2,
+      "timed_out": false
+    },
+    "MarkDuplicates": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 17,
+      "minimized": 0,
+      "probes_from_seeds": 1138,
+      "probes_total": 1143,
+      "raced": 0,
+      "replayed": 17,
+      "seeds": 47,
+      "t": 2,
+      "timed_out": false
+    },
+    "MarkDuplicatesWithMateCigar": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 11,
+      "minimized": 0,
+      "probes_from_seeds": 771,
+      "probes_total": 786,
+      "raced": 0,
+      "replayed": 11,
+      "seeds": 30,
+      "t": 2,
+      "timed_out": false
+    },
+    "MarkIlluminaAdapters": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 9,
+      "minimized": 0,
+      "probes_from_seeds": 406,
+      "probes_total": 438,
+      "raced": 0,
+      "replayed": 9,
+      "seeds": 28,
+      "t": 2,
+      "timed_out": false
+    },
+    "MeanQualityByCycle": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 359,
+      "probes_total": 371,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "MergeBamAlignment": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 19,
+      "minimized": 0,
+      "probes_from_seeds": 1101,
+      "probes_total": 1104,
+      "raced": 0,
+      "replayed": 19,
+      "seeds": 38,
+      "t": 2,
+      "timed_out": false
+    },
+    "MergePedIntoVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 300,
+      "probes_total": 305,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 19,
+      "t": 2,
+      "timed_out": false
+    },
+    "MergeSamFiles": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 266,
+      "probes_total": 278,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "MergeVcfs": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 266,
+      "probes_total": 271,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 28,
+      "t": 2,
+      "timed_out": false
+    },
+    "NonNFastaSize": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 218,
+      "probes_total": 227,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 7,
+      "t": 2,
+      "timed_out": false
+    },
+    "NormalizeFasta": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 216,
+      "probes_total": 221,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 8,
+      "t": 2,
+      "timed_out": false
+    },
+    "PositionBasedDownsampleSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 359,
+      "probes_total": 364,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "QualityScoreDistribution": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 330,
+      "probes_total": 340,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "RenameSampleInVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 234,
+      "probes_total": 239,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    },
+    "ReorderSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 3,
+      "minimized": 0,
+      "probes_from_seeds": 261,
+      "probes_total": 266,
+      "raced": 0,
+      "replayed": 3,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "ReplaceSamHeader": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 235,
+      "probes_total": 240,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "RevertOriginalBaseQualitiesAndAddMateCigar": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 292,
+      "probes_total": 298,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "RevertSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 14,
+      "minimized": 0,
+      "probes_from_seeds": 624,
+      "probes_total": 626,
+      "raced": 0,
+      "replayed": 14,
+      "seeds": 21,
+      "t": 2,
+      "timed_out": false
+    },
+    "SamFormatConverter": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 228,
+      "probes_total": 233,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "SamToFastq": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 390,
+      "probes_total": 390,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 19,
+      "t": 2,
+      "timed_out": false
+    },
+    "SamToFastqWithTags": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 11,
+      "minimized": 0,
+      "probes_from_seeds": 431,
+      "probes_total": 461,
+      "raced": 0,
+      "replayed": 11,
+      "seeds": 18,
+      "t": 2,
+      "timed_out": false
+    },
+    "ScatterIntervalsByNs": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 258,
+      "probes_total": 263,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "SetNmAndUqTags": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 243,
+      "probes_total": 243,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 11,
+      "t": 2,
+      "timed_out": false
+    },
+    "SetNmMdAndUqTags": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 242,
+      "probes_total": 242,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 11,
+      "t": 2,
+      "timed_out": false
+    },
+    "SimpleMarkDuplicatesWithMateCigar": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 506,
+      "probes_total": 511,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 35,
+      "t": 2,
+      "timed_out": false
+    },
+    "SortGff": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 6,
+      "minimized": 0,
+      "probes_from_seeds": 303,
+      "probes_total": 308,
+      "raced": 0,
+      "replayed": 6,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    },
+    "SortSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 234,
+      "probes_total": 240,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 10,
+      "t": 2,
+      "timed_out": false
+    },
+    "SortVcf": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 277,
+      "probes_total": 282,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 12,
+      "t": 2,
+      "timed_out": false
+    },
+    "SplitSamByLibrary": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 4,
+      "minimized": 0,
+      "probes_from_seeds": 236,
+      "probes_total": 241,
+      "raced": 0,
+      "replayed": 4,
+      "seeds": 9,
+      "t": 2,
+      "timed_out": false
+    },
+    "SplitSamByNumberOfReads": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 256,
+      "probes_total": 264,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 13,
+      "t": 2,
+      "timed_out": false
+    },
+    "SplitVcfs": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 252,
+      "probes_total": 257,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 25,
+      "t": 2,
+      "timed_out": false
+    },
+    "UmiAwareMarkDuplicatesWithMateCigar": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 10,
+      "minimized": 0,
+      "probes_from_seeds": 768,
+      "probes_total": 773,
+      "raced": 0,
+      "replayed": 10,
+      "seeds": 26,
+      "t": 2,
+      "timed_out": false
+    },
+    "UpdateVcfSequenceDictionary": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 236,
+      "probes_total": 241,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 17,
+      "t": 2,
+      "timed_out": false
+    },
+    "ValidateSamFile": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 273,
+      "probes_total": 273,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "VcfFormatConverter": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 7,
+      "minimized": 0,
+      "probes_from_seeds": 241,
+      "probes_total": 246,
+      "raced": 0,
+      "replayed": 7,
+      "seeds": 16,
+      "t": 2,
+      "timed_out": false
+    },
+    "VcfToAdpc": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 301,
+      "probes_total": 306,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 15,
+      "t": 2,
+      "timed_out": false
+    },
+    "VcfToIntervalList": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 5,
+      "minimized": 0,
+      "probes_from_seeds": 233,
+      "probes_total": 238,
+      "raced": 0,
+      "replayed": 5,
+      "seeds": 11,
+      "t": 2,
+      "timed_out": false
+    },
+    "ViewSam": {
+      "diverged": 0,
+      "divergence_classes": 0,
+      "iterations": 30,
+      "kept": 8,
+      "minimized": 0,
+      "probes_from_seeds": 253,
+      "probes_total": 258,
+      "raced": 0,
+      "replayed": 8,
+      "seeds": 14,
+      "t": 2,
+      "timed_out": false
+    }
+  },
+  "tests": {
+    "AccumulateQualityYieldMetrics": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "AccumulateVariantCallingMetrics": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 2
+      }
+    },
+    "AddCommentsToBam": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1,
+        "error-log-time": 2
+      }
+    },
+    "AddOATag": {
+      "extracted": 4,
+      "replayed": 4,
+      "matched": 4,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 4
+      }
+    },
+    "AddOrReplaceReadGroups": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "BaitDesigner": {},
+    "BamIndexStats": {},
+    "BamToBfq": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 2
+      }
+    },
+    "BedToIntervalList": {
+      "extracted": 24,
+      "replayed": 24,
+      "matched": 24,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 9
+      }
+    },
+    "BpmToNormalizationManifestCsv": {},
+    "BuildBamIndex": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 2
+      }
+    },
+    "CalculateFingerprintMetrics": {
+      "extracted": 5,
+      "replayed": 5,
+      "matched": 5,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 5
+      }
+    },
+    "CalculateReadGroupChecksum": {},
+    "CheckDuplicateMarking": {
+      "extracted": 10,
+      "replayed": 10,
+      "matched": 10,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 8
+      }
+    },
+    "CheckFingerprint": {
+      "extracted": 17,
+      "replayed": 17,
+      "matched": 17,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 8,
+        "run-frame": 4,
+        "start-time": 8
+      }
+    },
+    "CheckIlluminaDirectory": {
+      "extracted": 20,
+      "replayed": 20,
+      "matched": 20,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 20,
+        "hashset-order": 1,
+        "stderr-frame": 20
+      }
+    },
+    "CheckTerminatorBlock": {},
+    "CleanSam": {
+      "extracted": 15,
+      "replayed": 15,
+      "matched": 15,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "ClusterCrosscheckMetrics": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 2
+      }
+    },
+    "CollectAlignmentSummaryMetrics": {
+      "extracted": 16,
+      "replayed": 16,
+      "matched": 16,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 2,
+        "hashset-order": 1,
+        "pdf-pages": 4,
+        "start-time": 14
+      }
+    },
+    "CollectArraysVariantCallingMetrics": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 3
+      }
+    },
+    "CollectBaseDistributionByCycle": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "pdf-pages": 1,
+        "start-time": 2
+      }
+    },
+    "CollectDuplicateMetrics": {
+      "extracted": 61,
+      "replayed": 50,
+      "matched": 50,
+      "excluded": 11,
+      "unextracted": 0,
+      "inapplicable": 41,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 50
+      }
+    },
+    "CollectGcBiasMetrics": {
+      "extracted": 7,
+      "replayed": 7,
+      "matched": 7,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "hashset-order": 6,
+        "pdf-pages": 5,
+        "start-time": 6
+      }
+    },
+    "CollectHiSeqXPfFailMetrics": {},
+    "CollectHsMetrics": {
+      "extracted": 17,
+      "replayed": 17,
+      "matched": 17,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 17
+      }
+    },
+    "CollectIlluminaBasecallingMetrics": {
+      "extracted": 4,
+      "replayed": 4,
+      "matched": 4,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 4
+      }
+    },
+    "CollectIlluminaLaneMetrics": {
+      "extracted": 24,
+      "replayed": 24,
+      "matched": 24,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 4,
+        "start-time": 20
+      }
+    },
+    "CollectIndependentReplicateMetrics": {
+      "extracted": 13,
+      "replayed": 13,
+      "matched": 13,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 13
+      }
+    },
+    "CollectInsertSizeMetrics": {
+      "extracted": 7,
+      "replayed": 7,
+      "matched": 7,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "hashset-order": 4,
+        "pdf-pages": 5,
+        "start-time": 6
+      }
+    },
+    "CollectJumpingLibraryMetrics": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 1
+      }
+    },
+    "CollectMultipleMetrics": {
+      "extracted": 16,
+      "replayed": 16,
+      "matched": 16,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 11,
+        "pdf-pages": 4,
+        "start-time": 5
+      }
+    },
+    "CollectOxoGMetrics": {
+      "extracted": 5,
+      "replayed": 5,
+      "matched": 5,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 5
+      }
+    },
+    "CollectQualityYieldMetrics": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 1
+      }
+    },
+    "CollectQualityYieldMetricsFlow": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 1
+      }
+    },
+    "CollectQualityYieldMetricsSNVQ": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 1
+      }
+    },
+    "CollectRawWgsMetrics": {},
+    "CollectRnaSeqMetrics": {
+      "extracted": 11,
+      "replayed": 11,
+      "matched": 11,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 2,
+        "hashset-order": 1,
+        "start-time": 9
+      }
+    },
+    "CollectRrbsMetrics": {
+      "extracted": 4,
+      "replayed": 4,
+      "matched": 4,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "pdf-pages": 2,
+        "start-time": 3
+      }
+    },
+    "CollectSamErrorMetrics": {
+      "extracted": 41,
+      "replayed": 41,
+      "matched": 41,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "start-time": 40
+      }
+    },
+    "CollectSequencingArtifactMetrics": {
+      "extracted": 10,
+      "replayed": 10,
+      "matched": 10,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 10
+      }
+    },
+    "CollectTargetedPcrMetrics": {
+      "extracted": 4,
+      "replayed": 4,
+      "matched": 4,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 4
+      }
+    },
+    "CollectUmiPrevalenceMetrics": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 1
+      }
+    },
+    "CollectVariantCallingMetrics": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 3
+      }
+    },
+    "CollectWgsMetrics": {
+      "extracted": 17,
+      "replayed": 17,
+      "matched": 17,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "start-time": 16
+      }
+    },
+    "CollectWgsMetricsWithNonZeroCoverage": {
+      "extracted": 6,
+      "replayed": 6,
+      "matched": 6,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "pdf-pages": 4,
+        "start-time": 5
+      }
+    },
+    "CombineGenotypingArrayVcfs": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "tribble-time": 1
+      }
+    },
+    "CompareGtcFiles": {},
+    "CompareMetrics": {
+      "extracted": 25,
+      "replayed": 25,
+      "matched": 25,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 17
+      }
+    },
+    "CompareSAMs": {
+      "extracted": 88,
+      "replayed": 88,
+      "matched": 88,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 88
+      }
+    },
+    "ConvertHaplotypeDatabaseToVcf": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "tribble-time": 1
+      }
+    },
+    "ConvertSequencingArtifactToOxoG": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 2
+      }
+    },
+    "CreateBafRegressMetricsFile": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "start-time": 1
+      }
+    },
+    "CreateExtendedIlluminaManifest": {},
+    "CreateSequenceDictionary": {
+      "extracted": 9,
+      "replayed": 9,
+      "matched": 9,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 1,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "CreateVerifyIDIntensityContaminationMetricsFile": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "start-time": 1
+      }
+    },
+    "CrosscheckFingerprints": {
+      "extracted": 285,
+      "replayed": 285,
+      "matched": 285,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 31,
+        "fdlibm-math": 80,
+        "start-time": 254
+      },
+      "fdlibm": 80
+    },
+    "CrosscheckReadGroupFingerprints": {
+      "extracted": 32,
+      "replayed": 32,
+      "matched": 32,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 5,
+        "fdlibm-math": 12,
+        "start-time": 12
+      },
+      "fdlibm": 12
+    },
+    "DownsampleSam": {
+      "extracted": 183,
+      "replayed": 159,
+      "matched": 159,
+      "excluded": 24,
+      "unextracted": 0,
+      "inapplicable": 2,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bam-index-content": 156,
+        "bgzf-content": 156,
+        "error-log-time": 1
+      }
+    },
+    "EstimateLibraryComplexity": {
+      "extracted": 10,
+      "replayed": 10,
+      "matched": 10,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 10
+      }
+    },
+    "ExtractFingerprint": {},
+    "ExtractIlluminaBarcodes": {
+      "extracted": 14,
+      "replayed": 14,
+      "matched": 14,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1,
+        "error-log-time": 1,
+        "start-time": 13
+      }
+    },
+    "ExtractSequences": {},
+    "FastqToSam": {
+      "extracted": 47,
+      "replayed": 47,
+      "matched": 47,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 24
+      }
+    },
+    "FifoBuffer": {
+      "extracted": 0,
+      "replayed": 0,
+      "matched": 0,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 1,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "FilterSamReads": {
+      "extracted": 48,
+      "replayed": 48,
+      "matched": 48,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 2,
+        "error-log-time": 34
+      }
+    },
+    "FilterVcf": {
+      "extracted": 16,
+      "replayed": 16,
+      "matched": 16,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 10,
+        "error-log-time": 1,
+        "tribble-time": 4
+      }
+    },
+    "FindMendelianViolations": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 1
+      }
+    },
+    "FixMateInformation": {
+      "extracted": 5,
+      "replayed": 5,
+      "matched": 5,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1,
+        "error-log-time": 2
+      }
+    },
+    "FixVcfHeader": {
+      "extracted": 8,
+      "replayed": 8,
+      "matched": 8,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 2,
+        "tribble-time": 6
+      }
+    },
+    "GatherBamFiles": {
+      "extracted": 5,
+      "replayed": 5,
+      "matched": 5,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 2,
+        "error-log-time": 1
+      }
+    },
+    "GatherVcfs": {
+      "extracted": 10,
+      "replayed": 10,
+      "matched": 10,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 2,
+        "error-log-time": 6,
+        "tribble-time": 2
+      }
+    },
+    "GenotypeConcordance": {
+      "extracted": 30,
+      "replayed": 30,
+      "matched": 30,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 13,
+        "start-time": 30
+      }
+    },
+    "GtcToVcf": {},
+    "IdentifyContaminant": {},
+    "IlluminaBasecallsToFastq": {
+      "extracted": 34,
+      "replayed": 34,
+      "matched": 34,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "start-time": 14
+      }
+    },
+    "IlluminaBasecallsToSam": {
+      "extracted": 125,
+      "replayed": 125,
+      "matched": 125,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 12,
+        "start-time": 34
+      }
+    },
+    "IntervalListToBed": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "IntervalListTools": {
+      "extracted": 128,
+      "replayed": 128,
+      "matched": 128,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 3,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "LiftOverHaplotypeMap": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "LiftOverIntervalList": {},
+    "LiftoverVcf": {
+      "extracted": 18,
+      "replayed": 18,
+      "matched": 18,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 3,
+        "tribble-time": 14
+      }
+    },
+    "MakeSitesOnlyVcf": {},
+    "MakeVcfSampleNameMap": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "MarkDuplicates": {
+      "extracted": 754,
+      "replayed": 754,
+      "matched": 754,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 18,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "start-time": 753
+      }
+    },
+    "MarkDuplicatesWithMateCigar": {
+      "extracted": 88,
+      "replayed": 88,
+      "matched": 88,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 1,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 3,
+        "start-time": 85
+      }
+    },
+    "MarkIlluminaAdapters": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "start-time": 2
+      }
+    },
+    "MeanQualityByCycle": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "pdf-pages": 1,
+        "start-time": 2
+      }
+    },
+    "MergeBamAlignment": {
+      "extracted": 88,
+      "replayed": 88,
+      "matched": 88,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1,
+        "error-log-time": 7
+      }
+    },
+    "MergePedIntoVcf": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "tribble-time": 1
+      }
+    },
+    "MergeSamFiles": {
+      "extracted": 11,
+      "replayed": 11,
+      "matched": 11,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bam-index-content": 8,
+        "bgzf-content": 8,
+        "error-log-time": 1
+      }
+    },
+    "MergeVcfs": {
+      "extracted": 7,
+      "replayed": 7,
+      "matched": 7,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 3,
+        "tribble-time": 1
+      }
+    },
+    "NonNFastaSize": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "NormalizeFasta": {},
+    "PositionBasedDownsampleSam": {
+      "extracted": 24,
+      "replayed": 24,
+      "matched": 24,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bam-index-content": 8,
+        "bgzf-content": 11,
+        "error-log-time": 11
+      }
+    },
+    "QualityScoreDistribution": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1,
+        "pdf-pages": 1,
+        "start-time": 2
+      }
+    },
+    "RenameSampleInVcf": {},
+    "ReorderSam": {
+      "extracted": 25,
+      "replayed": 25,
+      "matched": 25,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 14,
+        "error-log-time": 10
+      }
+    },
+    "ReplaceSamHeader": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "RevertOriginalBaseQualitiesAndAddMateCigar": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "RevertSam": {
+      "extracted": 19,
+      "replayed": 19,
+      "matched": 19,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 1,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1,
+        "error-log-time": 5
+      }
+    },
+    "SamFormatConverter": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1
+      }
+    },
+    "SamToFastq": {
+      "extracted": 24,
+      "replayed": 24,
+      "matched": 24,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 4,
+        "error-log-time": 4
+      }
+    },
+    "SamToFastqWithTags": {
+      "extracted": 13,
+      "replayed": 13,
+      "matched": 13,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 4
+      }
+    },
+    "ScatterIntervalsByNs": {},
+    "SetNmAndUqTags": {},
+    "SetNmMdAndUqTags": {
+      "extracted": 7,
+      "replayed": 7,
+      "matched": 7,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 6
+      }
+    },
+    "SimpleMarkDuplicatesWithMateCigar": {
+      "extracted": 82,
+      "replayed": 82,
+      "matched": 82,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 1,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 2,
+        "start-time": 80
+      }
+    },
+    "SortGff": {
+      "extracted": 17,
+      "replayed": 17,
+      "matched": 17,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "SortSam": {
+      "extracted": 18,
+      "replayed": 18,
+      "matched": 18,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 14,
+        "error-log-time": 2
+      }
+    },
+    "SortVcf": {
+      "extracted": 11,
+      "replayed": 11,
+      "matched": 11,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 3
+      }
+    },
+    "SplitSamByLibrary": {
+      "extracted": 6,
+      "replayed": 6,
+      "matched": 6,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 2
+      }
+    },
+    "SplitSamByNumberOfReads": {
+      "extracted": 8,
+      "replayed": 8,
+      "matched": 8,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "SplitVcfs": {
+      "extracted": 1,
+      "replayed": 1,
+      "matched": 1,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "tribble-time": 1
+      }
+    },
+    "UmiAwareMarkDuplicatesWithMateCigar": {
+      "extracted": 105,
+      "replayed": 105,
+      "matched": 105,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 1,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 4,
+        "start-time": 101
+      }
+    },
+    "UpdateVcfSequenceDictionary": {
+      "extracted": 3,
+      "replayed": 3,
+      "matched": 3,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1
+      }
+    },
+    "ValidateSamFile": {
+      "extracted": 95,
+      "replayed": 95,
+      "matched": 95,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "error-log-time": 1
+      }
+    },
+    "VcfFormatConverter": {
+      "extracted": 8,
+      "replayed": 8,
+      "matched": 8,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {
+        "bgzf-content": 1,
+        "tribble-time": 7
+      }
+    },
+    "VcfToAdpc": {
+      "extracted": 6,
+      "replayed": 6,
+      "matched": 6,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "VcfToIntervalList": {
+      "extracted": 2,
+      "replayed": 2,
+      "matched": 2,
+      "excluded": 0,
+      "unextracted": 0,
+      "inapplicable": 0,
+      "diverged": [],
+      "unreproduced": [],
+      "normalised": {}
+    },
+    "ViewSam": {}
   }
 }

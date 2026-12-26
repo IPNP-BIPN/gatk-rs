@@ -218,19 +218,27 @@ pub fn learn_beta_binomial(
 ) -> Result<BetaDistributionShape, ShapeError> {
     let mut alpha = shape.alpha();
     let mut beta = shape.beta();
+    let mut steps = [[0.0; 6]; 49];
     for _ in 0..NUM_EPOCHS {
         for (index, datum) in data.iter().enumerate() {
             let alt = datum.alt_count() as f64;
             let reference = (datum.total_count() - datum.alt_count()) as f64;
-            let digamma_of_total_plus_alpha_plus_beta =
-                digamma(datum.total_count() as f64 + alpha + beta);
-            let digamma_of_alpha_plus_beta = digamma(alpha + beta);
+            let [of_total_plus_alpha_plus_beta, of_alpha_plus_beta, of_alpha_plus_alt, of_alpha, of_beta_plus_reference, of_beta] =
+                digammas(
+                    [
+                        datum.total_count() as f64 + alpha + beta,
+                        alpha + beta,
+                        alpha + alt,
+                        alpha,
+                        beta + reference,
+                        beta,
+                    ],
+                    &mut steps,
+                );
             let alpha_gradient =
-                digamma(alpha + alt) - digamma_of_total_plus_alpha_plus_beta - digamma(alpha)
-                    + digamma_of_alpha_plus_beta;
-            let beta_gradient =
-                digamma(beta + reference) - digamma_of_total_plus_alpha_plus_beta - digamma(beta)
-                    + digamma_of_alpha_plus_beta;
+                of_alpha_plus_alt - of_total_plus_alpha_plus_beta - of_alpha + of_alpha_plus_beta;
+            let beta_gradient = of_beta_plus_reference - of_total_plus_alpha_plus_beta - of_beta
+                + of_alpha_plus_beta;
             alpha = java_max(alpha + RATE * alpha_gradient * responsibilities[index], 1.0);
             beta = java_max(beta + RATE * beta_gradient * responsibilities[index], 0.5);
         }
@@ -241,6 +249,30 @@ pub fn learn_beta_binomial(
 /// `Gamma.digamma`, which jmath carries and which refuses nothing this reaches.
 fn digamma(x: f64) -> f64 {
     jmath::gamma::digamma(x).unwrap_or(f64::NAN)
+}
+
+/// [`digamma`] of each: below 49 it is `digamma(x + 1) - 1 / x`, up to forty-nine divisions, which
+/// the values take together here. The same operations in the same order for each of them. `steps` is
+/// room to work in.
+fn digammas(values: [f64; 6], steps: &mut [[f64; 6]; 49]) -> [f64; 6] {
+    // `Gamma.S_LIMIT` and `Gamma.C_LIMIT`.
+    if values.iter().any(|value| *value <= 1e-5) {
+        return values.map(digamma);
+    }
+    let mut at = values;
+    for step in steps.iter_mut() {
+        *step = at;
+        for at in &mut at {
+            *at = if *at < 49.0 { *at + 1.0 } else { *at };
+        }
+    }
+    let mut sums = at.map(digamma);
+    for step in steps.iter().rev() {
+        for (sum, at) in sums.iter_mut().zip(step) {
+            *sum = if *at < 49.0 { *sum - 1.0 / *at } else { *sum };
+        }
+    }
+    sums
 }
 
 /// `Math.max`, which answers NaN when either argument is NaN.
@@ -337,6 +369,34 @@ mod tests {
         let half = fuzzy_binomial(0.5).expect("a shape");
         assert_eq!(half.alpha(), 4999.5);
         assert_eq!(half.beta(), 4999.5);
+    }
+
+    #[test]
+    fn six_digammas_together_are_the_six_apart() {
+        // On both sides of `Gamma.S_LIMIT` and `Gamma.C_LIMIT`, and up to a deep total.
+        let edges = [0.5, 1.0, 48.0, 49.0f64.next_down(), 49.0, 1e-5f64.next_up()];
+        let mut sets = vec![edges, [1e-5, 1.0, 2.0, 3.0, 4.0, 5.0], [-0.5; 6]];
+        sets.push([f64::NAN, f64::INFINITY, 1.0, 1e300, 7.5, 60.0]);
+        for step in 0..2000 {
+            let alpha = 1.0 + f64::from(step) * 0.0317;
+            let beta = 0.5 + f64::from(step) * 0.0071;
+            let depth = f64::from(step % 97);
+            sets.push([
+                depth + alpha + beta,
+                alpha + beta,
+                alpha + 3.0,
+                alpha,
+                beta + depth,
+                beta,
+            ]);
+        }
+        for values in sets {
+            assert_eq!(
+                digammas(values, &mut [[0.0; 6]; 49]).map(f64::to_bits),
+                values.map(|value| digamma(value).to_bits()),
+                "{values:?}"
+            );
+        }
     }
 
     #[test]

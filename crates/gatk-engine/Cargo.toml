@@ -6,9 +6,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# What stops a gzip stream, where a refusal has to say it.
+flate2 = "1"
 # The device kernels as plain Rust: `gpu::kernels_on_host` runs them without a device, so every
 # test run holds what an NVIDIA device executes to the CPU path. No dependency of its own.
 gatk-gpu-kernels = { path = "../gatk-gpu-kernels" }
+fgkl-pairhmm.workspace = true
 fgkl-smithwaterman.workspace = true
 htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
@@ -19,6 +22,8 @@ htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 jmath.workspace = true
 memchr = "=2.8.3"
+# The patterns of `=~` in a JEXL expression.
+regex = "=1.13.2"
 # The assembly graphs' edge lists and k-mers, held in the vertex: nearly all have one or two edges.
 smallvec = "=1.16.4"
 # Pinned exactly, not by caret range: a byte-identity claim cannot float its dependencies.
@@ -37,6 +42,5 @@ cudarc = { version = "=0.19.10", optional = true, default-features = false, feat
 gpu = ["dep:metal", "dep:cudarc"]
 
 [dev-dependencies]
-flate2 = "1"
 # One corpus parser for the whole workspace: two parsers would be two corpora.
 gatk-corpus = { path = "../gatk-corpus" }

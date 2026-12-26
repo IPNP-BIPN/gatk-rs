@@ -13,6 +13,8 @@
  *   - THE ALLELE-SPECIFIC RAW ANNOTATIONS ARE COMBINED, element-wise or as histograms;
  *   - FORMAT DP IS LAST, and a sample with no call has `.` in every field, GT included;
  *   - A QUERY CLIPS THE BLOCKS TO ITS INTERVAL, so `-L` is not a filter over the whole stream;
+ *   - INFO DP IS WRITTEN ONLY WHERE THE HEADER DECLARES IT: `bcf_update_info` refuses a key the
+ *     header lacks, and nobody reads its answer;
  *   - AND THE CALLERS FORCE --call-genotypes, which SelectVariants takes from its own argument.
  *
  * The inputs are the shared corpus's `cg_a`, `cg_b` and `cg_c` and their reference, imported into
@@ -84,9 +86,63 @@ public class GenomicsDBQueryDump {
         run("no-workspace", "x", "SelectVariants", "-R", REF, "-V", "gendb://" + DIR.resolve("none"),
                 "-O", out("no-workspace"), "--add-output-vcf-command-line", "false");
 
+        // The same samples where no header declares INFO DP and no record carries it, then where the
+        // depths are there and add up to nothing.
+        again("no-info-dp", "##INFO=<ID=DP,[^\n]*\n|(?<=[\t;])DP=[0-9]+;", "");
+        again("zero-info-dp", "(?<=[\t;]DP=)[0-9]+(?=;)", "0");
+
+        // A reference without the workspace's contig, then one whose contig ends before its records:
+        // htslib answers N for the first and the contig's last base for the second.
+        reference("absent", "chrOther", "ACGT".repeat(25));
+        reference("short", "chr1", "ACGGTTACAC".repeat(10) + "T");
+
         // The importer leaves threads behind that instanceMain, unlike main, does not exit past.
         System.out.flush();
         System.exit(0);
+    }
+
+    /** The three samples with what matches {@code pattern} replaced, imported and read by each caller. */
+    static void again(final String kind, final String pattern, final String replacement) throws Exception {
+        final List<String> argv = new ArrayList<>(List.of("GenomicsDBImport"));
+        for (final String name : List.of("cg_a", "cg_b", "cg_c")) {
+            final String file = name + "-" + kind + ".g.vcf";
+            final String text = Files.readString(DIR.resolve(name + ".g.vcf"), StandardCharsets.UTF_8)
+                    .replaceAll(pattern, replacement);
+            final byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+            Files.write(DIR.resolve(file), bytes);
+            System.out.printf("input\t%s\t%s%n", file, Base64.getEncoder().encodeToString(bytes));
+            new Main().instanceMain(new String[] {"IndexFeatureFile", "-I", DIR.resolve(file).toString()});
+            argv.addAll(List.of("-V", DIR.resolve(file).toString()));
+        }
+        final String workspace = DIR.resolve("ws-" + kind).toString();
+        argv.addAll(List.of("-L", "chr1", "-L", "chr2", "--genomicsdb-workspace-path", workspace));
+        run("import-" + kind, null, argv.toArray(new String[0]));
+        for (final String tool : List.of("SelectVariants", "GenotypeGVCFs", "GnarlyGenotyper")) {
+            final String label = kind + "-" + tool;
+            run(label, out(label), tool, "-R", REF, "-V", "gendb://" + workspace, "-O", out(label),
+                    "--add-output-vcf-command-line", "false");
+        }
+    }
+
+    /** The workspace read by each caller over a reference of one contig. */
+    static void reference(final String kind, final String contig, final String bases) throws Exception {
+        final int length = bases.length();
+        final String[][] files = {
+                {".fasta", ">" + contig + "\n" + bases + "\n"},
+                {".fasta.fai", String.format("%s\t%d\t%d\t%d\t%d\n", contig, length, contig.length() + 2,
+                        length, length + 1)},
+                {".dict", String.format("@HD\tVN:1.5\n@SQ\tSN:%s\tLN:%d\n", contig, length)}};
+        for (final String[] file : files) {
+            final byte[] bytes = file[1].getBytes(StandardCharsets.UTF_8);
+            Files.write(DIR.resolve(kind + file[0]), bytes);
+            System.out.printf("input\t%s\t%s%n", kind + file[0], Base64.getEncoder().encodeToString(bytes));
+        }
+        for (final String tool : List.of("SelectVariants", "GenotypeGVCFs", "GnarlyGenotyper")) {
+            final String label = "reference-" + kind + "-" + tool;
+            run(label, out(label), tool, "-R", DIR.resolve(kind + ".fasta").toString(), "-V", WS, "-O",
+                    out(label), "--disable-sequence-dictionary-validation", "--add-output-vcf-command-line",
+                    "false");
+        }
     }
 
     static String out(final String label) {

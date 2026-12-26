@@ -30,6 +30,8 @@
 
 use std::collections::HashMap;
 
+use htsjdk_vcf::genotype_likelihoods::parse_java_double;
+
 /// `DragstrHyperParameters.DEFAULT_MAX_PERIOD`.
 pub const DEFAULT_MAX_PERIOD: usize = 8;
 /// `DragstrHyperParameters.DEFAULT_MAX_REPEAT_LENGTH`.
@@ -154,7 +156,7 @@ pub struct DragstrParams {
 }
 
 /// `Math.round(double)`: the nearest integer, a half rounding up.
-fn java_math_round(x: f64) -> i64 {
+pub fn java_math_round(x: f64) -> i64 {
     if x.is_nan() {
         return 0;
     }
@@ -290,23 +292,6 @@ fn java_split_whitespace(line: &str) -> Vec<&str> {
     parts
 }
 
-/// `Double.parseDouble`, including the `d`/`f` suffixes Java accepts.
-fn java_parse_double(text: &str) -> Option<f64> {
-    let trimmed = text.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(text);
-    match trimmed {
-        "NaN" | "+NaN" | "-NaN" => Some(f64::NAN),
-        "Infinity" | "+Infinity" => Some(f64::INFINITY),
-        "-Infinity" => Some(f64::NEG_INFINITY),
-        t if t
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) =>
-        {
-            t.parse().ok()
-        }
-        _ => None,
-    }
-}
-
 /// `linesToMatrix`.
 fn lines_to_matrix(lines: &[&str], columns: usize) -> Result<Vec<Vec<f64>>, DragstrError> {
     let mut result = vec![vec![0.0; columns]; lines.len()];
@@ -327,7 +312,7 @@ fn lines_to_matrix(lines: &[&str], columns: usize) -> Result<Vec<Vec<f64>>, Drag
                     "line has the wrong number of columns".to_string(),
                 ));
             }
-            let Some(value) = java_parse_double(part) else {
+            let Some(value) = parse_java_double(part) else {
                 return Err(DragstrError::BadInput(format!(
                     "score is not a valid Phred value ({},{}) == {part}",
                     i + 1,
@@ -364,12 +349,12 @@ pub fn parse(text: &str, name: &str) -> Result<DragstrParams, DragstrError> {
         .filter(|p| !p.is_empty())
     {
         repeats.push(
-            part.parse::<i64>()
+            part.parse::<i32>()
                 .map_err(|_| DragstrError::BadInput("bad format for an integer".to_string()))?,
         );
     }
-    if repeats.iter().enumerate().any(|(i, &r)| r != i as i64 + 1) {
-        let shown: Vec<String> = repeats.iter().map(i64::to_string).collect();
+    if repeats.iter().enumerate().any(|(i, &r)| r != i as i32 + 1) {
+        let shown: Vec<String> = repeats.iter().map(i32::to_string).collect();
         return Err(DragstrError::BadInput(format!(
             "the DRAGstr parameter file header line must contain integers starting at 1 [{}]",
             shown.join(", ")

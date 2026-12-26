@@ -32,8 +32,10 @@ pub enum RealignmentError {
     Alignment(AlignmentError),
     Cigar(CigarError),
     Clip(ClipError),
-    /// `IllegalArgumentException` / `IllegalStateException` / `GATKException`.
-    Illegal(String),
+    /// An exception of the reference: its class and its message.
+    Java(&'static str, String),
+    /// What the port's own callers never ask for.
+    Unmet(&'static str),
 }
 
 impl From<AlignmentError> for RealignmentError {
@@ -90,7 +92,7 @@ pub fn realign_reads_to_their_best_haplotype(
         let haplotype = allele
             .allele
             .as_ref()
-            .ok_or_else(|| RealignmentError::Illegal("no best haplotype for a read".to_string()))?;
+            .ok_or(RealignmentError::Unmet("a read has no best haplotype"))?;
         let realigned = align_to_ref(
             original,
             haplotype,
@@ -127,13 +129,14 @@ fn align_to_ref(
     parameters: &SwParameters,
 ) -> Result<Option<(i32, Cigar)>, RealignmentError> {
     if reference_start < 1 {
-        return Err(RealignmentError::Illegal(format!(
-            "reference start much be >= 1 but got {reference_start}"
-        )));
+        return Err(RealignmentError::Java(
+            "java.lang.IllegalArgumentException",
+            format!("reference start much be >= 1 but got {reference_start}"),
+        ));
     }
     let haplotype_cigar = haplotype
         .cigar()
-        .ok_or_else(|| RealignmentError::Illegal("haplotype without a cigar".to_string()))?;
+        .ok_or(RealignmentError::Unmet("a haplotype has no CIGAR"))?;
     let minus_soft_clips =
         hard_clip_soft_clipped_bases_cow(original, None, 0).map_err(RealignmentError::Clip)?;
     let soft_clipped_bases = original.read_bases.len() - minus_soft_clips.read_bases.len();
@@ -175,12 +178,9 @@ fn align_to_ref(
     let new_cigar =
         append_clipped_elements_from_cigar_to_cigar(&left_aligned.cigar, &original.cigar);
     if left_aligned.cigar.read_length() as usize + soft_clipped_bases != original.read_bases.len() {
-        return Err(RealignmentError::Illegal(format!(
-            "Cigar {} with read length {} != read length {}",
-            left_aligned.cigar.to_text(),
-            left_aligned.cigar.read_length(),
-            original.read_bases.len()
-        )));
+        return Err(RealignmentError::Unmet(
+            "a realigned read's CIGAR is not as long as the read",
+        ));
     }
     Ok(Some((new_start, new_cigar)))
 }
@@ -211,7 +211,8 @@ fn read_start_on_reference_haplotype(
             return Ok(ref_consumed - excess);
         }
     }
-    Err(RealignmentError::Illegal(
+    Err(RealignmentError::Java(
+        "java.lang.IllegalArgumentException",
         "Cigar doesn't reach the read start".to_string(),
     ))
 }
@@ -251,10 +252,14 @@ pub fn apply_cigar_to_cigar(
             (Some('I'), Some('D')) => (Some(Op::I), 1, 0),
             (Some('I'), Some('I')) => (Some(Op::I), 1, 0),
             _ => {
-                return Err(RealignmentError::Illegal(format!(
-                    "No transformer for operators {:?} and {:?}",
-                    elt12.op, elt23.op
-                )))
+                return Err(RealignmentError::Java(
+                    "java.lang.IllegalStateException",
+                    format!(
+                        "No transformer for operators {} and {}",
+                        elt12.op.to_char() as char,
+                        elt23.op.to_char() as char
+                    ),
+                ))
             }
         };
         if let Some(op) = op13 {

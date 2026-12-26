@@ -282,7 +282,7 @@ public class CollectSVEvidenceDump {
         final List<SAMRecord> records = buildReads(header);
         final Path bam = dir.resolve("reads.bam");
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toFile())) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }
@@ -331,7 +331,7 @@ public class CollectSVEvidenceDump {
         final SAMRecord lone = read(loneHeader, "lone", "chr1", 1000, "20M", 60, 30, 20);
         final Path loneBam = dir.resolve("unpaired.bam");
         try (final SAMFileWriter writer = factory.makeBAMWriter(loneHeader, true,
-                loneBam.toFile())) {
+                loneBam)) {
             writer.addAlignment(lone);
         }
         run(dir, "unpaired", loneBam, List.of(

@@ -123,9 +123,9 @@ public class FuncotateSegmentsDump {
         final Path gtfPath = source.resolve("gencode.gtf");
         Files.writeString(gtfPath, String.join("\n", gtf), StandardCharsets.UTF_8);
         // The GTF is QUERIED by interval, so it needs an index beside it too.
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(gtfPath.toFile(),
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(gtfPath,
                 new org.broadinstitute.hellbender.utils.codecs.gtf.GencodeGtfCodec())
-                .writeBasedOnFeatureFile(gtfPath.toFile());
+                .writeBasedOnFeaturePath(gtfPath);
 
         final StringBuilder transcripts = new StringBuilder(">ENST00000000001.1\n");
         for (int i = 0; i < 4; i++) {
