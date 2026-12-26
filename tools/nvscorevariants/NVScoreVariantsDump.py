@@ -48,6 +48,12 @@ CASES = [
     "scored_integer",
     "scored_string",
     "scored_float",
+    "blank_line",
+    "blank_end",
+    "odd_lines",
+    "taken_place",
+    "taken_contig",
+    "widths",
 ]
 
 #: What one form is enough for: a sample column that ends the run, or should.

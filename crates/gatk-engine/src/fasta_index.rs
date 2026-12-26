@@ -209,3 +209,28 @@ pub fn is_block_compressed(path: &std::path::Path) -> std::io::Result<bool> {
     let n = fill(&mut std::fs::File::open(path)?, &mut header)?;
     Ok(htsjdk_bgzf::read::is_valid_block_header(&header[..n]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A set of them is read by GATK given the memory: the refusal is of the length alone.
+    #[test]
+    fn only_a_contig_longer_than_an_array_can_be_is_out_of_memory() {
+        let class = |size: i64| {
+            let entry = Entry {
+                contig: "c".to_string(),
+                size,
+                location: 3,
+                bases_per_line: 60,
+                bytes_per_line: 61,
+            };
+            let mut read = |_: &mut [u8], _: i64| Err(refused("read", ""));
+            let ended = subsequence(&entry, 1, size, &mut read, &mut |_| ());
+            ended.expect_err("nothing is read").class
+        };
+        assert_eq!(class(i64::from(i32::MAX) - 2), "read");
+        assert_eq!(class(i64::from(i32::MAX) - 1), "java.lang.OutOfMemoryError");
+        assert_eq!(class(i64::from(i32::MAX) + 1), PORT_LIMITATION);
+    }
+}

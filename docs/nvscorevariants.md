@@ -23,8 +23,8 @@ and batch 64:
 | 1 thread, batch 1 | conv.0 1429647/2126592, 2949120 ulp | | | | 43/71, 16 ulp |
 | 16 threads, batch 7 | | | | | 28/71, 9 ulp |
 
-So the port's bit target is one thread at batch 64, and the printed `%.3f` is the only thing the tool
-itself keeps constant. That is what the suite compares.
+So the port's bit target is one thread at batch 64, and what the suite compares is the printed `%.3f`,
+which moves only where a score lies on a rounding boundary ([below](#a-score-on-a-rounding-boundary)).
 
 ## The port against one thread, batch 64
 
@@ -76,10 +76,27 @@ The orders behind the zeros:
 ## Whole-tool comparison
 
 `tools/nvscorevariants/NVScoreVariantsDump.py` against `crates/gatk-tools/tests/nv_score_variants_output.rs`:
-16 VCFs by 2 models, **32 runs, 337 score rows, every line of the score files and VCFs equal, and the
-same `Tool returned` value**. Those include what `create_output_vcf.py` does on the way out: Tool
+**158 runs, 1,439 score rows, every line of the score files, VCFs and BCFs equal, and the same `Tool
+returned` value** (2026-12-26, GATK 4.7.0.0 under Rosetta). Those include what `create_output_vcf.py` does on the way out: Tool
 returned 1 with a truncated VCF on a symbolic allele without `END`, on an undefined INFO, FILTER, FORMAT
 or contig, on a breakend and on an empty file, and six-digit floats through htslib everywhere else.
+
+### A score on a rounding boundary
+
+MKL picks its kernels by the CPU, so there the printed digit does too. A record of the fixture showed
+it, a T with no annotation at c1:203, which GATK scored under the 1D model:
+
+| where | score | printed |
+|---|---|---|
+| AVX2 kernels, 1, 2, 4 and 16 threads | -11.427497864 | -11.427 |
+| oneDNN and ATen held under AVX2, MKL's own kept | -11.427499771 | -11.427 |
+| `MKL_ENABLE_INSTRUCTIONS=SSE4_2`, or `MKL_CBWR=COMPATIBLE` | -11.427500725 | -11.428 |
+| Xeon Platinum 8573C, CI run 51725404541 | not printed | -11.427 |
+| EPYC 7763, CI run 51844823629 | not printed | -11.428 |
+| the port, on every host | | -11.427 |
+
+The record moved to c1:204 on 2026-12-26 and the comparison has no tolerance. Over the fixture's other
+rows, two models and two MKL settings, scores move by up to 5.7e-6 and none prints otherwise.
 
 GATK's own `test2DModel` has one row on a rounding boundary: 20:110980 scores 1.755499840 at four
 threads and 1.755498886 at one under Rosetta, and GATK on the CI's x86-64 runner prints 1.756 where the
@@ -141,8 +158,8 @@ These bits are not a property of the reference, because the reference does not h
   batch there exactly.
 * **The convolutions across CPUs**: AVX2 and AVX-512 hosts give different bits from the same image.
 
-What the tool itself keeps constant is the printed `%.3f` score and the VCF. The port matches those on
-every run measured: Rosetta at AVX2 and a real AVX-512 host, both models, 32 cases.
+What the tool itself keeps constant, but on a rounding boundary, is the printed `%.3f` score and the VCF.
+The port matches those on every run measured: Rosetta at AVX2 and a real AVX-512 host, both models.
 
 ## Running it
 
@@ -153,8 +170,11 @@ at the directory, or put them beside the executable. Without them the tool stops
 output is a `.vcf`, `.vcf.gz` or `.bcf` by its name, as pysam writes them. Three inputs end GATK's
 own run, and the port's with it: a BCF that is not compressed (a segmentation fault, `Tool returned:
 139`), any file under plain gzip, and a record without a FORMAT column under a header that has
-samples. The port refuses in its own words a GPU accelerator, and a BCF to BCF copy of a record whose
-bytes are not those htslib gives its values.
+samples. So do a blank line among the records, and a header whose `IDX` gives two IDs one place. A
+FILTER, INFO, FORMAT or contig line without an `ID`, or with an `IDX` that is no number, is dropped as
+htslib drops it. The port refuses in its own words a GPU accelerator, a BCF to BCF copy of a record
+whose bytes are not those htslib gives its values, and an `IDX` elsewhere than at the end of one of
+those four kinds of line.
 
 For #1021 and #250: no `tch` or runtime is needed, so that evaluation can stop at this result. The cost
 is speed. At first every term of the sums went through a scalar software FMA. The sums now leave out

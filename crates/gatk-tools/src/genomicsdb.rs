@@ -943,9 +943,39 @@ enum Decoded {
     True,
 }
 
-/// `VCFUtils.parseVcfDouble`.
-fn parse_vcf_double(text: &str) -> Option<f64> {
-    java_parse_double(text)
+/// `hts_str2int` of an INFO value: the number its text starts with, a sign alone being zero, and
+/// `None` for a text that starts with none or for one that 64 bits do not hold.
+fn info_integer(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let length = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let signed = text.len() - digits.len();
+    match (signed, length) {
+        (0, 0) => None,
+        (_, 0) => Some(0),
+        _ => text[..signed + length].parse().ok(),
+    }
+}
+
+/// `strtod` of an INFO value: the number its text starts with, or `Ok(None)` where it starts with
+/// none, which is a missing one.
+fn info_float(field: &str, text: &str) -> Result<Option<f64>, Reason> {
+    let read = |bits| f64::from(f32::from_bits(bits));
+    let whole = (strtod_plain(text).map(read)).or_else(|| java_parse_double(text));
+    if whole.is_some() {
+        return Ok(whole);
+    }
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let start = unsigned.get(..3).unwrap_or(unsigned).to_ascii_lowercase();
+    // shortcut: a cut hexadecimal number and a nan with a payload, port when a file has one.
+    if start.starts_with("0x") || start == "nan" || start == "inf" {
+        return Err(format!(
+            "field {field} holds \"{text}\" where the header says Float."
+        ));
+    }
+    let plain = |byte: &u8| byte.is_ascii_digit() || b".+-eE".contains(byte);
+    let longest = text.bytes().take_while(plain).count();
+    let first = |length| strtod_plain(&text[..length]).map(read);
+    Ok((1..=longest).rev().find_map(first))
 }
 
 fn decode_one(field: &str, text: &str, line_type: LineType) -> Result<Option<Decoded>, Reason> {
@@ -953,13 +983,8 @@ fn decode_one(field: &str, text: &str, line_type: LineType) -> Result<Option<Dec
         return Ok(None);
     }
     match line_type {
-        LineType::Integer => text
-            .parse::<i32>()
-            .map(|value| Some(Decoded::Int(value)))
-            .map_err(|_| format!("field {field} holds \"{text}\" where the header says Integer.")),
-        LineType::Float => parse_vcf_double(text)
-            .map(|value| Some(Decoded::Float(value)))
-            .ok_or_else(|| format!("field {field} holds \"{text}\" where the header says Float.")),
+        LineType::Integer => Ok(info_integer(text).map(|value| Decoded::Int(value as i32))),
+        LineType::Float => Ok(info_float(field, text)?.map(Decoded::Float)),
         LineType::Flag => {
             if text.eq_ignore_ascii_case("true") || text == "1" {
                 Ok(Some(Decoded::True))
@@ -1071,6 +1096,22 @@ fn encode_site(
         return Ok(Encoded::Absent);
     };
     let is_string = matches!(line_type, LineType::String | LineType::Character);
+    // One value that an int does not hold, or that BCF reserves, and the library's field is of
+    // longs, which the importer does not find.
+    let texts = match raw {
+        Value::List(items) => items.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let beyond = |value: &Value| {
+        let Value::Str(text) = value else {
+            return false;
+        };
+        let held = i64::from(i32::MIN + 8)..=i64::from(i32::MAX);
+        info_integer(text).is_some_and(|value| !held.contains(&value))
+    };
+    if line_type == LineType::Integer && texts.iter().any(beyond) {
+        return Ok(Encoded::Absent);
+    }
     let (values, was_list) = match raw {
         // A string keeps the `.`, and an empty value is read as one.
         Value::Missing if is_string => return Ok(Encoded::Text(".".to_string())),
@@ -1273,8 +1314,8 @@ fn strtod_plain(text: &str) -> Option<u32> {
     let named = ["inf", "infinity"]
         .iter()
         .any(|name| unsigned.eq_ignore_ascii_case(name));
-    if text.eq_ignore_ascii_case("nan") {
-        return Some(0x7fc0_0000);
+    if unsigned.eq_ignore_ascii_case("nan") {
+        return Some(0x7fc0_0000 | u32::from(text.starts_with('-')) << 31);
     }
     if !named && !is_plain_number(text) {
         return None;
@@ -3074,6 +3115,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(encoded, Encoded::Text("1,2|3,4".to_string()));
+    }
+
+    #[test]
+    fn a_whole_int_is_kept_where_a_query_adds_nothing_up() {
+        let whole = parse_multi_d("X", "7|9", &[CellType::Int32], 3, |_| false).unwrap();
+        assert_eq!(
+            whole[0][8..16],
+            [7i32.to_le_bytes(), 9i32.to_le_bytes()].concat()
+        );
+        let shares = parse_multi_d("X", "7|9", &[CellType::Int32], 3, |_| true).unwrap();
+        assert_eq!(
+            shares[0][8..16],
+            [3i32.to_le_bytes(), 3i32.to_le_bytes()].concat()
+        );
+    }
+
+    #[test]
+    fn a_text_this_port_does_not_read_is_refused_by_its_words() {
+        assert_eq!(strtof_plain("1e2"), Some(100.0));
+        assert_eq!(strtof_plain("inf"), None);
+        for text in ["0x1", "nan(1)", "infinite"] {
+            assert!(info_float("X", text).is_err(), "{text}");
+        }
+        assert_eq!(info_float("X", "1.5é"), Ok(Some(1.5)));
+        let vc = VariantContext::new("chr1", 5, Vec::new());
+        let columns = SampleColumns::new(Some("GT:XI\t0/1:x"));
+        let refused = columns.encode("XI", LineType::Integer, &Cardinality::Unbounded, &vc);
+        let words = "the record at chr1:5 has \"x\" in its XI, for which the reference leaves the \
+                     record out of the workspace and says nothing.";
+        assert_eq!(refused, Err(words.to_string()));
+    }
+
+    #[test]
+    fn a_stored_schema_is_known_whatever_its_path() {
+        let file = htsjdk_vcf::reader::read_vcf(&gvcf_header()).expect("a header");
+        let vid = vid_map(&file.header.lines).expect("a vid map");
+        let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
+        let stored = schema.serialize("/some/where");
+        assert!(schema.is_that_of(&stored));
+        assert!(!schema.is_that_of(&stored[..stored.len() - 1]));
+        assert!(!schema.is_that_of(&[]));
+        let mut of_a_workspace = stored;
+        of_a_workspace[4] = 1;
+        assert!(!schema.is_that_of(&of_a_workspace));
     }
 
     #[test]

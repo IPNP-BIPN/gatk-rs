@@ -521,6 +521,9 @@ public class PathSeqBuildKmersDump {
         made(dir, "codes-286-31", text, dynamic(286, 31, false));
         made(dir, "codes-repeated", text, dynamic(286, 30, true));
         made(dir, "one-too-far", text, new Bits().number(1, 1).number(1, 2).fixed('>').fixed(257).code(1, 5).bytes());
+        // A stored block, then one of no type.
+        made(dir, "stored-next", text, joined(joined(new byte[] {0, 14, 0, (byte) 241, (byte) 255},
+                ascii(">c\n" + text + "\n")), new byte[] {7}));
         // Where igzip hands over what it has, a refusal further on is not met.
         for (final int more : new int[] {-1, 0, 1, 2, 29, 30, 31, 258, 287, 288, 289, 290, 547, 1000}) {
             made(dir, "window" + more, window, window(more, false));

@@ -439,6 +439,18 @@ public class JexlVariantsDump {
             g.allele.0.isReference()
             g.extendedAttribute.PGT == '0|1'
             g.genotype.A
+            vc.genotype.get('A').isHet()
+            vc.genotype.get('A')
+            vc.genotype.get(0).isHet()
+            vc.genotype.get('Z') == null
+            vc.genotype.set('A', 1)
+            vc.genotype.nope('A')
+            vc.allele.0
+            vc.allele[0].isReference()
+            vc.allele.0 == null
+            vc.getGenotype('A').allele.0.isReference()
+            vc.getGenotype('A').allele.A
+            vc.getGenotype('A').allele['A'] == null
             """;
 
     /** What is asked of the records of a BCF, whose codec has no name. */
