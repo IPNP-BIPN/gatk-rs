@@ -37,6 +37,7 @@
 //! the same as, so each stops at a refusal of the port's own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::time::Instant;
 
 use gatk_engine::java_hash::{compare_strings, string_hash_code, JavaHashMap};
@@ -51,13 +52,15 @@ use htsjdk_vcf::variant::{Value, VariantContext};
 
 use crate::bwa_aligner::{ContigAligner, ContigAlignment};
 use crate::hopscotch::{Hopscotch, HopscotchEntry, HopscotchFailed};
-use crate::read_metadata::{ReadMetadata, ReadPartitions, UNMAPPED};
-use crate::sv_discovery::{append_only_group, Reference};
+use crate::read_metadata::{fold_partition, ReadMetadata, ReadPartitions, UNMAPPED};
+use crate::sv_discovery::{AppendOnlyMap, Reference};
 use crate::sv_evidence::{
     self, contained_in_region_to_ignore, fragment_ordinal, is_mapped, is_primary_line, Evidence,
     EvidenceArguments, EvidenceKind, ReadKind, SvInterval,
 };
-use crate::sv_kmer::{DustFilteredKmerizer, Kmerizer, SvKmerLong, SvKmerShort};
+use crate::sv_kmer::{
+    CanonicalKmers, DustFilteredKmerizer, Kmerizer, PackedBases, SvKmerLong, SvKmerShort,
+};
 
 const DUPLICATE: u16 = 0x400;
 const QC_FAIL: u16 = 0x200;
@@ -93,7 +96,15 @@ const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
 
 impl From<HopscotchFailed> for Failure {
     fn from(failed: HopscotchFailed) -> Failure {
-        Failure::Task(format!("{ILLEGAL_STATE}: {}", failed.0))
+        match failed {
+            HopscotchFailed::State(message) => Failure::Task(format!("{ILLEGAL_STATE}: {message}")),
+            // The runner says of a limitation that the message is the port's own.
+            HopscotchFailed::Endless => Failure::Limitation(
+                "GATK's hash table never returns from an insertion this run needs \
+                 (broadinstitute/gatk#9592)."
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -144,6 +155,19 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), Failure> {
         path: path.to_string(),
         error,
     })
+}
+
+/// [`write_file`], of what comes a line at a time.
+fn write_lines(path: &str, lines: impl Iterator<Item = String>) -> Result<(), Failure> {
+    let failed = |error| Failure::Create {
+        path: path.to_string(),
+        error,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(failed)?);
+    for line in lines {
+        out.write_all(line.as_bytes()).map_err(failed)?;
+    }
+    out.flush().map_err(failed)
 }
 
 fn write_file_in_task(path: &str, bytes: &[u8]) -> Result<(), Failure> {
@@ -218,55 +242,53 @@ fn hash_partition(key_hash: i32, partitions: usize) -> usize {
     i64::from(key_hash).rem_euclid(partitions as i64) as usize
 }
 
+/// The hash of a `(partition, key)`, and what the pairs of a map are sorted by.
+fn partitioned_hash(key_hash: i32, partitions: usize) -> i32 {
+    partitioned_key_hash(hash_partition(key_hash, partitions) as i32, key_hash)
+}
+
+fn shuffle_order(key_hash: i32, partitions: usize) -> (u32, i32) {
+    (hash_partition(key_hash, partitions) as u32, key_hash)
+}
+
 /// `reduceByKey` with `Partitioner.defaultPartitioner`: as many reduce partitions as map partitions,
 /// each key's chosen by its hash. On the map side `ExternalSorter` combines in a
 /// `PartitionedAppendOnlyMap` keyed by `(partition, key)`, walks it in slot order, and sorts stably by
 /// the partition and then `key.hashCode` as a signed int; a reducer reads the maps in order, combines
 /// in an `AppendOnlyMap` keyed by the key alone and walks that in slot order.
-fn reduce_by_key<K: PartialEq, V>(
-    maps: Vec<Vec<(K, V)>>,
+///
+/// `reduce` folds a value into what there is, which is `V`'s default for a key's first.
+fn reduce_by_key<K: PartialEq, V: Default>(
+    partitions: usize,
+    maps: &mut dyn Iterator<Item = Result<Vec<(K, V)>, Failure>>,
     hash_of: impl Fn(&K) -> i32,
-    reduce: impl Fn(V, V) -> V,
-) -> Vec<Vec<(K, V)>> {
-    let partitions = maps.len();
-    let combine = |values: Vec<V>| {
-        values
-            .into_iter()
-            .reduce(&reduce)
-            .expect("a group holds a value")
-    };
+    reduce: impl Fn(&mut V, V),
+) -> Result<impl Iterator<Item = Vec<(K, V)>>, Failure> {
     let mut shuffled: Vec<Vec<(K, V)>> = Vec::with_capacity(partitions);
     shuffled.resize_with(partitions, Vec::new);
     for pairs in maps {
-        let keyed: Vec<((i32, K), V)> = pairs
-            .into_iter()
-            .map(|(key, value)| {
-                (
-                    (hash_partition(hash_of(&key), partitions) as i32, key),
-                    value,
-                )
-            })
+        let mut combined = AppendOnlyMap::default();
+        for (key, value) in pairs? {
+            let hash = partitioned_hash(hash_of(&key), partitions);
+            reduce(combined.value(key, hash, V::default), value);
+        }
+        let mut mapped: Vec<((u32, i32), (K, V))> = combined
+            .into_slot_order()
+            .map(|pair| (shuffle_order(hash_of(&pair.0), partitions), pair))
             .collect();
-        let mut mapped: Vec<((i32, K), V)> = append_only_group(keyed, |(partition, key)| {
-            partitioned_key_hash(*partition, hash_of(key))
-        })
-        .into_iter()
-        .map(|(key, values)| (key, combine(values)))
-        .collect();
-        mapped.sort_by_key(|((partition, key), _)| (*partition, hash_of(key)));
-        for ((partition, key), value) in mapped {
-            shuffled[partition as usize].push((key, value));
+        mapped.sort_by_key(|(place, _)| *place);
+        for ((partition, _), pair) in mapped {
+            shuffled[partition as usize].push(pair);
         }
     }
-    shuffled
-        .into_iter()
-        .map(|pairs| {
-            append_only_group(pairs, &hash_of)
-                .into_iter()
-                .map(|(key, values)| (key, combine(values)))
-                .collect()
-        })
-        .collect()
+    Ok(shuffled.into_iter().map(move |pairs| {
+        let mut combined = AppendOnlyMap::default();
+        for (key, value) in pairs {
+            let hash = hash_of(&key);
+            reduce(combined.value(key, hash, V::default), value);
+        }
+        combined.into_slot_order().collect()
+    }))
 }
 
 /// `SVIntervalTree`: keys in `SVInterval` order, and `overlappers` found by a range wide enough for
@@ -791,19 +813,50 @@ impl HopscotchEntry for Kmer {
     }
 }
 
-/// `KmerAndCount` in a `HopscotchMap`.
+/// An entry that is kept elsewhere, by its number there and its hash. No two are the same, so none
+/// collides with another.
+#[derive(Clone, Copy)]
+struct Numbered {
+    above: std::num::NonZeroU32,
+    hash: i32,
+}
+
+impl Numbered {
+    fn new(number: usize, hash: i32) -> Numbered {
+        let above = u32::try_from(number + 1).ok();
+        Numbered {
+            above: (above.and_then(std::num::NonZeroU32::new)).expect("a table of an int's size"),
+            hash,
+        }
+    }
+
+    fn number(self) -> usize {
+        self.above.get() as usize - 1
+    }
+}
+
+impl HopscotchEntry for Numbered {
+    fn key_hash(&self) -> i32 {
+        self.hash
+    }
+    fn collides(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+/// `KmerAndCount` in a `HopscotchMap`, each k-mer once.
 #[derive(Clone)]
 struct KmerAndCount {
-    kmer: SvKmerLong,
+    kmer: Numbered,
     count: i32,
 }
 
 impl HopscotchEntry for KmerAndCount {
     fn key_hash(&self) -> i32 {
-        self.kmer.hash_code()
+        self.kmer.hash
     }
-    fn collides(&self, other: &Self) -> bool {
-        self.kmer == other.kmer
+    fn collides(&self, _: &Self) -> bool {
+        false
     }
 }
 
@@ -835,6 +888,78 @@ fn canonical(kmer: SvKmerLong, k: i32) -> Result<SvKmerLong, Failure> {
         )));
     }
     Ok(kmer.canonical(k))
+}
+
+/// The canonical k-mers of a read.
+fn each_kmer(bases: &[u8], k: i32, mut take: impl FnMut(SvKmerLong)) -> Result<(), Failure> {
+    if CanonicalKmers::holds(k) {
+        CanonicalKmers::new(bases, k).for_each(take);
+    } else {
+        for kmer in Kmerizer::new(bases, k, 1) {
+            take(canonical(kmer, k)?);
+        }
+    }
+    Ok(())
+}
+
+/// Distinct k-mers, each under a number, for the reads' to be looked up in. Most of those are not
+/// there, and most of the rest are where the read before had them, so this hashes with a
+/// multiplication and not as Java does.
+struct KmerIndex {
+    kmers: Vec<SvKmerLong>,
+    /// One more than a k-mer's number, and 0 for an empty slot.
+    slots: Vec<u32>,
+    /// A bit for each value the first bits of the hash take, set when a k-mer has it.
+    seen: Vec<u64>,
+}
+
+impl KmerIndex {
+    /// With room for so many.
+    fn new(most: usize) -> KmerIndex {
+        KmerIndex {
+            kmers: Vec::new(),
+            slots: vec![0; (most * 4 / 3).next_power_of_two().max(64)],
+            seen: vec![0; (most / 8).next_power_of_two().max(64)],
+        }
+    }
+
+    /// The number of a k-mer, which gets one if it has none.
+    fn number_of(&mut self, kmer: SvKmerLong) -> u32 {
+        let slot = self.slot(kmer);
+        if self.slots[slot] == 0 {
+            self.kmers.push(kmer);
+            self.slots[slot] = self.kmers.len() as u32;
+            let bit = Self::first_bits(kmer, self.seen.len() * 64);
+            self.seen[bit / 64] |= 1 << (bit % 64);
+        }
+        self.slots[slot] - 1
+    }
+
+    /// The first bits of a k-mer's hash, below a power of two.
+    #[inline]
+    fn first_bits(kmer: SvKmerLong, below: usize) -> usize {
+        let mixed = (kmer.high as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ kmer.low as u64;
+        let mixed = (mixed ^ mixed >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        (mixed >> (64 - below.trailing_zeros())) as usize
+    }
+
+    #[inline]
+    fn slot(&self, kmer: SvKmerLong) -> usize {
+        let mut slot = Self::first_bits(kmer, self.slots.len());
+        while self.slots[slot] != 0 && self.kmers[self.slots[slot] as usize - 1] != kmer {
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+        slot
+    }
+
+    #[inline]
+    fn find(&self, kmer: SvKmerLong) -> Option<usize> {
+        let bit = Self::first_bits(kmer, self.seen.len() * 64);
+        if self.seen[bit / 64] >> (bit % 64) & 1 == 0 {
+            return None;
+        }
+        (self.slots[self.slot(kmer)] as usize).checked_sub(1)
+    }
 }
 
 /// `SVFileUtils.readKmersFile`, then the adapter's k-mers.
@@ -895,7 +1020,7 @@ fn kmer_kill_set(arguments: &Arguments) -> Result<Hopscotch<Kmer>, Failure> {
 
 /// `BufferedReader.readLine` over a whole file: `\n`, `\r` and `\r\n`, and no line after a last
 /// terminator.
-fn java_lines(text: &str) -> Vec<&str> {
+pub(crate) fn java_lines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let bytes = text.as_bytes();
     let (mut from, mut at) = (0, 0);
@@ -1004,14 +1129,14 @@ fn remove_intervals_near_gaps(
 
 /// `QNameFinder` over the partition: `intervalsIndex` only ever moves forward.
 fn mapped_qnames(
-    records: &[BamRecord],
+    records: &mut dyn Iterator<Item = BamRecord>,
     intervals: &[SvInterval],
     ignored: &[SvInterval],
 ) -> Vec<QNameAndInterval> {
     let mut found = Vec::new();
     let mut index = 0;
     for record in records {
-        if !is_mapped(record) {
+        if !is_mapped(&record) {
             continue;
         }
         let contig = record.reference_index;
@@ -1025,12 +1150,12 @@ fn mapped_qnames(
             index += 1;
         }
         if index >= intervals.len() {
-            continue;
+            break;
         }
         let unclipped = SvInterval {
             contig,
-            start: read_utils::unclipped_start(record).max(0),
-            end: read_utils::unclipped_end(record),
+            start: read_utils::unclipped_start(&record).max(0),
+            end: read_utils::unclipped_end(&record),
         };
         if !intervals[index].overlaps(&unclipped) {
             continue;
@@ -1038,13 +1163,13 @@ fn mapped_qnames(
         let clipped = SvInterval {
             contig,
             start: record.alignment_start,
-            end: read_utils::end(record),
+            end: read_utils::end(&record),
         };
         if contained_in_region_to_ignore(&clipped, ignored) {
             continue;
         }
         found.push(QNameAndInterval {
-            name: record.read_name.clone(),
+            name: record.read_name,
             interval: index as i32,
         });
     }
@@ -1052,15 +1177,81 @@ fn mapped_qnames(
 }
 
 fn write_qnames(path: &str, table: &Hopscotch<QNameAndInterval>) -> Result<(), Failure> {
-    let mut text = String::new();
-    for entry in table.iter() {
-        text.push_str(&format!("{} {}\n", entry.name, entry.interval));
+    let line = |entry: &QNameAndInterval| format!("{} {}\n", entry.name, entry.interval);
+    write_lines(path, table.iter().map(line))
+}
+
+/// What a partition of the reads sends to the shuffle of [`kmer_intervals`]. These are by far the most
+/// that is held at once, so each is the place of a k-mer in the bases it came from, and its count.
+struct KmerPairs {
+    k: i32,
+    bases: PackedBases,
+    /// Where each read starts, and its interval.
+    reads: Vec<(u32, i32)>,
+    /// The read that has the first of every 64 bases, or the next.
+    read_at: Vec<u32>,
+    /// Of each partition of the shuffle, the places and their counts. What does not fit has its pair
+    /// come again.
+    sent: Vec<(Vec<u32>, Vec<u8>)>,
+}
+
+impl KmerPairs {
+    fn kmer(&self, place: u32) -> SvKmerLong {
+        self.bases.kmer(place as usize, self.k).canonical(self.k)
     }
-    write_file(path, text.as_bytes())
+
+    fn key(&self, place: u32) -> KmerAndInterval {
+        let mut read = self.read_at[place as usize / 64] as usize;
+        while (self.reads.get(read + 1)).is_some_and(|(start, _)| *start <= place) {
+            read += 1;
+        }
+        KmerAndInterval {
+            kmer: self.kmer(place),
+            interval: self.reads[read].1,
+        }
+    }
+
+    /// Adds a read's bases, for the k-mers it is to have.
+    fn push_read(&mut self, bases: &[u8], interval: i32) -> Result<u32, Failure> {
+        let start = u32::try_from(self.bases.push(bases))
+            .map_err(|_| Failure::Limitation("a partition has over four gigabases".to_string()))?;
+        self.reads.push((start, interval));
+        let blocks = (start as usize + bases.len()).div_ceil(64);
+        self.read_at.resize(blocks, self.reads.len() as u32 - 1);
+        Ok(start)
+    }
+
+    /// The map side of [`reduce_by_key`], of the k-mers' places and counts.
+    fn combine(&mut self, combined: &AppendOnlyMap<u32, i32>, partitions: usize) {
+        let mut mapped: Vec<((u32, i32), u32, i32)> = combined
+            .in_slot_order()
+            .map(|(place, count)| {
+                let hash = self.kmer(*place).hash_code();
+                (shuffle_order(hash, partitions), *place, *count)
+            })
+            .collect();
+        mapped.sort_by_key(|(order, ..)| *order);
+        self.sent = vec![Default::default(); partitions];
+        for its in mapped.chunk_by(|one, two| one.0 .0 == two.0 .0) {
+            // Just as long as they are, for there are many of these.
+            let mut places = Vec::with_capacity(its.len());
+            let mut counts = Vec::with_capacity(its.len());
+            for (_, place, count) in its {
+                let mut count = *count;
+                while count > 0 {
+                    let some = u8::try_from(count).unwrap_or(u8::MAX);
+                    places.push(*place);
+                    counts.push(some);
+                    count -= i32::from(some);
+                }
+            }
+            self.sent[its[0].0 .0 as usize] = (places, counts);
+        }
+    }
 }
 
 /// `getKmerIntervals`: the k-mers of each interval's templates, cleaned, and the intervals with too
-/// few of them excused.
+/// few of them excused. A k-mer comes back as its number in the index.
 fn kmer_intervals(
     reads: &dyn ReadPartitions,
     arguments: &Arguments,
@@ -1069,7 +1260,7 @@ fn kmer_intervals(
     n_intervals: usize,
     kills: &Hopscotch<Kmer>,
     dispositions: &mut Vec<(i32, Disposition)>,
-) -> Result<Vec<KmerAndInterval>, Failure> {
+) -> Result<(KmerIndex, Vec<(u32, i32)>), Failure> {
     let k = arguments.k_size;
     // Narrowed to an `int` after the division, so that some references get a table of 251 and grow
     // it, and the sizes reach what no `Object[]` the JVM allows can hold short of `-Xmx`: see
@@ -1086,55 +1277,86 @@ fn kmer_intervals(
     let max_kmers = java_round(arguments.cleaner_max_copy_number as f32 * diploid);
 
     // `QNameKmerizer`, read by read.
-    let mut maps: Vec<Vec<(KmerAndInterval, i32)>> = Vec::with_capacity(reads.count());
-    for partition in 0..reads.count() {
-        let records = partition_reads(reads, partition)?;
-        let mut pairs: Vec<(KmerAndInterval, i32)> = Vec::new();
-        for record in &records {
-            if !not_junk(record) || !is_primary_line(record) {
+    let kmerize = |records: &mut dyn Iterator<Item = BamRecord>| {
+        let mut pairs = KmerPairs {
+            k,
+            bases: PackedBases::default(),
+            reads: Vec::new(),
+            read_at: Vec::new(),
+            sent: Vec::new(),
+        };
+        let mut combined: AppendOnlyMap<u32, i32> = AppendOnlyMap::default();
+        for record in records {
+            if !not_junk(&record) || !is_primary_line(&record) {
                 continue;
             }
             let name = &record.read_name;
             let hash = string_hash_code(name);
-            let found: Vec<i32> = qnames
-                .find_each(hash, |entry| entry.name == *name)
-                .iter()
-                .map(|entry| entry.interval)
-                .collect();
-            for interval in found {
+            for held in qnames.find_each(hash, |entry| entry.name == *name) {
                 if k < 4 {
                     return Err(Failure::Task(format!(
                         "{GATK_EXCEPTION}: kmer size must be at least 4 for this filter to work \
                          properly."
                     )));
                 }
-                for kmer in
-                    DustFilteredKmerizer::new(&record.read_bases, k, arguments.max_dust_score)
-                {
+                let interval = held.interval;
+                let start = pairs.push_read(&record.read_bases, interval)?;
+                let mut kmers =
+                    DustFilteredKmerizer::new(&record.read_bases, k, arguments.max_dust_score);
+                while let Some((kmer, at)) = kmers.next_at() {
                     let kmer = canonical(kmer, k)?;
-                    if kills.contains(kmer.hash_code(), |held| held.0 == kmer) {
+                    let hash = kmer.hash_code();
+                    if kills.contains(hash, |held| held.0 == kmer) {
                         continue;
                     }
-                    pairs.push((KmerAndInterval { kmer, interval }, 1));
+                    let key = KmerAndInterval { kmer, interval };
+                    let count = combined.value_where(
+                        start + at as u32,
+                        partitioned_hash(hash, reads.count()),
+                        |place| pairs.key(*place) == key,
+                        || 0,
+                    );
+                    *count += 1;
                 }
             }
         }
-        maps.push(pairs);
+        pairs.combine(&combined, reads.count());
+        Ok(pairs)
+    };
+    let mut maps: Vec<KmerPairs> = Vec::with_capacity(reads.count());
+    for partition in 0..reads.count() {
+        maps.push(partition_reads(reads, partition, kmerize)??);
     }
-    let reduced = reduce_by_key(
-        maps,
-        |key: &KmerAndInterval| key.kmer.hash_code(),
-        |one: i32, two: i32| one.wrapping_add(two),
-    );
 
     // `KmerCleaner`, one to a partition of the shuffle.
-    let mut kmer_intervals: Vec<KmerAndInterval> = Vec::new();
-    for counted in reduced {
-        let mut table: Hopscotch<KmerAndInterval> = Hopscotch::new(kmers_per_partition);
-        for (key, count) in counted {
-            if count >= min_kmers && count <= max_kmers {
-                table.add(key)?;
+    let mut kmer_intervals: Vec<Vec<KmerAndInterval>> = Vec::with_capacity(reads.count());
+    for partition in 0..reads.count() {
+        let mut combined: AppendOnlyMap<(u32, u32), i32> = AppendOnlyMap::default();
+        for from in 0..maps.len() {
+            let (places, counts) = std::mem::take(&mut maps[from].sent[partition]);
+            let map = &maps[from];
+            for (place, count) in places.into_iter().zip(counts) {
+                let key = map.key(place);
+                let sum = combined.value_where(
+                    (from as u32, place),
+                    key.kmer.hash_code(),
+                    |(from, place)| maps[*from as usize].key(*place) == key,
+                    || 0,
+                );
+                *sum = sum.wrapping_add(i32::from(count));
             }
+        }
+        let kept: Vec<KmerAndInterval> = (combined.in_slot_order())
+            .filter(|(_, count)| **count >= min_kmers && **count <= max_kmers)
+            .map(|((from, place), _)| maps[*from as usize].key(*place))
+            .collect();
+        drop(combined);
+        let mut table: Hopscotch<KmerAndInterval> = Hopscotch::for_these(
+            kmers_per_partition,
+            kept.iter().map(KmerAndInterval::key_hash),
+        );
+        for entry in kept {
+            table.add(entry)?;
         }
         let mut unique: Hopscotch<Kmer> = Hopscotch::new(table.len() as i32);
         for entry in table.iter() {
@@ -1153,11 +1375,12 @@ fn kmer_intervals(
         for kmer in ubiquitous {
             table.remove_each(kmer.hash_code(), |entry| entry.kmer == kmer);
         }
-        kmer_intervals.extend(table.iter().cloned());
+        kmer_intervals.push(table.iter().cloned().collect());
     }
+    drop(maps);
 
     let mut counts = vec![0i32; n_intervals];
-    for entry in &kmer_intervals {
+    for entry in kmer_intervals.iter().flatten() {
         counts[entry.interval as usize] += 1;
     }
     let mut kill = HashSet::new();
@@ -1171,27 +1394,33 @@ fn kmer_intervals(
         }
     }
     qnames.remove_if(|entry| kill.contains(&entry.interval));
-    let filtered: Vec<KmerAndInterval> = kmer_intervals
-        .into_iter()
-        .filter(|entry| !kill.contains(&entry.interval))
-        .collect();
-    if let Some(path) = &arguments.kmer_file {
-        let mut text = String::new();
-        for entry in &filtered {
-            text.push_str(&format!("{} {}\n", entry.kmer.to_text(k), entry.interval));
-        }
-        write_file(path, text.as_bytes())?;
+    for kept in &mut kmer_intervals {
+        kept.retain(|entry| !kill.contains(&entry.interval));
     }
-    Ok(filtered)
+    if let Some(path) = &arguments.kmer_file {
+        let line =
+            |entry: &KmerAndInterval| format!("{} {}\n", entry.kmer.to_text(k), entry.interval);
+        write_lines(path, kmer_intervals.iter().flatten().map(line))?;
+    }
+    let kept = kmer_intervals.iter().map(Vec::len).sum();
+    let mut index = KmerIndex::new(kept);
+    let mut intervals = Vec::with_capacity(kept);
+    for some in kmer_intervals {
+        intervals.extend((some.iter()).map(|one| (index.number_of(one.kmer), one.interval)));
+    }
+    Ok((index, intervals))
 }
 
-/// `removeUbiquitousKmers`.
+/// `removeUbiquitousKmers`, where `table` holds the places in `held`. Whether each read has a k-mer of
+/// the index comes back, for those that are neither junk nor a second line, in the order they come.
 fn remove_ubiquitous_kmers(
     reads: &dyn ReadPartitions,
     arguments: &Arguments,
     metadata: &ReadMetadata,
-    table: &mut Hopscotch<KmerAndInterval>,
-) -> Result<(), Failure> {
+    table: &mut Hopscotch<Numbered>,
+    index: &KmerIndex,
+    held: &[(u32, i32)],
+) -> Result<Vec<bool>, Failure> {
     let k = arguments.k_size;
     let span = metadata.median_partition_span();
     if span == 0 {
@@ -1208,69 +1437,115 @@ fn remove_ubiquitous_kmers(
     let max_count =
         (arguments.cleaner_max_copy_number as f32 * accurate_kmer_coverage(metadata, k)) as i32;
 
-    // `KmerCounter`, one to a partition, sized for the whole table.
-    let mut maps: Vec<Vec<(SvKmerLong, (i32, i32))>> = Vec::with_capacity(reads.count());
-    for partition in 0..reads.count() {
-        let records = partition_reads(reads, partition)?;
-        let mut counts: Hopscotch<KmerAndCount> = Hopscotch::new(table.len() as i32);
-        for record in &records {
-            if !not_junk(record) || !is_primary_line(record) {
+    // `KmerCounter`, one to a partition, sized for the whole table. It is filled once the partition
+    // is read, in the order the k-mers first came.
+    let mut counts: Hopscotch<KmerAndCount> = Hopscotch::new(table.len() as i32);
+    let mut count_of = vec![0i32; index.kmers.len()];
+    let mut in_order: Vec<u32> = Vec::new();
+    let mut has_one = Vec::new();
+    let mut count = |records: &mut dyn Iterator<Item = BamRecord>| {
+        for record in records {
+            if !not_junk(&record) || !is_primary_line(&record) {
                 continue;
             }
-            for kmer in Kmerizer::new(&record.read_bases, k, 1) {
-                let kmer = canonical(kmer, k)?;
-                let hash = kmer.hash_code();
-                if !table.contains(hash, |entry| entry.kmer == kmer) {
-                    continue;
-                }
-                match counts.find_mut(hash, |entry| entry.kmer == kmer) {
-                    Some(entry) => entry.count = entry.count.wrapping_add(1),
-                    None => {
-                        counts.add(KmerAndCount { kmer, count: 1 })?;
+            let mut any = false;
+            each_kmer(&record.read_bases, k, |kmer| {
+                if let Some(found) = index.find(kmer) {
+                    any = true;
+                    if count_of[found] == 0 {
+                        in_order.push(found as u32);
                     }
+                    count_of[found] = count_of[found].wrapping_add(1);
                 }
-            }
+            })?;
+            has_one.push(any);
         }
-        maps.push(
-            counts
-                .iter()
-                .map(|entry| (entry.kmer, (1, entry.count)))
-                .collect(),
-        );
-    }
+        counts.clear();
+        for found in in_order.drain(..) {
+            let found = found as usize;
+            counts.add(KmerAndCount {
+                kmer: Numbered::new(found, index.kmers[found].hash_code()),
+                count: std::mem::take(&mut count_of[found]),
+            })?;
+        }
+        Ok((counts.iter())
+            .map(|entry| (entry.kmer.number() as u32, (1, entry.count)))
+            .collect())
+    };
     let reduced = reduce_by_key(
-        maps,
-        |kmer: &SvKmerLong| kmer.hash_code(),
-        |one: (i32, i32), two: (i32, i32)| (one.0.wrapping_add(two.0), one.1.wrapping_add(two.1)),
-    );
+        reads.count(),
+        &mut (0..reads.count()).map(|partition| partition_reads(reads, partition, &mut count)?),
+        |kmer: &u32| index.kmers[*kmer as usize].hash_code(),
+        |sum: &mut (i32, i32), one: (i32, i32)| {
+            *sum = (sum.0.wrapping_add(one.0), sum.1.wrapping_add(one.1));
+        },
+    )?;
     for (kmer, (partitions, count)) in reduced.into_iter().flatten() {
         if partitions > max_partition_count || count > max_count {
-            table.remove_each(kmer.hash_code(), |entry| entry.kmer == kmer);
+            let hash = index.kmers[kmer as usize].hash_code();
+            table.remove_each(hash, |entry| held[entry.number()].0 == kmer);
         }
     }
-    Ok(())
+    Ok(has_one)
 }
 
-/// `QNameIntervalFinder`, whose intervals come in the order the read's k-mers reach them.
+/// The intervals that a table has for each k-mer of its index, in the order the table gives them.
+struct IntervalsOfKmers {
+    index: KmerIndex,
+    ends: Vec<u32>,
+    intervals: Vec<i32>,
+}
+
+impl IntervalsOfKmers {
+    fn new(index: KmerIndex, table: &Hopscotch<Numbered>, held: &[(u32, i32)]) -> IntervalsOfKmers {
+        let mut intervals = Vec::with_capacity(table.len());
+        let end_of = |(number, kmer): (usize, &SvKmerLong)| {
+            let its = |entry: &Numbered| held[entry.number()].0 as usize == number;
+            let found = table.find_each(kmer.hash_code(), its);
+            intervals.extend(found.iter().map(|entry| held[entry.number()].1));
+            intervals.len() as u32
+        };
+        IntervalsOfKmers {
+            ends: index.kmers.iter().enumerate().map(end_of).collect(),
+            index,
+            intervals,
+        }
+    }
+
+    #[inline]
+    fn of(&self, kmer: SvKmerLong) -> &[i32] {
+        let Some(found) = self.index.find(kmer) else {
+            return &[];
+        };
+        let start = found.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.intervals[start as usize..self.ends[found] as usize]
+    }
+}
+
+/// `QNameIntervalFinder`, whose intervals come in the order the read's k-mers reach them. `has_one` says
+/// of each read whether it may have any.
 fn assembly_qnames(
-    records: &[BamRecord],
+    records: &mut dyn Iterator<Item = BamRecord>,
     k: i32,
-    table: &Hopscotch<KmerAndInterval>,
+    kmers: &IntervalsOfKmers,
+    has_one: &mut dyn Iterator<Item = bool>,
 ) -> Result<Vec<QNameAndInterval>, Failure> {
     let mut found = Vec::new();
     for record in records {
-        if !not_junk(record) || !is_primary_line(record) {
+        if !not_junk(&record) || !is_primary_line(&record) {
+            continue;
+        }
+        if !has_one.next().expect("the reads there were") {
             continue;
         }
         let mut intervals: Vec<i32> = Vec::new();
-        for kmer in Kmerizer::new(&record.read_bases, k, 1) {
-            let kmer = canonical(kmer, k)?;
-            for entry in table.find_each(kmer.hash_code(), |entry| entry.kmer == kmer) {
-                if !intervals.contains(&entry.interval) {
-                    intervals.push(entry.interval);
+        each_kmer(&record.read_bases, k, |kmer| {
+            for interval in kmers.of(kmer) {
+                if !intervals.contains(interval) {
+                    intervals.push(*interval);
                 }
             }
-        }
+        })?;
         for interval in intervals {
             found.push(QNameAndInterval {
                 name: record.read_name.clone(),
@@ -1373,6 +1648,60 @@ impl FastqRead {
         }
         FastqRead {
             header,
+            bases,
+            quals,
+        }
+    }
+}
+
+/// The reads of all intervals, a byte to a base and its quality where that can be.
+#[derive(Default)]
+struct KeptReads {
+    bytes: Vec<u8>,
+    /// Where each starts, the length of its header, and of its bases if they are apart from the
+    /// qualities.
+    reads: Vec<(usize, u32, Option<u32>)>,
+}
+
+impl KeptReads {
+    fn push(&mut self, read: &FastqRead) -> u32 {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(read.header.as_bytes());
+        let both = |(base, quality): (&u8, &u8)| {
+            let code = b"ACGT".iter().position(|one| one == base)? as u8;
+            (*quality < 64).then_some(quality << 2 | code)
+        };
+        let pairs = read.bases.iter().zip(&read.quals);
+        let apart = if read.bases.len() == read.quals.len()
+            && pairs.clone().all(|pair| both(pair).is_some())
+        {
+            self.bytes.extend(pairs.filter_map(both));
+            None
+        } else {
+            self.bytes.extend_from_slice(&read.bases);
+            self.bytes.extend_from_slice(&read.quals);
+            Some(read.bases.len() as u32)
+        };
+        self.reads.push((start, read.header.len() as u32, apart));
+        self.reads.len() as u32 - 1
+    }
+
+    fn get(&self, number: u32) -> FastqRead {
+        let (start, header, apart) = self.reads[number as usize];
+        let next = self.reads.get(number as usize + 1);
+        let bytes = &self.bytes[start..next.map_or(self.bytes.len(), |(start, ..)| *start)];
+        let (header, rest) = bytes.split_at(header as usize);
+        let (bases, quals) = match apart {
+            Some(bases) => {
+                let (bases, quals) = rest.split_at(bases as usize);
+                (bases.to_vec(), quals.to_vec())
+            }
+            None => (rest.iter())
+                .map(|both| (b"ACGT"[usize::from(both & 3)], both >> 2))
+                .unzip(),
+        };
+        FastqRead {
+            header: String::from_utf8_lossy(header).into_owned(),
             bases,
             quals,
         }
@@ -1885,7 +2214,7 @@ pub struct Results {
 /// `FermiLiteAssemblyHandler.apply`.
 fn assemble_interval(
     id: i32,
-    reads: &[std::rc::Rc<FastqRead>],
+    reads: Vec<FastqRead>,
     arguments: &Arguments,
     aligner: &mut Option<ContigAligner>,
 ) -> Result<Disposition, Failure> {
@@ -1899,7 +2228,7 @@ fn assemble_interval(
         )));
     }
     if let Some(directory) = &arguments.fastq_dir {
-        let mut sorted: Vec<&FastqRead> = reads.iter().map(|read| read.as_ref()).collect();
+        let mut sorted: Vec<&FastqRead> = reads.iter().collect();
         sorted.sort_by(|one, two| compare_strings(&one.header, &two.header));
         write_fastq(&format!("{directory}/{name}.fastq"), &sorted)?;
     }
@@ -2002,13 +2331,12 @@ fn assemble_interval(
 }
 
 /// A stage's reading of a partition, which stops as the traversal does.
-fn partition_reads(
+fn partition_reads<T>(
     reads: &dyn ReadPartitions,
     partition: usize,
-) -> Result<Vec<BamRecord>, Failure> {
-    reads
-        .reads(partition)
-        .map_err(|error| Failure::User(format!("{error:?}")))
+    stage: impl FnOnce(&mut dyn Iterator<Item = BamRecord>) -> T,
+) -> Result<T, Failure> {
+    fold_partition(reads, partition, stage).map_err(|error| Failure::User(format!("{error:?}")))
 }
 
 /// `getIntervalsAndEvidenceTargetLinks`.
@@ -2022,11 +2350,10 @@ fn intervals_and_links(
     let task_failure = |message: String| Failure::Task(format!("{ILLEGAL_STATE}: {message}"));
     let mut evidence: Vec<Vec<Evidence>> = Vec::with_capacity(reads.count());
     for partition in 0..reads.count() {
-        let records = partition_reads(reads, partition)?;
-        evidence.push(
-            sv_evidence::evidence(&records, metadata, ignored, &arguments.evidence.metadata)
-                .map_err(task_failure)?,
-        );
+        let found = partition_reads(reads, partition, |records| {
+            sv_evidence::evidence(records, metadata, ignored, &arguments.evidence.metadata)
+        })?;
+        evidence.push(found.map_err(task_failure)?);
     }
     if let Some(directory) = &arguments.unfiltered_evidence_dir {
         save_as_text_file(
@@ -2189,8 +2516,9 @@ pub fn gather(
 
     let mut mapped = Vec::new();
     for partition in 0..reads.count() {
-        let records = partition_reads(reads, partition)?;
-        mapped.extend(mapped_qnames(&records, &intervals, ignored));
+        mapped.extend(partition_reads(reads, partition, |records| {
+            mapped_qnames(records, &intervals, ignored)
+        })?);
     }
     let mut qnames: Hopscotch<QNameAndInterval> = Hopscotch::new(
         arguments
@@ -2216,7 +2544,7 @@ pub fn gather(
     let mut assemblies: Vec<(i32, Disposition)> = Vec::new();
     if !arguments.interval_only_assembly {
         let kills = kmer_kill_set(arguments)?;
-        let kmers = kmer_intervals(
+        let (index, held) = kmer_intervals(
             reads,
             arguments,
             metadata,
@@ -2225,15 +2553,23 @@ pub fn gather(
             &kills,
             &mut assemblies,
         )?;
-        let mut table: Hopscotch<KmerAndInterval> = Hopscotch::new(kmers.len() as i32);
-        for entry in kmers {
-            table.add(entry)?;
+        let mut table: Hopscotch<Numbered> = Hopscotch::new(held.len() as i32);
+        for (number, (kmer, _)) in held.iter().enumerate() {
+            table.add(Numbered::new(
+                number,
+                index.kmers[*kmer as usize].hash_code(),
+            ))?;
         }
-        remove_ubiquitous_kmers(reads, arguments, metadata, &mut table)?;
+        let has_one =
+            remove_ubiquitous_kmers(reads, arguments, metadata, &mut table, &index, &held)?;
+        let kmers = IntervalsOfKmers::new(index, &table, &held);
+        drop((table, held));
+        let mut has_one = has_one.into_iter();
         let mut found = Vec::new();
         for partition in 0..reads.count() {
-            let records = partition_reads(reads, partition)?;
-            found.extend(assembly_qnames(&records, arguments.k_size, &table)?);
+            found.extend(partition_reads(reads, partition, |records| {
+                assembly_qnames(records, arguments.k_size, &kmers, &mut has_one)
+            })??);
         }
         for entry in found {
             qnames.add(entry)?;
@@ -2244,27 +2580,31 @@ pub fn gather(
     }
 
     // `ReadsForQNamesFinder`, every interval's reads sharing one `FastqRead`.
-    let mut interval_reads: Vec<Vec<std::rc::Rc<FastqRead>>> = Vec::new();
+    let mut kept = KeptReads::default();
+    let mut interval_reads: Vec<Vec<u32>> = Vec::new();
     interval_reads.resize_with(n_intervals, Vec::new);
     for partition in 0..reads.count() {
-        for record in &partition_reads(reads, partition)? {
-            if !is_primary_line(record) {
-                continue;
+        partition_reads(reads, partition, |records| {
+            for record in records {
+                if !is_primary_line(&record) {
+                    continue;
+                }
+                let name = &record.read_name;
+                let found = qnames.find_each(string_hash_code(name), |entry| entry.name == *name);
+                if found.is_empty() {
+                    continue;
+                }
+                let mut read =
+                    FastqRead::new(&record, metadata, arguments.include_mapping_location);
+                if arguments.fastq_dir.is_none() {
+                    read.header.clear();
+                }
+                let read = kept.push(&read);
+                for entry in found {
+                    interval_reads[entry.interval as usize].push(read);
+                }
             }
-            let name = &record.read_name;
-            let found = qnames.find_each(string_hash_code(name), |entry| entry.name == *name);
-            if found.is_empty() {
-                continue;
-            }
-            let read = std::rc::Rc::new(FastqRead::new(
-                record,
-                metadata,
-                arguments.include_mapping_location,
-            ));
-            for entry in found {
-                interval_reads[entry.interval as usize].push(read.clone());
-            }
-        }
+        })?;
     }
 
     // The handler is a map over `ComplexityPartitioner`'s partitions, an interval with more names
@@ -2282,6 +2622,7 @@ pub fn gather(
         if reads.is_empty() {
             continue;
         }
+        let reads = reads.iter().map(|read| kept.get(*read)).collect();
         let disposition = assemble_interval(id as i32, reads, arguments, &mut aligner)?;
         assemblies.push((id as i32, disposition));
     }
@@ -2614,10 +2955,17 @@ mod tests {
         }
     }
 
+    fn reduced(maps: Vec<Vec<(i32, i32)>>) -> Vec<Vec<(i32, i32)>> {
+        let (partitions, mut maps) = (maps.len(), maps.into_iter().map(Ok));
+        reduce_by_key(partitions, &mut maps, |key| *key, |sum, one| *sum += one)
+            .expect("no map fails")
+            .collect()
+    }
+
     #[test]
     fn a_shuffle_leaves_the_hash_order_of_its_slots() {
         let pairs: Vec<(i32, i32)> = (0..200).map(|key| (key % 40, 1)).collect();
-        let reduced = reduce_by_key(vec![pairs], |key| *key, |one, two| one + two);
+        let reduced = reduced(vec![pairs]);
         assert_eq!(reduced[0].len(), 40);
         assert!(reduced[0].iter().all(|(_, count)| *count == 5));
     }
@@ -2625,7 +2973,7 @@ mod tests {
     #[test]
     fn a_shuffle_sends_a_key_to_the_partition_its_hash_says_from_every_map() {
         let maps = vec![vec![(7, 1), (-1, 1)], vec![(7, 2), (2, 1)], vec![]];
-        let reduced = reduce_by_key(maps, |key| *key, |one, two| one + two);
+        let reduced = reduced(maps);
         assert_eq!(reduced.len(), 3);
         assert_eq!(reduced[0], Vec::<(i32, i32)>::new());
         assert_eq!(reduced[1], vec![(7, 3)]);

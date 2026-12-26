@@ -141,7 +141,7 @@ public class AddFlowSNVQualityDump {
     static void describe(final Path bam) throws Exception {
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(bam.toFile())) {
+                .open(bam)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMReadGroupRecord group : header.getReadGroups()) {
                 System.out.printf("group\t%s\torder=%s\tmaxClass=%s%n",
@@ -209,7 +209,7 @@ public class AddFlowSNVQualityDump {
         }
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(out.toFile())) {
+                .open(out)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMRecord record : reader) {
                 System.out.printf("qual\t%s\t%s=%s%n", label, record.getReadName(),
@@ -245,7 +245,7 @@ public class AddFlowSNVQualityDump {
         header.addReadGroup(group("rg1", ONE));
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, true, file.toFile())) {
+                .makeBAMWriter(header, true, file)) {
             int start = 100;
             for (final Read read : reads) {
                 final SAMRecord record = new SAMRecord(header);

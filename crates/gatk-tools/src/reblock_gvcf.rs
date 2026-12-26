@@ -23,17 +23,22 @@
 //! `addRefBlockIfNecessary`'s "renormalisation" of the new block's PLs zeroes the first entry and
 //! then subtracts that zero from the rest, which leaves them as they were.
 
+use std::borrow::Cow;
+
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_engine::genotype_index::{genotypes_in_canonical_order, subsetted_pl_indices};
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::as_double;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext, NO_LOG10_PERROR};
 
+use crate::genotype_gvcfs::{attribute, attribute_int};
 use crate::genotyping_engine::{
     make_genotype_call, most_likely_alleles_ensuring_alt, subset_alleles,
     subset_alleles_with_length_annotations, EngineError, GenotypingEngine, SubsetMethod,
 };
-use crate::gvcf_blocks::{move_start, ReblockingWriter, ReferenceBase};
+use crate::gvcf_blocks::{move_start, GvcfLine, ReblockingWriter, ReferenceBase};
+use crate::multi_variant::Located;
 use crate::reference_confidence_merger::{java_round, value_to_string};
 
 pub const RAW_QUAL_APPROX_KEY: &str = "QUALapprox";
@@ -73,6 +78,73 @@ pub struct Arguments {
     pub add_filters_to_format_field: bool,
 }
 
+/// The records of one sample, in order, cut into pieces for walkers of their own
+/// ([`Reblocker::starting_with`]).
+pub struct Cuts<'a> {
+    walker: &'a Reblocker,
+    contig: String,
+    /// Whether the writer is on the contig: until a record of it is added, it keeps the end of the
+    /// one before.
+    entered: bool,
+    /// The last position the records of the contig reach.
+    reached: i64,
+    piece: Vec<GvcfLine>,
+}
+
+impl<'a> Cuts<'a> {
+    /// The fewest records a piece is cut after, and the most.
+    const PIECE: (usize, usize) = (1024, 16 << 10);
+
+    pub fn new(walker: &'a Reblocker) -> Cuts<'a> {
+        Cuts {
+            walker,
+            contig: String::new(),
+            entered: false,
+            reached: 0,
+            piece: Vec::new(),
+        }
+    }
+
+    /// Takes the next record, and gives the piece before it when it begins another: a variant that
+    /// nothing before it reaches and that is likely written, or a block after a long piece, whose
+    /// records are then done in turn.
+    pub fn take(&mut self, next: GvcfLine) -> Option<Vec<GvcfLine>> {
+        if self.contig != next.contig() {
+            self.contig = next.contig().to_string();
+            (self.entered, self.reached) = (false, 0);
+        }
+        let (is_block, written) = match &next {
+            GvcfLine::Block(_) => (true, false),
+            GvcfLine::Record(vc) => {
+                let written = vc.alleles.len() > 2 && vc.log10_p_error <= -10.0;
+                (is_hom_ref_block(vc), written)
+            }
+        };
+        let (least, most) = Self::PIECE;
+        let cut = (self.piece.len() >= most && is_block)
+            || (self.piece.len() >= least
+                && self.entered
+                && self.reached < next.start()
+                && written);
+        if !self.entered && is_block {
+            self.entered = !self.walker.drops(match &next {
+                GvcfLine::Block(block) => Some(block.gq),
+                GvcfLine::Record(vc) => vc.genotypes[0].gq,
+            });
+        }
+        // Regenotyping counts `<NON_REF>` as a deletion that reaches the base after the record.
+        self.reached = self.reached.max(next.end() + i64::from(!is_block));
+        let piece = cut.then(|| std::mem::replace(&mut self.piece, Vec::with_capacity(2 * least)));
+        self.piece.push(next);
+        piece
+    }
+
+    /// The last piece, if there is a record.
+    pub fn rest(&mut self) -> Option<Vec<GvcfLine>> {
+        (!self.piece.is_empty()).then(|| std::mem::take(&mut self.piece))
+    }
+}
+
 fn user_exception(message: String) -> EngineError {
     EngineError::Runtime {
         class: "org.broadinstitute.hellbender.exceptions.UserException".to_string(),
@@ -98,42 +170,9 @@ pub fn is_hom_ref_block(vc: &VariantContext) -> bool {
     vc.alleles.len() == 2 && vc.alleles[1] == non_ref()
 }
 
-fn attribute<'a>(vc: &'a VariantContext, key: &str) -> Option<&'a Value> {
-    vc.attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
-}
-
-/// `getAttributeAsInt(key, default)`.
-fn attribute_int(vc: &VariantContext, key: &str, default: i64) -> Result<i64, EngineError> {
-    match attribute(vc, key) {
-        None | Some(Value::Missing) => Ok(default),
-        Some(Value::Int(value)) => Ok(*value),
-        Some(other) => {
-            let text = value_to_string(other);
-            text.trim().parse().map_err(|_| EngineError::Runtime {
-                class: "java.lang.NumberFormatException".to_string(),
-                message: format!("For input string: \"{text}\""),
-            })
-        }
-    }
-}
-
 /// `getAttributeAsDouble(key, default)`.
 fn attribute_double(vc: &VariantContext, key: &str, default: f64) -> Result<f64, EngineError> {
-    match attribute(vc, key) {
-        None | Some(Value::Missing) => Ok(default),
-        Some(Value::Int(value)) => Ok(*value as f64),
-        Some(Value::Double(value)) => Ok(*value),
-        Some(other) => {
-            let text = value_to_string(other);
-            text.trim().parse().map_err(|_| EngineError::Runtime {
-                class: "java.lang.NumberFormatException".to_string(),
-                message: format!("For input string: \"{text}\""),
-            })
-        }
-    }
+    Ok(as_double(attribute(vc, key), default)?)
 }
 
 /// `MathUtils.minElementIndex`: the first minimum.
@@ -249,6 +288,7 @@ fn allele_list(value: &Value, delimiter: char) -> Vec<String> {
 
 /// The walker: its arguments, the genotyper `--drop-low-quals` regenotypes with, the engine's
 /// annotations, and the writer every record goes through.
+#[derive(Clone)]
 pub struct Reblocker {
     pub arguments: Arguments,
     pub genotyping: GenotypingEngine,
@@ -283,7 +323,7 @@ impl Reblocker {
         }
     }
 
-    fn vcf_output_end(&self) -> Option<(String, i64)> {
+    fn vcf_output_end(&self) -> Option<(&str, i64)> {
         self.writer.vcf_output_end()
     }
 
@@ -292,7 +332,46 @@ impl Reblocker {
         vc: VariantContext,
         reference: &mut dyn ReferenceBase,
     ) -> Result<(), EngineError> {
-        self.writer.add(vc, reference)
+        self.writer.add(vc.into(), reference)
+    }
+
+    /// A walker of the same arguments, handed `first` and nothing before, if it wrote that: from
+    /// there on it is the walker that was handed the records before too, when that one
+    /// [`is_behind`](Self::is_behind) `first`. The variant closes every block still held back.
+    pub fn starting_with(
+        &self,
+        first: GvcfLine,
+        reference: &mut dyn ReferenceBase,
+    ) -> Result<Option<Reblocker>, EngineError> {
+        let mut walker = self.clone();
+        walker.apply_line(first, reference)?;
+        Ok(walker.writer.has_written().then_some(walker))
+    }
+
+    /// Whether nothing it holds reaches `start` of `contig`.
+    pub fn is_behind(&self, contig: &str, start: i64) -> bool {
+        self.writer.is_behind(contig, start) && self.genotyping.is_behind(contig, start)
+    }
+
+    /// `--drop-low-quals`' rule for a reference block, by its GQ.
+    fn drops(&self, gq: Option<i32>) -> bool {
+        self.arguments.drop_low_quals
+            && gq.is_none_or(|gq| f64::from(gq) < self.arguments.rgq_threshold || gq == 0)
+    }
+
+    /// [`Self::apply`] of a line's record, which a block that is all in its values is not made
+    /// into: it has a `<NON_REF>`, PLs, and no FORMAT value that a block is written from but these.
+    /// The writer drops it when the output covers it.
+    pub fn apply_line(
+        &mut self,
+        line: GvcfLine,
+        reference: &mut dyn ReferenceBase,
+    ) -> Result<(), EngineError> {
+        match line {
+            GvcfLine::Record(record) => self.apply(*record, reference),
+            GvcfLine::Block(ref block) if self.drops(Some(block.gq)) => Ok(()),
+            GvcfLine::Block(_) => self.writer.add(line, reference),
+        }
     }
 
     /// `apply(variant, ...)`.
@@ -344,12 +423,8 @@ impl Reblocker {
                     return Ok(());
                 }
             }
-            let genotype = original.genotypes[0].clone();
-            if self.arguments.drop_low_quals
-                && genotype
-                    .gq
-                    .is_none_or(|gq| f64::from(gq) < self.arguments.rgq_threshold || gq == 0)
-            {
+            let genotype = &original.genotypes[0];
+            if self.drops(genotype.gq) {
                 return Ok(());
             }
             if genotype.pl.is_none() {
@@ -386,17 +461,17 @@ impl Reblocker {
             return self.add(original, reference);
         }
 
-        let mut result = original.clone();
+        let mut result = Cow::Borrowed(&original);
         if self.arguments.drop_low_quals
             && attribute_int(&original, "DP", 0)? > 0
             && !self.is_monomorphic_call_with_alts(&original)
         {
-            let Some(regenotyped) = self.genotyping.calculate_genotypes(&original)? else {
+            let Some(mut regenotyped) = self.genotyping.calculate_genotypes(&original)? else {
                 return Ok(());
             };
-            let attributes = self.subset_annotations_if_necessary(&original, &regenotyped)?;
-            result = regenotyped;
-            result.attributes = attributes;
+            regenotyped.attributes =
+                self.subset_annotations_if_necessary(&original, &regenotyped)?;
+            result = Cow::Owned(regenotyped);
         }
 
         if self.should_be_reblocked(&result)? {
@@ -547,7 +622,7 @@ impl Reblocker {
             }
         }
         if attribute(low_quality, "DP").is_some() {
-            let depth = attribute_int(low_quality, "DP", 0)? as i32;
+            let depth = attribute_int(low_quality, "DP", 0)?;
             built.dp = Some(depth);
             put_extended(
                 &mut built,
@@ -696,7 +771,7 @@ impl Reblocker {
                 })
                 .collect();
             let depth = if attribute(variant, "DP").is_some() {
-                attribute_int(variant, "DP", 0)? as i32
+                attribute_int(variant, "DP", 0)?
             } else {
                 genotype.dp.unwrap_or(0)
             };
@@ -897,7 +972,7 @@ impl Reblocker {
             depth = match destination.iter().find(|(key, _)| key == "DP") {
                 Some((_, value)) => {
                     let text = value_to_string(value);
-                    text.trim().parse().map_err(|_| EngineError::Runtime {
+                    text.parse().map_err(|_| EngineError::Runtime {
                         class: "java.lang.NumberFormatException".to_string(),
                         message: format!("For input string: \"{text}\""),
                     })?
@@ -1041,7 +1116,7 @@ fn update_mq_annotations(
         put(
             destination,
             MAPPING_QUALITY_DEPTH_DEPRECATED,
-            Value::Int(depth),
+            Value::Int(i64::from(depth)),
         );
     }
     Ok(())
@@ -1080,7 +1155,10 @@ pub fn copy_info_annotations(
             let Some(value) = attribute(source, raw_key) else {
                 continue;
             };
-            if needs_subsetting && raw_key.starts_with("AS_") {
+            // `isAlleleSpecificGatkKey`: an `AS_` key, or one declared per alternate allele.
+            if needs_subsetting
+                && (raw_key.starts_with("AS_") || matches!(*raw_key, "HAPCOMP" | "HAPDOM"))
+            {
                 let values = allele_list(value, if reducible { '|' } else { ',' });
                 let mut subset = if reducible {
                     remap_list(&values, relevant, 0, "")
@@ -1109,6 +1187,7 @@ pub fn copy_info_annotations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gvcf_blocks::RefBlock;
 
     #[test]
     fn a_reducible_list_is_remapped_with_the_reference_and_a_reduced_one_without() {
@@ -1116,6 +1195,211 @@ mod tests {
         assert_eq!(remap_list(&values, &[0, 2, 3], 0, ""), vec!["", "b", "c"]);
         let alts: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
         assert_eq!(remap_list(&alts, &[0, 2, 3], 1, ""), vec!["b", "c"]);
+    }
+
+    /// As the reference's own test of `-A AssemblyComplexity` writes them: the counts follow the
+    /// alternates kept, `<NON_REF>`'s is zeroed, and HEC, which is not per allele, stays whole.
+    #[test]
+    fn the_counts_of_assembly_complexity_follow_the_alleles_kept() {
+        let entry =
+            gatk_annotation::catalogue::entry("AssemblyComplexity").expect("the annotation");
+        let source = htsjdk_vcf::reader::read_vcf(
+            "##fileformat=VCFv4.2\n##contig=<ID=1,length=1000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             1\t10\t.\tA\tC,G,<NON_REF>\t.\t.\tHAPCOMP=9,1,3;HAPDOM=0.015,0.500,0.00;HEC=2,1,0\n",
+        )
+        .expect("the VCF")
+        .records
+        .remove(0);
+        let mut copied = Vec::new();
+        copy_info_annotations(&[entry], &mut copied, &source, true, &[0, 2, 3]);
+        let text = |key: &str| {
+            let (_, value) = copied.iter().find(|(name, _)| name == key).expect("a key");
+            allele_list(value, ',').join(",")
+        };
+        assert_eq!(text("HAPCOMP"), "1,0");
+        assert_eq!(text("HAPDOM"), "0.500,0");
+        assert_eq!(text("HEC"), "2,1,0");
+    }
+
+    fn walker(drop_low_quals: bool, rgq_threshold: f64) -> Reblocker {
+        use crate::genotyping_engine::Configuration;
+        use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
+        let options = crate::gvcf_blocks::ReblockingOptions {
+            drop_low_quals,
+            allow_missing_hom_ref_data: false,
+            rgq_threshold,
+        };
+        Reblocker::new(
+            Arguments {
+                drop_low_quals,
+                rgq_threshold,
+                tree_score_threshold: 0.0,
+                annotations_to_keep: Vec::new(),
+                format_annotations_to_remove: Vec::new(),
+                do_qual_approx: false,
+                allow_missing_hom_ref_data: false,
+                keep_all_alts: false,
+                keep_filters: false,
+                add_filters_to_format_field: false,
+            },
+            GenotypingEngine::new(
+                Configuration {
+                    standard_confidence_for_calling: 30.0,
+                    max_alternate_alleles: 6,
+                    sample_ploidy: 2,
+                    annotate_number_of_alleles_discovered: false,
+                    emit_all_active_sites: false,
+                    allele_specific: false,
+                    emit_all_confident_sites: false,
+                    annotate_all_sites_with_pls: false,
+                    force_keep_all_alleles: false,
+                    force_keep_non_ref: false,
+                    assignment_method: SubsetMethod::UsePlsToAssign,
+                },
+                AlleleFrequencyCalculator::make_calculator(&Priors {
+                    snp_heterozygosity: 0.001,
+                    indel_heterozygosity: 0.000125,
+                    heterozygosity_standard_deviation: 0.01,
+                    sample_ploidy: 2,
+                }),
+            ),
+            &[],
+            Vec::new(),
+            ReblockingWriter::new(vec![(0, 40), (40, 100)], false, options, "s"),
+        )
+    }
+
+    /// The line of a block, as it is read.
+    fn block(contig: &str, (start, stop): (i64, i64), gq: i32) -> GvcfLine {
+        let line = format!(
+            "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={stop}\tGT:DP:GQ:MIN_DP:PL\t\
+             0/0:9:{gq}:8:0,{gq},400"
+        );
+        GvcfLine::Block(RefBlock::of_line(&line, &mut "".into()).expect(&line))
+    }
+
+    /// A block's line goes where its record does: dropped for its GQ, covered by the variant before
+    /// it, cut at that variant's end or by the one after it, or merged with the blocks beside it.
+    #[test]
+    fn a_blocks_line_is_reblocked_as_its_record_is() {
+        struct Bases;
+        impl ReferenceBase for Bases {
+            fn base(&mut self, _: &str, position: i64) -> u8 {
+                b"ACGT"[position as usize % 4]
+            }
+        }
+        let blocks = [
+            ((1, 9), 50),
+            ((10, 19), 60),
+            ((21, 22), 60),
+            ((23, 30), 7),
+            ((31, 45), 30),
+            ((46, 60), 70),
+        ];
+        let mut lines = blocks.map(|(span, gq)| (span.0, Some((span, gq)))).to_vec();
+        lines.extend([(20, None), (40, None)]);
+        lines.sort_by_key(|(start, _)| *start);
+        let whole = [(1, 19), (20, 24), (25, 39), (40, 44), (45, 45), (46, 60)];
+        let without_7 = [(1, 19), (20, 24), (31, 39), (40, 44), (45, 45), (46, 60)];
+        let without_30 = [(1, 19), (20, 24), (40, 44), (46, 60)];
+        for (drop_low_quals, rgq_threshold, expected) in [
+            (false, 0.0, &whole[..]),
+            (true, 0.0, &whole),
+            (true, 10.0, &without_7),
+            (true, 40.0, &without_30),
+        ] {
+            let mut of_records = walker(drop_low_quals, rgq_threshold);
+            let mut of_lines = of_records.clone();
+            for (start, block_of) in &lines {
+                let text = match block_of {
+                    Some(((start, stop), gq)) => format!(
+                        "{start}\t.\tA\t<NON_REF>\t.\t.\tEND={stop}\tGT:DP:GQ:MIN_DP:PL\t\
+                         0/0:9:{gq}:8:0,{gq},400"
+                    ),
+                    // A deletion of four bases.
+                    None => format!(
+                        "{start}\t.\tACGTA\tA,<NON_REF>\t500\t.\t.\tGT:AD:DP:GQ:PL\t\
+                         0/1:9,9,0:18:99:500,0,500,520,520,900"
+                    ),
+                };
+                let vcf = htsjdk_vcf::reader::read_vcf(&format!(
+                    "##fileformat=VCFv4.2\n##contig=<ID=1,length=1000>\n\
+                     #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts\n1\t{text}\n"
+                ));
+                let record = vcf.expect(&text).records.remove(0);
+                let line = match block_of {
+                    Some((span, gq)) => block("1", *span, *gq),
+                    None => record.clone().into(),
+                };
+                // What keeps a variant's `*` or not.
+                let [held, held_as_line] = [&of_records, &of_lines]
+                    .map(|walker| walker.writer.site_overlaps_buffer(&record));
+                assert_eq!(held_as_line, held, "{text}");
+                of_records.apply(record, &mut Bases).expect(&text);
+                of_lines.apply_line(line, &mut Bases).expect(&text);
+            }
+            let [of_records, of_lines] = [of_records, of_lines].map(|mut walker| {
+                walker.writer.close().expect("the end");
+                walker.writer.drain()
+            });
+            assert_eq!(of_lines, of_records);
+            let spans: Vec<_> = of_lines.iter().map(|vc| (vc.start, vc.stop)).collect();
+            assert_eq!(spans, expected);
+        }
+    }
+
+    #[test]
+    fn a_long_gvcf_is_cut_where_a_walker_can_begin() {
+        // No block of these has a GQ that is dropped.
+        let walker = walker(true, 10.0);
+        let record = |contig: &str, (start, stop): (i64, i64), qual: Option<f64>| {
+            let base = Allele::create(b"A", true).unwrap();
+            let mut alleles = vec![base.clone(), non_ref()];
+            if qual.is_some() {
+                alleles.insert(1, Allele::create(b"C", false).unwrap());
+            }
+            let mut genotype = Genotype::new("s", vec![base.clone(), base]);
+            genotype.gq = Some(30);
+            let mut record = VariantContext::new(contig, start, alleles);
+            record.stop = stop;
+            record.log10_p_error = qual.map_or(NO_LOG10_PERROR, |qual| qual / -10.0);
+            record.genotypes = GenotypesContext::new(vec![genotype]);
+            record
+        };
+        let mut cuts = Cuts::new(&walker);
+        let mut take = |contig: &str, span: (i64, i64), qual: Option<f64>| {
+            // Every other block is a line's.
+            let next = match qual {
+                None if span.0 % 2 == 1 => block(contig, span, 30),
+                _ => record(contig, span, qual).into(),
+            };
+            cuts.take(next).map(|piece| piece.len())
+        };
+        let blocks = |from: i64, count: i64| (from..from + count).map(|at| (at, at));
+        // Too few records before it, then enough of them.
+        assert_eq!(take("chr1", (1, 1), Some(500.0)), None);
+        assert!(blocks(3, 1_100).all(|span| take("chr1", span, None).is_none()));
+        assert_eq!(take("chr1", (1_103, 1_110), Some(500.0)), Some(1_101));
+        // Weak, inside a deletion, against its end, past it.
+        assert!(blocks(1_111, 1_100).all(|span| take("chr1", span, None).is_none()));
+        assert_eq!(take("chr1", (2_211, 2_211), Some(50.0)), None);
+        assert_eq!(take("chr1", (2_220, 2_230), Some(90.0)), None);
+        assert_eq!(take("chr1", (2_225, 2_225), Some(500.0)), None);
+        assert_eq!(take("chr1", (2_231, 2_231), Some(500.0)), None);
+        assert_eq!(take("chr1", (2_233, 2_233), Some(500.0)), Some(1_105));
+        // The first record of a contig, then one after a block; at last a block, however long
+        // it has been.
+        assert!(blocks(2_234, 1_100).all(|span| take("chr1", span, None).is_none()));
+        assert_eq!(take("chr2", (1, 1), Some(500.0)), None);
+        assert_eq!(take("chr2", (3, 3), None), None);
+        assert_eq!(take("chr2", (4, 4), Some(500.0)), Some(1_103));
+        assert!(blocks(5, 16_383).all(|span| take("chr2", span, None).is_none()));
+        assert_eq!(take("chr2", (20_000, 20_009), Some(50.0)), None);
+        assert_eq!(take("chr2", (20_005, 20_005), Some(500.0)), None);
+        assert_eq!(take("chr2", (20_011, 20_011), None), Some(16_386));
+        assert_eq!(cuts.rest().map(|piece| piece.len()), Some(1));
+        assert!(cuts.rest().is_none());
     }
 
     #[test]

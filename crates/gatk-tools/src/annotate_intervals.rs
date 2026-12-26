@@ -145,25 +145,14 @@ impl AnnotateError {
 
 /// `checkForOverlaps`: the track's own features merged with `OVERLAPPING_ONLY` and counted.
 ///
-/// Two features that TOUCH survive the merge as two, and two that overlap become one. The check is
-/// a count comparison rather than a scan, and it ITERATES the track, which is why it fires on a
-/// file the query path could not have opened.
+/// The merge goes through the features in the file's order, each beside the one before: two that
+/// TOUCH survive it as two. The check ITERATES the track, which is why it fires on a file the query
+/// path could not have opened.
 pub fn track_has_overlaps(features: &[BedFeature]) -> bool {
-    let mut merged = 0;
-    let mut previous: Option<(&str, i32, i32)> = None;
-    for feature in features {
-        match previous {
-            Some((contig, _, end)) if contig == feature.contig && feature.start < end => {
-                // Overlapping: the merge absorbs it, so the count does not grow.
-                previous = Some((&feature.contig, feature.start, end.max(feature.end)));
-            }
-            _ => {
-                merged += 1;
-                previous = Some((&feature.contig, feature.start, feature.end));
-            }
-        }
-    }
-    merged != features.len()
+    features.windows(2).any(|pair| {
+        let (one, next) = (&pair[0], &pair[1]);
+        one.contig == next.contig && next.start < one.end && one.start < next.end
+    })
 }
 
 /// The header of the output table, which is the columns the annotators that ran produced.

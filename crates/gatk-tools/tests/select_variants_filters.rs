@@ -13,11 +13,13 @@
 use gatk_corpus as corpus;
 use gatk_engine::subset_alleles::Genotype;
 use gatk_engine::variant_context_utils::{Allele, Variant};
+use gatk_tools::jexl_match::Names;
 use gatk_tools::select_variants::{
-    create_sample_name_inclusion_list, genotype_jexl_context, keeps_after_subset,
-    keeps_before_subset, subset_record, AlleleRestriction, FilterArguments, FilterRecord, Record,
-    SampleArguments, SelectError, SubsetArguments, VariantType,
+    create_sample_name_inclusion_list, keeps_after_subset, keeps_before_subset, subset_record,
+    AlleleRestriction, FilterArguments, Record, SampleArguments, SelectError, SubsetArguments,
+    VariantType,
 };
+use htsjdk_vcf::variant::VariantContext;
 use std::collections::HashMap;
 
 fn golden() -> String {
@@ -58,7 +60,7 @@ fn unescape(text: &str) -> String {
 }
 
 /// The input file the dump labelled `label`, as the two views the port takes of it.
-fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) {
+fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, VariantContext)>) {
     let whole = unescape(
         rows(text, "input")
             .into_iter()
@@ -74,20 +76,8 @@ fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) 
         .map(|name| name.to_string())
         .collect();
 
-    // The header decides which INFO fields decode to a LIST rather than a scalar, and that is what
-    // makes an expression over one of them a refusal: `Number=A` is one value per alternate.
-    let per_allele: Vec<String> = whole
-        .lines()
-        .filter(|line| line.starts_with("##INFO=<") && line.contains("Number=A,"))
-        .filter_map(|line| {
-            line.split_once("ID=")
-                .and_then(|(_, rest)| rest.split(',').next())
-                .map(|id| id.to_string())
-        })
-        .collect();
-
-    // The genotype contexts come from the port's own reader and map, because what htsjdk-rs makes
-    // of a genotype `FT=PASS` is part of what the expressions over FT read.
+    // The expressions read the port's own reader's records, because what htsjdk-rs makes of a
+    // genotype `FT=PASS` is part of what the expressions over FT read.
     let parsed = htsjdk_vcf::reader::read_vcf(&whole).expect("the input reads");
     let records = whole
         .lines()
@@ -102,7 +92,6 @@ fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) 
             // A sites-only file has no FORMAT column.
             let keys: Vec<&str> = field.get(8).map_or(Vec::new(), |f| f.split(':').collect());
             let mut genotypes = Vec::new();
-            let genotype_fields = vc.genotypes.iter().map(genotype_jexl_context).collect();
             for index in 0..samples.len() {
                 let values: Vec<&str> = field[9 + index].split(':').collect();
                 let by_key: HashMap<String, String> = keys
@@ -131,25 +120,11 @@ fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) 
                 });
             }
             let mut attributes = Vec::new();
-            let mut info = HashMap::new();
             for entry in field[7].split(';') {
                 if let Some((key, value)) = entry.split_once('=') {
                     attributes.push((key.to_string(), value.to_string()));
-                    // A per-allele field is an ArrayList once decoded, and an expression sees its
-                    // `toString`: `[2]`, or `[1, 1]` for two alternates. Nothing numeric compares
-                    // against that, which is the refusal the golden holds.
-                    let rendered = if per_allele.iter().any(|id| id == key) {
-                        format!("[{}]", value.split(',').collect::<Vec<_>>().join(", "))
-                    } else {
-                        value.to_string()
-                    };
-                    info.insert(key.to_string(), gatk_engine::jexl::Value::Str(rendered));
                 }
             }
-            let filters = match field[6] {
-                "." | "PASS" => Vec::new(),
-                names => names.split(';').map(|name| name.to_string()).collect(),
-            };
             (
                 Record {
                     variant: Variant {
@@ -163,12 +138,7 @@ fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) 
                     },
                     samples: samples.clone(),
                 },
-                FilterRecord {
-                    id: field[2].to_string(),
-                    filters,
-                    info,
-                    genotype_fields,
-                },
+                vc.clone(),
             )
         })
         .collect();
@@ -411,7 +381,7 @@ fn refusal(text: &str, run: &str) -> Option<String> {
 
 /// Both stages, as `apply` runs them, for one run.
 fn survivors(
-    records: &[(Record, FilterRecord)],
+    records: &[(Record, VariantContext)],
     header_samples: &[String],
     run: &str,
 ) -> Result<Vec<String>, SelectError> {
@@ -419,13 +389,14 @@ fn survivors(
     let selection =
         create_sample_name_inclusion_list(header_samples, &sample_arguments).expect("a selection");
     let mut written = Vec::new();
-    for (record, filter_record) in records {
-        if !keeps_before_subset(record, filter_record, &filter_arguments, &selection)? {
+    for (record, vc) in records {
+        let names = Names::new(vc, None);
+        if !keeps_before_subset(record, &names, &filter_arguments, &selection)? {
             continue;
         }
         let subset =
             subset_record(record, &selection, &SubsetArguments::default()).expect("a subset");
-        if !keeps_after_subset(&subset, filter_record, &filter_arguments)? {
+        if !keeps_after_subset(&subset, &names, &filter_arguments)? {
             continue;
         }
         written.push(record.variant.start.to_string());

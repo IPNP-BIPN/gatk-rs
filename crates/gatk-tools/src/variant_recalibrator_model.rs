@@ -36,6 +36,7 @@
     clippy::assign_op_pattern
 )]
 
+use gatk_engine::idle::{part, spread};
 use gatk_engine::java_random::JavaRandom;
 
 /// `VariantRecalibratorEngine.MIN_ACCEPTABLE_LOD_SCORE`.
@@ -607,27 +608,8 @@ impl TrainingSet {
     }
 }
 
-/// `Double.valueOf(String)` for the forms a VCF or a tag writes: surrounding blanks are trimmed,
-/// and a trailing `d` or `f` is Java's own suffix.
-pub fn java_parse_double(text: &str) -> Option<f64> {
-    let trimmed = text.trim_matches(|c: char| c <= ' ');
-    let body = trimmed
-        .strip_suffix(['d', 'D', 'f', 'F'])
-        .unwrap_or(trimmed);
-    match body {
-        "NaN" | "+NaN" | "-NaN" => return Some(f64::NAN),
-        "Infinity" | "+Infinity" => return Some(f64::INFINITY),
-        "-Infinity" => return Some(f64::NEG_INFINITY),
-        _ => {}
-    }
-    if body.is_empty()
-        || body.contains(|c: char| c.is_ascii_alphabetic() && c != 'e' && c != 'E')
-        || body.eq_ignore_ascii_case("inf")
-    {
-        return None;
-    }
-    body.parse::<f64>().ok()
-}
+/// `Double.valueOf(String)`.
+pub use htsjdk_vcf::genotype_likelihoods::parse_java_double as java_parse_double;
 
 /// What `decodeAnnotation` reads off a record for one key.
 pub enum AttributeValue<'a> {
@@ -674,10 +656,15 @@ pub fn decode_annotation(
         let index = allele_index.unwrap_or(0);
         match list.get(index) {
             Some(text) => parse(text),
+            // `emptyList()`, `singletonList(value)` and an `ArrayList` each word it their way.
             None => {
                 return Err(ModelError::new(
                     "java.lang.IndexOutOfBoundsException",
-                    format!("Index {index} out of bounds for length {}", list.len()),
+                    match list.len() {
+                        0 => format!("Index: {index}"),
+                        1 => format!("Index: {index}, Size: 1"),
+                        length => format!("Index {index} out of bounds for length {length}"),
+                    },
                 ))
             }
         }
@@ -982,7 +969,6 @@ pub struct Gaussian {
     /// order the kernel reads it in.
     inverse_columns: Vec<f64>,
     p_var: Vec<f64>,
-    p_var_index: usize,
 }
 
 impl Gaussian {
@@ -999,7 +985,6 @@ impl Gaussian {
             cached_sigma_inverse: None,
             inverse_columns: Vec::new(),
             p_var: vec![0.0; num_variants],
-            p_var_index: 0,
         }
     }
 
@@ -1222,7 +1207,6 @@ impl Gaussian {
 
     fn reset_p_var(&mut self) {
         self.p_var.iter_mut().for_each(|x| *x = 0.0);
-        self.p_var_index = 0;
     }
 }
 
@@ -1307,11 +1291,9 @@ impl Mixture {
         iterations: i32,
         random: &mut JavaRandom,
     ) -> Result<(), ModelError> {
-        let mut assignment: Vec<Option<usize>> = vec![None; data.len()];
-        let mut t = 0;
-        while t < iterations {
-            t += 1;
-            for (index, datum) in data.iter().enumerate() {
+        let size = self.part(data.len());
+        for _ in 0..iterations {
+            let nearest = |datum: &&Datum| {
                 let mut min_distance = f64::MAX;
                 let mut min_gaussian = None;
                 for (g, gaussian) in self.gaussians.iter().enumerate() {
@@ -1321,41 +1303,48 @@ impl Mixture {
                         min_gaussian = Some(g);
                     }
                 }
-                assignment[index] = min_gaussian;
+                min_gaussian
+            };
+            let assignment = spread(data.chunks(size), |part| {
+                part.iter().map(nearest).collect::<Vec<Option<usize>>>()
+            })
+            .concat();
+            if assignment.contains(&None) {
+                return Err(ModelError::new(
+                    NULL_POINTER,
+                    "Cannot invoke \"org.broadinstitute.hellbender.tools.walkers.vqsr.\
+                     MultivariateGaussian.equals(Object)\" because \"datum.assignment\" \
+                     is null",
+                ));
             }
-            for g in 0..self.gaussians.len() {
-                let gaussian = &mut self.gaussians[g];
+            let assigned = spread(self.gaussians.iter_mut().enumerate(), |(g, gaussian)| {
                 gaussian.mu.iter_mut().for_each(|x| *x = 0.0);
                 let mut assigned = 0i32;
-                for (index, datum) in data.iter().enumerate() {
-                    match assignment[index] {
-                        None => {
-                            return Err(ModelError::new(
-                                NULL_POINTER,
-                                "Cannot invoke \"org.broadinstitute.hellbender.tools.walkers.vqsr.\
-                                 MultivariateGaussian.equals(Object)\" because \"datum.assignment\" \
-                                 is null",
-                            ))
+                for (datum, owner) in data.iter().zip(&assignment) {
+                    if *owner == Some(g) {
+                        assigned += 1;
+                        for j in 0..gaussian.mu.len() {
+                            gaussian.mu[j] += 1.0 * datum.annotations[j];
                         }
-                        Some(owner) if owner == g => {
-                            assigned += 1;
-                            for j in 0..gaussian.mu.len() {
-                                gaussian.mu[j] += 1.0 * datum.annotations[j];
-                            }
-                        }
-                        Some(_) => {}
                     }
                 }
-                if assigned != 0 {
-                    for x in &mut gaussian.mu {
-                        *x /= assigned as f64;
-                    }
-                } else {
+                for x in &mut gaussian.mu {
+                    *x /= assigned as f64;
+                }
+                assigned
+            });
+            for (gaussian, assigned) in self.gaussians.iter_mut().zip(assigned) {
+                if assigned == 0 {
                     gaussian.initialize_random_mu(random);
                 }
             }
         }
         Ok(())
+    }
+
+    /// How many of `count` data make a part of the work of scoring them, for [`spread`].
+    fn part(&self, count: usize) -> usize {
+        part(count, count * self.gaussians.len(), 1 << 16)
     }
 
     fn sum_hyper_lambda(&self) -> f64 {
@@ -1367,34 +1356,42 @@ impl Mixture {
             let sum_lambda = self.sum_hyper_lambda();
             self.gaussians[g].precompute_denominator_for_variational_bayes(sum_lambda)?;
         }
-        let mut log10s = vec![0.0; self.gaussians.len()];
-        let mut normalized = vec![0.0; self.gaussians.len()];
-        for datum in data {
-            for (slot, gaussian) in log10s.iter_mut().zip(&self.gaussians) {
-                *slot = gaussian.evaluate_datum_log10(&datum.annotations);
+        let size = self.part(data.len());
+        let taken = |gaussian: &mut Gaussian| std::mem::take(&mut gaussian.p_var);
+        let mut p_vars: Vec<Vec<f64>> = self.gaussians.iter_mut().map(taken).collect();
+        let mut columns: Vec<_> = p_vars.iter_mut().map(|p| p.chunks_mut(size)).collect();
+        let parts = data.chunks(size).map(|data| {
+            let columns: Vec<_> = columns.iter_mut().filter_map(Iterator::next).collect();
+            (data, columns)
+        });
+        let parts: Vec<_> = parts.collect();
+        spread(parts.into_iter(), |(data, mut columns)| {
+            let mut log10s = vec![0.0; self.gaussians.len()];
+            let mut normalized = vec![0.0; self.gaussians.len()];
+            for (index, datum) in data.iter().enumerate() {
+                for (slot, gaussian) in log10s.iter_mut().zip(&self.gaussians) {
+                    *slot = gaussian.evaluate_datum_log10(&datum.annotations);
+                }
+                normalize_to_linear_into(&log10s, &mut normalized);
+                for (column, &p) in columns.iter_mut().zip(normalized.iter()) {
+                    column[index] = p;
+                }
             }
-            normalize_to_linear_into(&log10s, &mut normalized);
-            for (gaussian, &p) in self.gaussians.iter_mut().zip(normalized.iter()) {
-                let index = gaussian.p_var_index;
-                gaussian.p_var[index] = p;
-                gaussian.p_var_index += 1;
-            }
+        });
+        for (gaussian, p_var) in self.gaussians.iter_mut().zip(p_vars) {
+            gaussian.p_var = p_var;
         }
         Ok(())
     }
 
     fn maximization_step(&mut self, data: &[&Datum]) {
         let (mu, sigma) = (self.empirical_mu.clone(), self.empirical_sigma.clone());
-        for gaussian in &mut self.gaussians {
-            gaussian.maximize(
-                data,
-                &mu,
-                &sigma,
-                self.shrinkage,
-                self.dirichlet,
-                self.prior_counts,
-            );
-        }
+        let (shrinkage, dirichlet) = (self.shrinkage, self.dirichlet);
+        let prior_counts = self.prior_counts;
+        // Each sums over the data in their order, whoever computes it.
+        spread(self.gaussians.iter_mut(), |gaussian| {
+            gaussian.maximize(data, &mu, &sigma, shrinkage, dirichlet, prior_counts);
+        });
     }
 
     /// `normalizePMixtureLog10`: the mixture weights renormalised, and how far they moved.
@@ -1416,9 +1413,9 @@ impl Mixture {
     }
 
     fn evaluate_final_parameters(&mut self, data: &[&Datum]) {
-        for gaussian in &mut self.gaussians {
+        spread(self.gaussians.iter_mut(), |gaussian| {
             gaussian.evaluate_final_parameters(data);
-        }
+        });
         self.normalize_p_mixture_log10();
     }
 
@@ -1436,15 +1433,23 @@ impl Mixture {
         datum: &mut Datum,
         random: &mut JavaRandom,
     ) -> Result<f64, ModelError> {
+        match self.evaluate_whole_datum(datum) {
+            Some(score) => score,
+            None => self.evaluate_datum_marginalized(datum, random),
+        }
+    }
+
+    /// `evaluateDatum` of a datum with no dimension missing; `None` for another.
+    fn evaluate_whole_datum(&self, datum: &Datum) -> Option<Result<f64, ModelError>> {
         if datum.is_null.iter().any(|null| *null) {
-            return self.evaluate_datum_marginalized(datum, random);
+            return None;
         }
         let mut scratch = Scratch::new(self.gaussians.len());
         let values = scratch.get();
         for (value, g) in values.iter_mut().zip(&self.gaussians) {
             *value = g.p_mixture_log10 + g.evaluate_datum_log10(&datum.annotations);
         }
-        nan_tolerant_log10_sum_log10(values)
+        Some(nan_tolerant_log10_sum_log10(values))
     }
 
     /// `evaluateDatumMarginalized`: twenty draws per missing dimension, WRITTEN INTO the datum, and
@@ -1564,8 +1569,17 @@ pub fn evaluate_data(
             &all
         }
     };
-    for &i in indices {
-        let lod = model.evaluate_datum(&mut data[i], random)?;
+    // A datum with nothing missing draws nothing, so it is scored before its turn; one that is
+    // refused is met again in it.
+    let ahead = spread(indices.chunks(model.part(indices.len())), |part| {
+        let score = |&i: &usize| model.evaluate_whole_datum(&data[i])?.ok();
+        part.iter().map(score).collect::<Vec<Option<f64>>>()
+    });
+    for (&i, ahead) in indices.iter().zip(ahead.into_iter().flatten()) {
+        let lod = match ahead {
+            Some(lod) => lod,
+            None => model.evaluate_datum(&mut data[i], random)?,
+        };
         if lod.is_nan() {
             model.failed_to_converge = true;
             return Ok(());
@@ -1591,8 +1605,8 @@ pub fn worst_performing_annotation(
     good: &Mixture,
     bad: &Mixture,
 ) -> Result<(), ModelError> {
-    for &index in indices {
-        let datum = &mut data[index];
+    let worst_of = |&index: &usize| {
+        let datum = &data[index];
         let mut worst = -1i32;
         let mut min_prob = f64::MAX;
         let mut worst_value = -1.0;
@@ -1608,8 +1622,15 @@ pub fn worst_performing_annotation(
                 }
             }
         }
-        datum.worst_annotation = worst;
-        datum.worst_value = worst_value;
+        Ok((worst, worst_value))
+    };
+    let found = spread(indices.chunks(good.part(indices.len())), |part| {
+        part.iter().map(worst_of).collect::<Result<Vec<_>, _>>()
+    });
+    let found = found.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+    for (&index, (worst, worst_value)) in indices.iter().zip(found) {
+        data[index].worst_annotation = worst;
+        data[index].worst_value = worst_value;
     }
     Ok(())
 }
@@ -1877,6 +1898,44 @@ mod tests {
         let values = [1.0, 1e-16, 1e-16, 1e-16, 1e-16];
         assert!(stream_sum(values) > 1.0);
         assert_eq!(values.iter().sum::<f64>(), 1.0);
+    }
+
+    #[test]
+    fn a_model_is_the_same_whatever_the_threads() {
+        let arguments = ModelArguments {
+            use_as_annotations: false,
+            max_gaussians: 4,
+            max_negative_gaussians: 2,
+            max_iterations: 3,
+            k_means_iterations: 2,
+            std_threshold: 10.0,
+            shrinkage: 1.0,
+            dirichlet: 0.001,
+            prior_counts: 20.0,
+            max_training: 1 << 20,
+            min_bad_variants: 10,
+            bad_lod_cutoff: -5.0,
+            mq_cap: 0,
+            mq_jitter: 0.05,
+        };
+        // More than two parts of the scores, some of which draw.
+        let mut random = JavaRandom::new(7);
+        let datum = |index: usize| {
+            let annotations = (0..3).map(|_| random.next_gaussian()).collect();
+            Datum::new(annotations, vec![false, index.is_multiple_of(1000), false])
+        };
+        let data: Vec<Datum> = (0..40_000).map(datum).collect();
+        let run = || {
+            let (mut data, mut random) = (data.clone(), JavaRandom::new(1));
+            let training: Vec<&Datum> = data.iter().collect();
+            let mut model = generate_model(&training, 4, &arguments, &mut random).unwrap();
+            evaluate_data(&mut data, None, &mut model, false, &mut random).unwrap();
+            assert!(!model.failed_to_converge && data.iter().all(|datum| datum.lod.is_finite()));
+            (model, data, random.next_double())
+        };
+        let alone = run();
+        let _idle: Vec<gatk_engine::idle::Idle> = (0..3).map(|_| Default::default()).collect();
+        assert!(run() == alone);
     }
 
     #[test]

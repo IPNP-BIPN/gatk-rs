@@ -13,7 +13,7 @@
 
 use std::io::Read;
 
-use gatk_annotation::info_annotation::{AnnotationValue, InfoFieldAnnotation};
+use gatk_annotation::info_annotation::AnnotationValue;
 use gatk_annotation::strand_bias::{
     calculate_sor, contingency_table, p_value_for_contingency_table, FisherStrand,
     StrandBiasBySample, StrandOddsRatio,
@@ -174,6 +174,32 @@ fn rendered(entries: Vec<(String, AnnotationValue)>) -> String {
         .join(";")
 }
 
+/// `StrandBiasTest.getStrandCounts` over what a file's `SB` may hold.
+#[test]
+fn an_sb_that_is_not_four_counts_ends_the_run() {
+    let table = |field: Value| match StrandOddsRatio.annotate(&site(Some(field)), None) {
+        Ok(values) => rendered(values),
+        Err(error) => format!("{}: {}", error.class(), error.message()),
+    };
+    let text = |text: &str| Value::Str(text.to_string());
+    let sound = table(text("10,10,10,10"));
+    // An empty token is passed over, a fifth count is not looked at.
+    assert_eq!(table(text("10,,10,10,10,x")), sound);
+    assert_eq!(
+        table(text("10,10,10,x")),
+        "java.lang.NumberFormatException: For input string: \"x\""
+    );
+    assert_eq!(
+        table(text("10, 10,10,10")),
+        "java.lang.NumberFormatException: For input string: \" 10\""
+    );
+    assert_eq!(table(text("10,10")), "java.util.NoSuchElementException: ");
+    // A BCF's list is padded with zeros.
+    let list =
+        |counts: &[i64]| Value::List(counts.iter().map(|&count| Value::Int(count)).collect());
+    assert_eq!(table(list(&[10, 10])), table(text("10,10,0,0")));
+}
+
 #[test]
 fn every_annotation_answers_as_the_reference_answers() {
     let text = golden();
@@ -188,10 +214,16 @@ fn every_annotation_answers_as_the_reference_answers() {
         let expected = fields.next().unwrap_or("");
         let (vc, likelihoods) = case(label);
         let ours = match name {
-            "FisherStrand" => rendered(FisherStrand.annotate(None, &vc, likelihoods.as_ref())),
-            "StrandOddsRatio" => {
-                rendered(StrandOddsRatio.annotate(None, &vc, likelihoods.as_ref()))
-            }
+            "FisherStrand" => rendered(
+                FisherStrand
+                    .annotate(&vc, likelihoods.as_ref())
+                    .expect("a table"),
+            ),
+            "StrandOddsRatio" => rendered(
+                StrandOddsRatio
+                    .annotate(&vc, likelihoods.as_ref())
+                    .expect("a table"),
+            ),
             "StrandBiasBySample" => {
                 match StrandBiasBySample.counts(&vc, "s1", likelihoods.as_ref()) {
                     // `ArrayList.toString`, which is what the dump printed.

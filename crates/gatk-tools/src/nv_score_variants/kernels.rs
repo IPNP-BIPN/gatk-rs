@@ -51,6 +51,68 @@ fn rounded_once(product: f64, addend: f64, sum: f64) -> f32 {
     f64::from_bits(if outward { bits + 1 } else { bits - 1 }) as f32
 }
 
+/// Outputs whose [`fused`] sums are taken side by side, and the terms whose weights are laid side by
+/// side for them at a time.
+const LANES: usize = 8;
+const RUN: usize = 32;
+
+/// The weights of a [`RUN`] of terms, those of [`LANES`] outputs side by side.
+type Beside = [[f32; LANES]; RUN];
+
+/// For each of up to [`LANES`] `outputs`, `values` times its weights added to `sums` with [`fused`],
+/// one term after the other. An output's weights are `size` of `weight`, and a value comes with the
+/// place of its own among them. The lanes past the last output are not to be read.
+///
+/// Every lane takes the way through doubles, without asking at each term whether it may. A lane that
+/// met a midpoint, or a sum too small for that way, is summed again from the start.
+#[inline(never)]
+fn chain(
+    start: [f32; LANES],
+    values: &[(u32, f32)],
+    (weight, size): (&[f32], usize),
+    outputs: &[usize],
+    beside: &mut Beside,
+) -> [f32; LANES] {
+    let of = |output: usize| &weight[output * size..][..size];
+    let mut sums = start;
+    let mut doubtful = [0u32; LANES];
+    for values in values.chunks(RUN) {
+        for (lane, output) in outputs.iter().enumerate() {
+            let weights = of(*output);
+            for (beside, (at, _)) in beside.iter_mut().zip(values) {
+                beside[lane] = weights[*at as usize];
+            }
+        }
+        for (weights, (_, value)) in beside.iter().zip(values) {
+            let mut wide = [0f64; LANES];
+            for ((wide, weight), sum) in wide.iter_mut().zip(weights).zip(&sums) {
+                *wide = f64::from(*weight) * f64::from(*value) + f64::from(*sum);
+            }
+            for (sum, wide) in sums.iter_mut().zip(&wide) {
+                *sum = *wide as f32;
+            }
+            for ((sum, wide), doubtful) in sums.iter().zip(&wide).zip(&mut doubtful) {
+                let midpoint = (wide.to_bits() as u32) & 0x1FFF_FFFF == 0x1000_0000;
+                // A whole word of ones, which a comparison of lanes gives as it is.
+                *doubtful |= if midpoint | (sum.abs() <= f32::MIN_POSITIVE) {
+                    !0
+                } else {
+                    0
+                };
+            }
+        }
+    }
+    for (lane, output) in outputs.iter().enumerate() {
+        if doubtful[lane] != 0 {
+            let weights = of(*output);
+            sums[lane] = (values.iter()).fold(start[lane], |sum, (at, value)| {
+                fused(weights[*at as usize], *value, sum)
+            });
+        }
+    }
+    sums
+}
+
 /// The shape of an NCHW tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
@@ -152,84 +214,322 @@ pub fn conv2d_on_host_kernels(src: &[f32], input: Shape, conv: &ConvWeights) -> 
 ///
 /// The blocks are of 8 input channels unless there are fewer than 8 in all, which is oneDNN's flat
 /// first convolution. A partial last block is padded with zeros in both the input and the weights,
-/// which leaves every sum where it was except a negative zero. The threads share out outputs and
-/// not terms, so no accumulator is ever split: this is the same number of threads as the reference
-/// has or not, and the bits do not care.
+/// which leaves every sum where it was except a negative zero. The threads share out images and not
+/// terms, so no accumulator is ever split: this is the same number of threads as the reference has or
+/// not, and the bits do not care.
 pub fn conv2d_on_host(
     src: &[f32],
     input: Shape,
     conv: &ConvWeights,
     threads: usize,
 ) -> (Vec<f32>, Shape) {
+    convolve(src, input, conv, threads, false)
+}
+
+/// [`conv2d`] and then [`relu`], which on the host is far less work than the two.
+pub fn conv2d_relu(
+    src: &[f32],
+    input: Shape,
+    conv: &ConvWeights,
+    threads: usize,
+) -> (Vec<f32>, Shape) {
+    match conv2d_on_device(src, input, conv) {
+        Some(mut dst) => {
+            relu(&mut dst);
+            (dst, output_shape(input, conv))
+        }
+        None => convolve(src, input, conv, threads, true),
+    }
+}
+
+/// The reference's sums, each taken only where that can be seen:
+///
+/// * A term whose value is zero is left out, since adding it moves no sum. Past a `ReLU` that is
+///   half of the terms and more.
+/// * Windows with the same values have the same sums, which are taken for the first of them. The
+///   variants of a batch share reference, and the empty rows of a pileup are all alike.
+/// * Of a `rectified` sum that ends below zero nothing else is seen. A plain sum tells that, one
+///   multiplication and one addition to a term: see [`Sums::ends_below`].
+fn convolve(
+    src: &[f32],
+    input: Shape,
+    conv: &ConvWeights,
+    threads: usize,
+    rectified: bool,
+) -> (Vec<f32>, Shape) {
     let out = output_shape(input, conv);
-    let mut dst = vec![0f32; out.len()];
-    let block = block(conv);
-    let padded = !conv.inputs.is_multiple_of(block);
     let plane = out.height * out.width;
-    let each_channel = |batch_channel: usize, slab: &mut [f32]| {
-        let batch = batch_channel / conv.outputs;
-        let channel = batch_channel % conv.outputs;
-        let image = &src[batch * input.channels * input.height * input.width..];
-        let weights = &conv.weight[channel * conv.inputs * conv.height * conv.width..];
-        for y in 0..out.height {
-            for x in 0..out.width {
-                let mut sum = if conv.bias_last {
-                    0.0
-                } else {
-                    conv.bias[channel]
-                };
-                let mut first = 0;
-                while first < conv.inputs {
-                    let last = (first + block).min(conv.inputs);
-                    for ky in 0..conv.height {
-                        for kx in 0..conv.width {
-                            let at_k = ky * conv.width + kx;
-                            let at_i = (y + ky) * input.width + x + kx;
-                            let span = input.height * input.width;
-                            let span_w = conv.height * conv.width;
-                            for c in first..last {
-                                sum =
-                                    fused(image[c * span + at_i], weights[c * span_w + at_k], sum);
-                            }
-                        }
-                    }
-                    first = last;
-                }
-                if padded {
-                    sum += 0.0;
-                }
-                if conv.bias_last {
-                    sum += conv.bias[channel];
-                }
-                slab[y * out.width + x] = sum;
+    let mut dst = vec![0f32; out.len()];
+    let sums = Sums::of(input, conv, rectified);
+    let first = first_alike(src, input, conv);
+    let images = src.chunks(input.channels * input.height * input.width);
+    let slabs: Vec<_> = images.zip(dst.chunks_mut(conv.outputs * plane)).collect();
+    run_over(slabs, threads, &|image, (src, planes)| {
+        let windows: Vec<usize> = (0..plane)
+            .filter(|at| first[image * plane + at] == image * plane + at)
+            .collect();
+        sums.of_windows(src, input, &windows, planes);
+    });
+    let place = |at: usize| at / plane * conv.outputs * plane + at % plane;
+    for (at, first) in first.into_iter().enumerate() {
+        if first != at {
+            let (from, to) = (place(first), place(at));
+            for output in (0..conv.outputs * plane).step_by(plane) {
+                dst[to + output] = dst[from + output];
             }
         }
-    };
-    let chunks: Vec<&mut [f32]> = dst.chunks_mut(plane).collect();
-    run_over(chunks, threads, &each_channel);
+    }
     (dst, out)
 }
 
-/// Hand each piece to a thread, in order within a thread and without any sharing between them.
+/// For each window of the batch, the first one that holds the same values.
+fn first_alike(src: &[f32], input: Shape, conv: &ConvWeights) -> Vec<usize> {
+    // The places of the input first, by the values of their channels, and then the windows, by the
+    // places under them.
+    let span = input.height * input.width;
+    let mut hashes = vec![0; input.batch * span];
+    let images = src.chunks(input.channels * span);
+    for (image, hashes) in images.zip(hashes.chunks_mut(span)) {
+        for values in image.chunks(span) {
+            for (hash, value) in hashes.iter_mut().zip(values) {
+                *hash = mixed(*hash, value.to_bits() as usize);
+            }
+        }
+    }
+    let value = |at: usize, c: usize| src[(at / span * input.channels + c) * span + at % span];
+    let places = first_equal(&hashes, |a, b| {
+        (0..input.channels).all(|c| value(a, c).to_bits() == value(b, c).to_bits())
+    });
+    let out = output_shape(input, conv);
+    let plane = out.height * out.width;
+    let under = |at: usize| {
+        let (y, x) = (at % plane / out.width, at % out.width);
+        let corner = at / plane * span + y * input.width + x;
+        let rows = (0..conv.height).map(move |ky| corner + ky * input.width);
+        rows.flat_map(|row| &places[row..row + conv.width])
+    };
+    let hashes: Vec<u64> = (0..input.batch * plane)
+        .map(|at| under(at).fold(0, |hash, place| mixed(hash, *place)))
+        .collect();
+    first_equal(&hashes, |a, b| under(a).eq(under(b)))
+}
+
+/// `FxHasher`'s step.
+fn mixed(hash: u64, value: usize) -> u64 {
+    (hash.rotate_left(5) ^ value as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+}
+
+/// For each item the first one with its hash, unless the two are not the `same`.
+fn first_equal(hashes: &[u64], same: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let mut seen = std::collections::HashMap::new();
+    (hashes.iter().enumerate())
+        .map(|(at, hash)| {
+            let first = *seen.entry(*hash).or_insert(at);
+            if first == at || same(first, at) {
+                first
+            } else {
+                at
+            }
+        })
+        .collect()
+}
+
+/// Outputs whose plain sums are taken side by side.
+const PLAIN: usize = 32;
+
+/// Windows taken through a group of weights before the next group, so that neither the weights nor
+/// the windows leave the second cache.
+const WINDOWS: usize = 16;
+
+/// A convolution ready to be taken over its windows.
+struct Sums<'a> {
+    conv: &'a ConvWeights<'a>,
+    rectified: bool,
+    /// Every term of a sum in the order it is taken in: where its value is, from the first value
+    /// under the window, and where its weight is, from the output's first.
+    terms: Vec<(usize, u32)>,
+    /// The weights again, those of [`PLAIN`] outputs side by side.
+    weights: Vec<[f32; PLAIN]>,
+    /// The length of each output's weights as a vector.
+    lengths: Vec<f32>,
+}
+
+/// What a window holds.
+#[derive(Default)]
+struct Window {
+    /// The values that are not zero, each with the place of its weight.
+    values: Vec<(u32, f32)>,
+    /// Their length as a vector.
+    length: f32,
+    /// Whether all of them are one, as a base's is. No product is rounded then.
+    ones: bool,
+    /// The outputs whose sum has yet to be the reference's.
+    left: Vec<usize>,
+}
+
+impl Window {
+    fn take(&mut self, image: &[f32], terms: &[(usize, u32)]) {
+        self.values.resize(terms.len(), (0, 0.0));
+        let mut kept = 0;
+        for (place, weight) in terms {
+            let value = image[*place];
+            self.values[kept] = (*weight, value);
+            kept += usize::from(value != 0.0);
+        }
+        self.values.truncate(kept);
+        self.length = length(self.values.iter().map(|(_, value)| value));
+        self.ones = self.values.iter().all(|(_, value)| *value == 1.0);
+        self.left.clear();
+    }
+}
+
+fn length<'a>(values: impl Iterator<Item = &'a f32>) -> f32 {
+    values.map(|value| value * value).sum::<f32>().sqrt()
+}
+
+impl<'a> Sums<'a> {
+    fn of(input: Shape, conv: &'a ConvWeights, rectified: bool) -> Self {
+        let (span, span_w) = (input.height * input.width, conv.height * conv.width);
+        let mut terms = Vec::new();
+        for first in (0..conv.inputs).step_by(block(conv)) {
+            for ky in 0..conv.height {
+                for kx in 0..conv.width {
+                    for c in first..(first + block(conv)).min(conv.inputs) {
+                        let weight = c * span_w + ky * conv.width + kx;
+                        terms.push((c * span + ky * input.width + kx, weight as u32));
+                    }
+                }
+            }
+        }
+        let size = terms.len();
+        let mut weights = vec![[0f32; PLAIN]; conv.outputs.div_ceil(PLAIN) * size];
+        for (output, own) in conv.weight.chunks(size).enumerate() {
+            for (beside, weight) in weights[output / PLAIN * size..].iter_mut().zip(own) {
+                beside[output % PLAIN] = *weight;
+            }
+        }
+        Sums {
+            conv,
+            rectified,
+            terms,
+            weights,
+            lengths: (conv.weight.chunks(size))
+                .map(|own| length(own.iter()))
+                .collect(),
+        }
+    }
+
+    /// The sums of one image's `windows`, each put in its place in every output's plane.
+    fn of_windows(&self, image: &[f32], input: Shape, windows: &[usize], planes: &mut [f32]) {
+        let (conv, size) = (self.conv, self.terms.len());
+        let width = input.width + 1 - conv.width;
+        let plane = (input.height + 1 - conv.height) * width;
+        let mut put = |output: usize, at: usize, sum: f32| {
+            let below = self.rectified && sum <= 0.0;
+            planes[output * plane + at] = if below { 0.0 } else { sum };
+        };
+        let mut held: [Window; WINDOWS] = Default::default();
+        let mut beside = Beside::default();
+        for windows in windows.chunks(WINDOWS) {
+            for (window, at) in held.iter_mut().zip(windows) {
+                window.take(&image[at / width * input.width + at % width..], &self.terms);
+            }
+            for (group, weights) in self.weights.chunks(size).enumerate() {
+                let outputs = group * PLAIN..((group + 1) * PLAIN).min(conv.outputs);
+                for (window, at) in held.iter_mut().zip(windows) {
+                    let mut sums = [0f32; PLAIN];
+                    for (sum, output) in sums.iter_mut().zip(outputs.clone()) {
+                        *sum = self.start(output);
+                    }
+                    add_plain(&mut sums, &window.values, weights);
+                    for (sum, output) in sums.into_iter().zip(outputs.clone()) {
+                        let sum = self.end(output, sum);
+                        if window.ones {
+                            put(output, *at, sum);
+                        } else if !(self.rectified && self.ends_below(output, window.length, sum)) {
+                            window.left.push(output);
+                        }
+                    }
+                }
+            }
+            for (window, at) in held.iter().zip(windows) {
+                for outputs in window.left.chunks(LANES) {
+                    let mut start = [0f32; LANES];
+                    for (start, output) in start.iter_mut().zip(outputs) {
+                        *start = self.start(*output);
+                    }
+                    let weight = (conv.weight, size);
+                    let sums = chain(start, &window.values, weight, outputs, &mut beside);
+                    for (output, sum) in outputs.iter().zip(sums) {
+                        put(*output, *at, self.end(*output, sum));
+                    }
+                }
+            }
+        }
+    }
+
+    /// What an output's sum starts from.
+    fn start(&self, output: usize) -> f32 {
+        if self.conv.bias_last {
+            0.0
+        } else {
+            self.conv.bias[output]
+        }
+    }
+
+    /// What is still added after the last term.
+    fn end(&self, output: usize, mut sum: f32) -> f32 {
+        if !self.conv.inputs.is_multiple_of(block(self.conv)) {
+            sum += 0.0;
+        }
+        if self.conv.bias_last {
+            sum += self.conv.bias[output];
+        }
+        sum
+    }
+
+    /// Whether the reference's sum is zero or less, going by the `plain` one.
+    ///
+    /// With `n` terms either sum is made of `n` products and as many additions, none of which moves
+    /// it by more than half a unit in the last place. So it is within `(n + 2) * 2^-24` of the exact
+    /// sum, relative to the magnitudes of all the terms together, and those come to no more than the
+    /// product of the two vectors' lengths. The margin is for the rounding of the lengths and of this
+    /// comparison, and `MIN_POSITIVE` for products too small for an error in proportion.
+    fn ends_below(&self, output: usize, length: f32, plain: f32) -> bool {
+        let slack = 1.01 * (self.terms.len() + 16) as f32 * f32::EPSILON;
+        let terms = self.conv.bias[output].abs() + self.lengths[output] * length;
+        plain + (slack * terms + f32::MIN_POSITIVE) <= 0.0
+    }
+}
+
+/// `values` times the weights of [`PLAIN`] outputs added to `sums`, products and sums both rounded.
+#[inline(never)]
+fn add_plain(sums: &mut [f32; PLAIN], values: &[(u32, f32)], weights: &[[f32; PLAIN]]) {
+    let mut held = *sums;
+    for (at, value) in values {
+        for (sum, weight) in held.iter_mut().zip(&weights[*at as usize]) {
+            *sum += weight * value;
+        }
+    }
+    *sums = held;
+}
+
+/// Hand each piece to a thread as one comes free, without any sharing between them.
 fn run_over<T: Send>(items: Vec<T>, threads: usize, work: &(dyn Fn(usize, T) + Sync)) {
-    let threads = threads.max(1);
-    if threads == 1 || items.len() < 2 {
-        for (at, item) in items.into_iter().enumerate() {
+    let threads = threads.min(items.len());
+    let items = std::sync::Mutex::new(items.into_iter().enumerate());
+    let next = || items.lock().expect("no thread panics with it").next();
+    let run = || {
+        while let Some((at, item)) = next() {
             work(at, item);
         }
-        return;
-    }
-    let mut buckets: Vec<Vec<(usize, T)>> = (0..threads).map(|_| Vec::new()).collect();
-    for (at, item) in items.into_iter().enumerate() {
-        buckets[at % threads].push((at, item));
+    };
+    if threads < 2 {
+        return run();
     }
     std::thread::scope(|scope| {
-        for bucket in buckets {
-            scope.spawn(move || {
-                for (at, item) in bucket {
-                    work(at, item);
-                }
-            });
+        for _ in 0..threads {
+            scope.spawn(run);
         }
     });
 }
@@ -327,28 +627,6 @@ fn gemm_block(remaining: usize) -> usize {
     }
 }
 
-fn block_sum(row: &[f32], column: &[f32], terms: Terms) -> f32 {
-    match terms {
-        Terms::Chain => row
-            .iter()
-            .zip(column)
-            .fold(0f32, |sum, (a, b)| fused(*a, *b, sum)),
-        Terms::EvenOdd => {
-            let (mut even, mut odd) = (0f32, 0f32);
-            let pairs = row.len() / 2;
-            for t in 0..pairs {
-                even = fused(row[2 * t], column[2 * t], even);
-                odd = fused(row[2 * t + 1], column[2 * t + 1], odd);
-            }
-            let mut sum = even + odd;
-            if row.len() % 2 == 1 {
-                sum = fused(row[row.len() - 1], column[row.len() - 1], sum);
-            }
-            sum
-        }
-    }
-}
-
 /// `Linear` on `(batch, K)`: `at::addmm(bias, input, weight.t())`, so `SGEMM` with `M` outputs, `N`
 /// rows of the batch and `beta` 1 over a copy of the bias. `terms(output, row)` is which sum that
 /// position gets, which is a property of `M`, `N` and `K` only.
@@ -365,17 +643,40 @@ pub fn linear(
     let mut dst = vec![0f32; batch * outputs];
     let each_row = |row: usize, out: &mut [f32]| {
         let column = &src[row * k..(row + 1) * k];
-        for (o, value) in out.iter_mut().enumerate() {
-            let line = &weight[o * k..(o + 1) * k];
-            let kind = terms(o, row);
-            let mut sum = bias[o];
-            let mut start = 0;
-            while start < k {
-                let end = start + gemm_block(k - start);
-                sum += block_sum(&line[start..end], &column[start..end], kind);
-                start = end;
+        let mut beside = Beside::default();
+        for kind in [Terms::Chain, Terms::EvenOdd] {
+            let alike: Vec<usize> = (0..outputs).filter(|o| terms(*o, row) == kind).collect();
+            for alike in alike.chunks(LANES) {
+                // A value of zero moves no sum here either.
+                let mut add = |sums: [f32; LANES], terms: &mut dyn Iterator<Item = usize>| {
+                    let values: Vec<(u32, f32)> = terms
+                        .map(|t| (t as u32, column[t]))
+                        .filter(|(_, value)| *value != 0.0)
+                        .collect();
+                    chain(sums, &values, (weight, k), alike, &mut beside)
+                };
+                for o in alike {
+                    out[*o] = bias[*o];
+                }
+                let mut start = 0;
+                while start < k {
+                    let end = start + gemm_block(k - start);
+                    let paired = match kind {
+                        Terms::Chain => start,
+                        Terms::EvenOdd => end - (end - start) % 2,
+                    };
+                    let mut sums = add([0.0; LANES], &mut (start..paired).step_by(2));
+                    let odd = add([0.0; LANES], &mut (start + 1..paired).step_by(2));
+                    for (sum, odd) in sums.iter_mut().zip(odd) {
+                        *sum += odd;
+                    }
+                    let block = add(sums, &mut (paired..end));
+                    for (o, block) in alike.iter().zip(block) {
+                        out[*o] += block;
+                    }
+                    start = end;
+                }
             }
-            *value = sum;
         }
     };
     let chunks: Vec<&mut [f32]> = dst.chunks_mut(outputs).collect();
@@ -479,4 +780,193 @@ pub fn scores(probabilities: &[f32], types: &[i64]) -> Vec<f32> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the layers are tried on: floats of either sign over twenty binades, so that every sum
+    /// rounds, the same with zeros for the negative ones, ones between zeros, and small numbers,
+    /// whose sums fall on midpoints.
+    fn values(kind: usize, length: usize) -> Vec<f32> {
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let mut float = || {
+            let bits = next();
+            let float = f32::from_bits((bits & 0x807F_FFFF) | ((110 + (bits >> 23) % 20) << 23));
+            match kind {
+                0 => float,
+                1 => float.max(0.0),
+                2 => f32::from((bits >> 24) % 4 == 0),
+                _ => ((bits >> 24) % 4) as f32,
+            }
+        };
+        (0..length).map(|_| float()).collect()
+    }
+
+    /// The sum of each window taken one term at a time with [`fused`], the way the layer dumps were
+    /// first matched.
+    fn software_sums(src: &[f32], input: Shape, conv: &ConvWeights) -> Vec<f32> {
+        let out = output_shape(input, conv);
+        let (plane, span_w) = (out.height * out.width, conv.height * conv.width);
+        let sum = |at: usize| {
+            let (slab, y, x) = (at / plane, at % plane / out.width, at % out.width);
+            let (image, output) = (slab / conv.outputs, slab % conv.outputs);
+            let mut sum = if conv.bias_last {
+                0.0
+            } else {
+                conv.bias[output]
+            };
+            for first in (0..conv.inputs).step_by(block(conv)) {
+                for k in 0..span_w {
+                    for c in first..(first + block(conv)).min(conv.inputs) {
+                        let row = (image * conv.inputs + c) * input.height + y + k / conv.width;
+                        let weight = conv.weight[(output * conv.inputs + c) * span_w + k];
+                        sum = fused(src[row * input.width + x + k % conv.width], weight, sum);
+                    }
+                }
+            }
+            sum + if conv.bias_last {
+                conv.bias[output]
+            } else {
+                0.0
+            }
+        };
+        (0..out.len()).map(sum).collect()
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    /// Sums a hair under the midpoint of two floats, which a double cannot tell from it, one of them
+    /// among the numbers too small to have all their digits.
+    #[test]
+    fn a_lane_at_a_midpoint_is_summed_again() {
+        let two = |exponent: i32| f64::from_bits(((1023 + exponent) as u64) << 52) as f32;
+        let (over, under) = (1.0 + two(-18), 1.0 - two(-18));
+        for (start, value, weight) in [
+            (1.0 + two(-23), over, under * two(-24)),
+            (two(-130) + two(-149), over * two(-75), under * two(-75)),
+        ] {
+            let double = f64::from(value) * f64::from(weight) + f64::from(start);
+            assert_ne!(double as f32, start);
+            assert_eq!(fused(value, weight, start), start);
+            let outputs: Vec<usize> = (0..LANES).collect();
+            let weights = (&[weight; LANES][..], 1);
+            let mut beside = Beside::default();
+            let sums = chain(
+                [start; LANES],
+                &[(0, value)],
+                weights,
+                &outputs,
+                &mut beside,
+            );
+            assert_eq!(sums, [start; LANES]);
+        }
+    }
+
+    #[test]
+    fn items_of_one_hash_are_told_apart() {
+        let items = [7, 7, 8, 7];
+        assert_eq!(
+            first_equal(&[0; 4], |a, b| items[a] == items[b]),
+            [0, 0, 2, 0]
+        );
+    }
+
+    /// Whole and partial blocks, both orders of the bias, outputs left over from the lanes, and
+    /// windows seen before, since the second image is the first one a place further.
+    #[test]
+    fn convolutions_have_the_bits_of_the_software_sum() {
+        for (inputs, height, width, bias_last) in [
+            (4, 1, 20, false),
+            (16, 1, 40, false),
+            (11, 2, 30, false),
+            (15, 5, 20, true),
+            (3, 4, 9, true),
+        ] {
+            for kind in 0..4 {
+                let input = Shape {
+                    batch: 2,
+                    channels: inputs,
+                    height,
+                    width,
+                };
+                let mut src = values(kind, input.len());
+                let (one, other) = src.split_at_mut(input.len() / 2);
+                for (one, other) in one.chunks(width).zip(other.chunks_mut(width)) {
+                    other[..width - 1].copy_from_slice(&one[1..]);
+                }
+                let outputs = PLAIN + 3;
+                let (span_y, span_x) = (height.min(3), 5);
+                let weight = values(0, outputs * inputs * span_y * span_x);
+                let mut conv = ConvWeights {
+                    outputs,
+                    inputs,
+                    height: span_y,
+                    width: span_x,
+                    weight: &weight,
+                    bias: &vec![0.0; outputs],
+                    bias_last,
+                };
+                // Of each output one window ends as near to zero as the rounding lets it.
+                let sums = software_sums(&src, input, &conv);
+                let plane = sums.len() / 2 / outputs;
+                let bias: Vec<f32> = (0..outputs).map(|o| -sums[o * plane + o % plane]).collect();
+                conv.bias = &bias;
+                let mut sums = software_sums(&src, input, &conv);
+                let (exact, _) = conv2d_on_host(&src, input, &conv, 2);
+                assert_eq!(bits(&exact), bits(&sums), "{input:?} {kind}");
+                relu(&mut sums);
+                let (rectified, _) = convolve(&src, input, &conv, 2, true);
+                assert_eq!(bits(&rectified), bits(&sums), "{input:?} {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_layers_have_the_bits_of_the_software_sum() {
+        let batch = 9;
+        for (outputs, k) in [(40, 7), (24, 2 * GEMM_BLOCK + 1), (4, GEMM_BLOCK + 90)] {
+            for kind in 0..4 {
+                let src = values(kind, batch * k);
+                let weight = values(0, outputs * k);
+                let bias = values(0, outputs);
+                let terms = |output: usize, row: usize| match (output + row) % 3 {
+                    0 => Terms::EvenOdd,
+                    _ => Terms::Chain,
+                };
+                let sums = linear(&src, &weight, &bias, &terms, 2);
+                for (at, value) in sums.iter().enumerate() {
+                    let (row, output) = (at / outputs, at % outputs);
+                    let (values, weights) = (&src[row * k..][..k], &weight[output * k..][..k]);
+                    let (mut sum, mut start) = (bias[output], 0);
+                    while start < k {
+                        let end = start + gemm_block(k - start);
+                        let paired = match terms(output, row) {
+                            Terms::Chain => start,
+                            Terms::EvenOdd => end - (end - start) % 2,
+                        };
+                        let mut halves = [0f32; 2];
+                        for t in start..paired {
+                            let half = &mut halves[(t - start) % 2];
+                            *half = fused(weights[t], values[t], *half);
+                        }
+                        let mut block = halves[0] + halves[1];
+                        for t in paired..end {
+                            block = fused(weights[t], values[t], block);
+                        }
+                        sum += block;
+                        start = end;
+                    }
+                    assert_eq!(value.to_bits(), sum.to_bits(), "{outputs} {k} {kind} {at}");
+                }
+            }
+        }
+    }
 }

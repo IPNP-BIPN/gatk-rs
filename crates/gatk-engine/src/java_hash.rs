@@ -45,7 +45,8 @@
 //!   is Java's `>>`, and Rust has no `>>>`). `u8 as i8 as i32` reads a byte as signed and then
 //!   sign-extends it, which is Java widening a `byte` to `int`. `f32 as usize` truncates toward
 //!   zero, which is Java's `(int)` cast of a positive `float`.
-//! - `Vec<T>` is an `ArrayList<T>`; a table here is a `Vec<Vec<..>>`, one inner list per bucket.
+//! - `Vec<T>` is an `ArrayList<T>`; the table of [`hash_set_order`] is a `Vec<Vec<..>>`, one inner
+//!   list per bucket.
 //!   `&[T]` is a borrowed, read-only view of an array: the caller keeps ownership.
 //! - `Result<T, HashOrderError>` is "a value or the refusal below": `Ok(..)` is the return and
 //!   `Err(..)` stands for a thrown exception. `Option<T>` is "a value or nothing", Java's `null`
@@ -251,6 +252,12 @@ pub fn byte_array_hash_code(bytes: &[u8]) -> i32 {
 /// but the comparator this feeds decides the order of an assembly region's reads, and a sort order
 /// that is right in practice is exactly the kind of thing that is wrong once.
 pub fn compare_strings(left: &str, right: &str) -> std::cmp::Ordering {
+    // A region's reads are sorted by their names where they start together, and the names of one
+    // run share most of their characters. In ASCII a unit is a byte, and `cmp` on two `str` goes
+    // over the bytes several at a time, where the loop below decodes one unit after the other.
+    if left.is_ascii() && right.is_ascii() {
+        return left.cmp(right);
+    }
     let mut left_units = left.encode_utf16();
     let mut right_units = right.encode_utf16();
     loop {
@@ -326,9 +333,20 @@ impl JavaHashCode for &str {
 pub struct JavaHashMap<K, V> {
     /// The bucket count the first insertion allocates.
     initial_capacity: usize,
-    /// One list of entries per bucket, each in iteration order. Empty until the first insertion,
-    /// which is how "the table exists from the first insertion" is kept.
-    buckets: Vec<Vec<(K, V)>>,
+    /// The first and the last entry of each bucket, as places in `slots`, and [`NONE`] twice for an
+    /// empty bucket. `[u32; 2]` is an array whose length is part of its type, so the pairs lie side
+    /// by side in the list. The last is there so that an insertion needs no walk to find the end.
+    ///
+    /// There are no buckets until the first insertion, which is how "the table exists from the first
+    /// insertion" is kept.
+    buckets: Vec<[u32; 2]>,
+    /// Every entry, in one block whatever its bucket: a taxonomy has millions of them, and a list for
+    /// each bucket was an allocation for each. An entry never moves within it, so its place can
+    /// stand for it as a reference would.
+    slots: Vec<Slot<K, V>>,
+    /// The first of the slots a removal emptied, which the next insertion fills: each names the
+    /// next one, as the entries of a bucket do. [`NONE`] when there is none.
+    free: u32,
     /// The entry count, Java's `size()`.
     len: usize,
     /// The first bucket that reached [`TREEIFY_THRESHOLD`] entries, kept so [`Self::check`] can
@@ -336,6 +354,26 @@ pub struct JavaHashMap<K, V> {
     /// table size.
     crowded: Option<HashOrderError>,
 }
+
+/// An entry of the table, one link of its bucket's chain, or a slot a removal emptied.
+///
+/// This is the linked list a Java reader would write with a `next` field, except that `next` is a
+/// place in the block. A place takes four bytes where a pointer takes eight, and the compiler lets
+/// entries name each other by number where it would refuse references into a list that grows.
+#[derive(Debug, Clone)]
+struct Slot<K, V> {
+    /// The key's `hashCode`, kept because a doubling places every entry again, and hashing a string
+    /// again reads all of it.
+    hash: i32,
+    /// The bucket's next entry, or for an empty slot the next empty one; [`NONE`] at the end.
+    next: u32,
+    /// The key and the value, or `None` once removed.
+    entry: Option<(K, V)>,
+}
+
+/// No slot, the `null` of a `next`. No list is this long, so `slots.get(NONE as usize)` answers
+/// `None` like any place past the end, and most walks below need no test of their own for it.
+const NONE: u32 = u32::MAX;
 
 /// `JavaHashMap::default()` is `new()`. `Default` is the trait generic code uses for "a fresh
 /// empty value", a no-argument constructor in Java's terms.
@@ -370,6 +408,8 @@ impl<K: JavaHashCode + PartialEq + Clone, V> JavaHashMap<K, V> {
         JavaHashMap {
             initial_capacity,
             buckets: Vec::new(),
+            slots: Vec::new(),
+            free: NONE,
             len: 0,
             crowded: None,
         }
@@ -400,34 +440,105 @@ impl<K: JavaHashCode + PartialEq + Clone, V> JavaHashMap<K, V> {
         self.len == 0
     }
 
-    /// Where `key` is: its bucket and its index within the bucket, or `None` if absent.
-    fn find(&self, key: &K) -> Option<(usize, usize)> {
+    /// The entries of the bucket whose first is at `first`, with their places, in iteration order:
+    /// `first`, then what it names as next, and so on.
+    ///
+    /// `successors` makes a sequence out of its first value and a function from each value to the
+    /// next, and ends at the first `None`. `move` gives the function `slot` for its own, because the
+    /// sequence is used after this function has returned.
+    fn chain(&self, first: u32) -> impl Iterator<Item = (u32, &Slot<K, V>)> {
+        let slot = |at: u32| self.slots.get(at as usize).map(|slot| (at, slot));
+        std::iter::successors(slot(first), move |(_, last)| slot(last.next))
+    }
+
+    /// Where `key` is, or how many entries its bucket has if it is absent, which an insertion needs
+    /// next to know whether the bucket gets crowded. `Result` carries the two answers here and no
+    /// error: `Ok` is "found".
+    ///
+    /// The hashes are compared before the keys. Equal keys have equal hashes, which is the contract
+    /// of `hashCode`, so this only saves comparing keys that differ.
+    fn find(&self, key: &K, hash: i32) -> Result<usize, usize> {
         if self.buckets.is_empty() {
-            return None;
+            return Err(0);
         }
-        let bucket = Self::bucket_of(key.java_hash_code(), self.buckets.len());
-        // `position` is `indexOf` with a predicate; `.map` on the `Option` pairs the index with
-        // its bucket and leaves `None` as it is.
-        self.buckets[bucket]
-            .iter()
-            .position(|(existing, _)| existing == key)
-            .map(|index| (bucket, index))
+        let bucket = Self::bucket_of(hash, self.buckets.len());
+        let mut length = 0;
+        // `is_some_and` asks its question of the value if there is one. An entry in a chain always
+        // has one: only a slot in the list of the empty ones does not.
+        for (at, slot) in self.chain(self.buckets[bucket][0]) {
+            if slot.hash == hash && slot.entry.as_ref().is_some_and(|(held, _)| held == key) {
+                return Ok(at as usize);
+            }
+            length += 1;
+        }
+        Err(length)
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
-        self.find(key).is_some()
+        self.find(key, key.java_hash_code()).is_ok()
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
-        self.find(key)
-            .map(|(bucket, index)| &self.buckets[bucket][index].1)
+        let at = self.find(key, key.java_hash_code()).ok()?;
+        self.slots[at].entry.as_ref().map(|(_, value)| value)
     }
 
     /// `get`, returning a writable borrow (`&mut V`) so the caller can update the value in place,
     /// as `gatk-tools/src/pathseq_score.rs` does to increment a count.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        self.find(key)
-            .map(|(bucket, index)| &mut self.buckets[bucket][index].1)
+        let at = self.find(key, key.java_hash_code()).ok()?;
+        self.slots[at].entry.as_mut().map(|(_, value)| value)
+    }
+
+    /// A slot for the entry, in no bucket yet: the last one emptied, or else a new one at the end of
+    /// the block. Reuse keeps a map that inserts and removes for long from growing; it cannot change
+    /// an order, because only the buckets' chains are ever iterated.
+    ///
+    /// `get_mut` answers `None` for [`NONE`], the "no empty slot" case.
+    fn slot(&mut self, hash: i32, key: K, value: V) -> u32 {
+        let slot = Slot {
+            hash,
+            next: NONE,
+            entry: Some((key, value)),
+        };
+        self.len += 1;
+        match self.slots.get_mut(self.free as usize) {
+            Some(empty) => {
+                // The slot leaves the list of the empty ones: the one it named is now the first.
+                // `replace` stores that and hands back the place it held, which is this slot's.
+                let next = empty.next;
+                *empty = slot;
+                std::mem::replace(&mut self.free, next)
+            }
+            None => {
+                self.slots.push(slot);
+                // A place is four bytes, so a map past four billion entries stops here rather than
+                // let two entries share a place.
+                u32::try_from(self.slots.len() - 1).expect("fewer entries than a u32 counts")
+            }
+        }
+    }
+
+    /// The entry at `at` put at the end of the bucket of its hash: the insertion order within a
+    /// bucket. What it named as next is forgotten, since in a doubling that was its neighbour in the
+    /// old bucket.
+    fn append(&mut self, at: u32) {
+        let bucket = Self::bucket_of(self.slots[at as usize].hash, self.buckets.len());
+        self.slots[at as usize].next = NONE;
+        let last = std::mem::replace(&mut self.buckets[bucket][1], at);
+        match self.slots.get_mut(last as usize) {
+            Some(last) => last.next = at,
+            // The bucket was empty, so its last entry is its first one too.
+            None => self.buckets[bucket][0] = at,
+        }
+    }
+
+    /// Told that `bucket` has `length` entries now, remembers the first that reached
+    /// [`TREEIFY_THRESHOLD`], from where on the order was never measured.
+    fn crowd(&mut self, bucket: usize, length: usize) {
+        if length >= TREEIFY_THRESHOLD && self.crowded.is_none() {
+            self.crowded = Some(HashOrderError::BucketTreeified { bucket, length });
+        }
     }
 
     /// `computeIfAbsent` on a key that is absent: unlike `put`, the node goes to the HEAD of its
@@ -441,43 +552,47 @@ impl<K: JavaHashCode + PartialEq + Clone, V> JavaHashMap<K, V> {
     /// ```
     pub fn insert_at_head(&mut self, key: K, value: V) {
         if self.buckets.is_empty() {
-            // `(0..n).map(..).collect()` builds `n` empty buckets.
-            self.buckets = (0..self.initial_capacity).map(|_| Vec::new()).collect();
+            self.buckets = vec![[NONE; 2]; self.initial_capacity];
         }
         // Tested against the count before this entry, so the growth comes first.
         if self.len > self.buckets.len() * 3 / 4 {
             self.grow();
         }
-        let bucket = Self::bucket_of(key.java_hash_code(), self.buckets.len());
-        // `Vec::insert(0, ..)` is `List.add(0, ..)`.
-        self.buckets[bucket].insert(0, (key, value));
-        self.len += 1;
-        let length = self.buckets[bucket].len();
-        if length >= TREEIFY_THRESHOLD && self.crowded.is_none() {
-            self.crowded = Some(HashOrderError::BucketTreeified { bucket, length });
+        let hash = key.java_hash_code();
+        let bucket = Self::bucket_of(hash, self.buckets.len());
+        let at = self.slot(hash, key, value);
+        // `let [first, last]` takes the pair apart into two writable references. The entry becomes
+        // the first, and the one that was the first becomes its next.
+        let [first, last] = &mut self.buckets[bucket];
+        self.slots[at as usize].next = std::mem::replace(first, at);
+        // Alone in its bucket, it is the last one too.
+        if *last == NONE {
+            *last = at;
         }
+        let length = self.chain(at).count();
+        self.crowd(bucket, length);
     }
 
     /// `put`: a new key goes to the end of its bucket, an existing one keeps its place.
     ///
     /// Returns the previous value, as `put` does, with `None` for Java's `null`.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        // `if let Some(x) = ..` runs the block only when there is a value, binding it to `x`.
-        // `std::mem::replace` stores the new value and hands back the old one.
-        if let Some((bucket, index)) = self.find(&key) {
-            return Some(std::mem::replace(&mut self.buckets[bucket][index].1, value));
-        }
+        let hash = key.java_hash_code();
+        let length = match self.find(&key, hash) {
+            // `std::mem::replace` stores the new value and hands back the old one.
+            Ok(at) => {
+                let held = self.slots[at].entry.as_mut();
+                return held.map(|(_, held)| std::mem::replace(held, value));
+            }
+            Err(length) => length + 1,
+        };
         if self.buckets.is_empty() {
-            self.buckets = (0..self.initial_capacity).map(|_| Vec::new()).collect();
+            self.buckets = vec![[NONE; 2]; self.initial_capacity];
         }
         let capacity = self.buckets.len();
-        let bucket = Self::bucket_of(key.java_hash_code(), capacity);
-        self.buckets[bucket].push((key, value));
-        self.len += 1;
-        let length = self.buckets[bucket].len();
-        if length >= TREEIFY_THRESHOLD && self.crowded.is_none() {
-            self.crowded = Some(HashOrderError::BucketTreeified { bucket, length });
-        }
+        let at = self.slot(hash, key, value);
+        self.append(at);
+        self.crowd(Self::bucket_of(hash, capacity), length);
         // Tested after the entry is in, against the bucket count it went into: the opposite order
         // to `insert_at_head`.
         if self.len > capacity * 3 / 4 {
@@ -486,39 +601,77 @@ impl<K: JavaHashCode + PartialEq + Clone, V> JavaHashMap<K, V> {
         None
     }
 
-    /// The doubling, which keeps each bucket's relative order.
+    /// The doubling, which keeps each bucket's relative order: the old buckets are walked in order
+    /// and each entry put at the end of its new one. The entries stay where they are in the block
+    /// and only their `next` changes, and the kept hashes say where each goes.
+    ///
+    /// `vec![x; n]` is a list of `n` copies of `x`.
     fn grow(&mut self) {
-        let capacity = self.buckets.len() * 2;
-        let mut resized: Vec<Vec<(K, V)>> = (0..capacity).map(|_| Vec::new()).collect();
-        // `std::mem::take` moves the old buckets out and leaves an empty list behind, so the
-        // entries can be moved into `resized` while `self` is still borrowed. Walking the old
-        // buckets in order and appending is what keeps each bucket's relative order.
-        for bucket in std::mem::take(&mut self.buckets) {
-            for (key, value) in bucket {
-                let to = Self::bucket_of(key.java_hash_code(), capacity);
-                resized[to].push((key, value));
+        let doubled = vec![[NONE; 2]; self.buckets.len() * 2];
+        // `[mut at, _]` takes the first place out of each pair, to walk on from, and ignores the last.
+        for [mut at, _] in std::mem::replace(&mut self.buckets, doubled) {
+            while at != NONE {
+                // Read before `append` forgets it.
+                let next = self.slots[at as usize].next;
+                self.append(at);
+                at = next;
             }
         }
-        self.buckets = resized;
     }
 
     /// `remove`, which leaves the table its size.
     pub fn remove(&mut self, key: &K) -> Option<V> {
         // `?` on an `Option` returns `None` from this function at once when the key is absent.
-        let (bucket, index) = self.find(key)?;
+        let hash = key.java_hash_code();
+        let at = self.find(key, hash).ok()?;
+        let bucket = Self::bucket_of(hash, self.buckets.len());
+        self.unchain(bucket, at as u32).map(|(_, value)| value)
+    }
+
+    /// The entry at `at` taken out of `bucket`, whose others keep their order, and its slot put first
+    /// in the list of the empty ones.
+    ///
+    /// An entry names the next and not the one before, so a walk from the bucket's first finds that
+    /// one. `before` is [`NONE`] when the entry is the bucket's first, and the bucket itself then
+    /// takes the entry's next.
+    fn unchain(&mut self, bucket: usize, at: u32) -> Option<(K, V)> {
+        let [first, last] = self.buckets[bucket];
+        let before = self.chain(first).find(|(_, slot)| slot.next == at);
+        let before = before.map_or(NONE, |(before, _)| before);
+        let next = self.slots[at as usize].next;
+        match self.slots.get_mut(before as usize) {
+            Some(before) => before.next = next,
+            None => self.buckets[bucket][0] = next,
+        }
+        // Taken from the end, the bucket now ends with the one before, if there is one.
+        if last == at {
+            self.buckets[bucket][1] = before;
+        }
         self.len -= 1;
-        Some(self.buckets[bucket].remove(index).1)
+        self.slots[at as usize].next = std::mem::replace(&mut self.free, at);
+        // `take` moves the entry out and leaves `None`, so the slot holds nothing alive.
+        self.slots[at as usize].entry.take()
     }
 
     /// `keySet().retainAll(...)`, and anything else that removes by a predicate.
     ///
     /// `keep` is a lambda (`impl FnMut` accepts any closure, including one that updates state it
-    /// captured); `Vec::retain` keeps the survivors in their order, and the table keeps its size.
+    /// captured), asked in iteration order; the survivors keep theirs, and the table its size.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        for bucket in &mut self.buckets {
-            bucket.retain(|(key, value)| keep(key, value));
+        // By places and not over `chain`: the compiler lets nothing change the table while an
+        // iterator reads it, and `unchain` does.
+        for bucket in 0..self.buckets.len() {
+            let mut at = self.buckets[bucket][0];
+            while at != NONE {
+                let slot = &self.slots[at as usize];
+                // Read before a removal makes it name an empty slot.
+                let next = slot.next;
+                if !(slot.entry.as_ref()).is_some_and(|(key, value)| keep(key, value)) {
+                    self.unchain(bucket, at);
+                }
+                at = next;
+            }
         }
-        self.len = self.buckets.iter().map(Vec::len).sum();
     }
 
     /// The entries in iteration order.
@@ -526,11 +679,31 @@ impl<K: JavaHashCode + PartialEq + Clone, V> JavaHashMap<K, V> {
     /// `impl Iterator` returns a lazy iterator without naming its type, like returning an
     /// `Iterator<Map.Entry<K, V>>`; it borrows the map, so the map cannot change while it is used.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        // The final `map` turns a borrowed pair `&(K, V)` into a pair of borrows `(&K, &V)`.
         self.buckets
             .iter()
-            .flatten()
-            .map(|(key, value)| (key, value))
+            // `flat_map` strings the buckets' chains together: bucket by bucket, each from its first.
+            .flat_map(|[first, _]| self.chain(*first))
+            // The `map` turns a borrowed pair `&(K, V)` into a pair of borrows `(&K, &V)`.
+            .filter_map(|(_, slot)| slot.entry.as_ref().map(|(key, value)| (key, value)))
+    }
+
+    /// The entries themselves, in iteration order, for a caller that wants to keep the keys and the
+    /// values and not the map.
+    ///
+    /// `self` without `&` hands the map over: it is gone after this call, which is what lets its
+    /// entries be moved out and not copied.
+    pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
+        let mut slots = self.slots;
+        (self.buckets.into_iter()).flat_map(move |[mut at, _]| {
+            // A bucket's few entries at a time: the function given to `flat_map` may not hand out
+            // an iterator that goes on borrowing `slots`.
+            let mut entries = Vec::new();
+            while let Some(slot) = slots.get_mut(at as usize) {
+                entries.extend(slot.entry.take());
+                at = slot.next;
+            }
+            entries
+        })
     }
 
     /// The keys in iteration order.
@@ -641,6 +814,22 @@ mod tests {
             map.iter().collect::<Vec<_>>(),
             vec![(&33, &'c'), (&1, &'b')]
         );
+    }
+
+    /// The names of reads, which differ in a digit or in their length, against every other kind of
+    /// character: the order is that of the UTF-16 units throughout.
+    #[test]
+    fn strings_are_ordered_by_their_utf16_units() {
+        // The last two sort before U+E000, where an order of scalars or of bytes has them last.
+        // `r:9` beside `r:9\u{e9}` is ASCII on one side only: that pair is for the units too.
+        let names =
+            "r:10 r:100 r:9 r:9\u{e9} r:\u{7f} \u{80} \u{e000} \u{ffff} \u{10000} \u{10ffff}";
+        for left in names.split(' ') {
+            for right in names.split(' ') {
+                let units = left.encode_utf16().cmp(right.encode_utf16());
+                assert_eq!(compare_strings(left, right), units, "{left:?} {right:?}");
+            }
+        }
     }
 
     #[test]

@@ -77,6 +77,10 @@ image has both packages, so it never installs.
 Rscript -e 'install.packages(c("ggplot2", "cowplot"))'
 ```
 
+**MUMmer 4, optional:** CompareReferences `--base-comparison FULL_ALIGNMENT` runs its `nucmer`,
+`delta-filter` and `show-snps` from the `PATH`, and refuses with what to install without them
+(`conda install -c bioconda mummer4`, or `brew install mummer`). The Docker image does not have them.
+
 **Bioconda:** a draft recipe is in `packaging/bioconda/`. It has not been submitted.
 
 The crates are not on crates.io: htsjdk-rs, bwa-mem4 and fgkl are git dependencies pinned by

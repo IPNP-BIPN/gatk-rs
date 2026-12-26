@@ -1,9 +1,10 @@
 //! `kmer.h` and `htab.c`: the k-mer arithmetic of BFC and its counting hash.
 
-use crate::khash::{KhOps, Khash};
-
 const BFC_CH_KEYBITS: i32 = 50;
 const BFC_CH_MAXPRE: i32 = 20;
+
+/// The place of the k-mer that a base does not end.
+pub(crate) const NO_KMER: u32 = u32::MAX;
 
 /// `bfc_kmer_t`: the k-mer as two bit planes, and its reverse complement as two more.
 pub(crate) type BfcKmer = [u64; 4];
@@ -56,26 +57,16 @@ pub(crate) fn bfc_kmer_hash(k: i32, x: &BfcKmer) -> [u64; 2] {
     [h0.wrapping_add(h1) & mask, h1]
 }
 
-/// `_cnt_hash` and `_cnt_eq`: the low 14 bits of a key are its counts.
-struct CntOps;
-
-impl KhOps for CntOps {
-    fn hash(key: u64) -> u32 {
-        (key >> 14) as u32
-    }
-    fn equal(a: u64, b: u64) -> bool {
-        a >> 14 == b >> 14
-    }
-}
-
-type CntHash = Khash<CntOps, ()>;
-
-/// `bfc_ch_t`. A million empty sub-tables are allocated per pass in C; here they arrive on first
-/// insertion, which nothing can see.
+/// `bfc_ch_t`. C has a khash per prefix, a million of them for some thousands of k-mers. Here they
+/// are one table and the prefix is part of what is compared, so the keys alias exactly when they do
+/// in C; nothing reads the table in its order.
 pub(crate) struct BfcCh {
     k: i32,
     l_pre: i32,
-    h: Vec<Option<Box<CntHash>>>,
+    /// A key as C holds it, its counts in the low 14 bits, and its prefix. 0 is an empty slot: the
+    /// count of a key that is there is at least 1.
+    slots: Vec<(u64, u32)>,
+    size: usize,
 }
 
 impl BfcCh {
@@ -92,19 +83,36 @@ impl BfcCh {
             k - l_pre < BFC_CH_KEYBITS,
             "bfc_ch_init: k - l_pre < BFC_CH_KEYBITS"
         );
-        let mut h = Vec::new();
-        h.resize_with(1usize << l_pre, || None);
-        BfcCh { k, l_pre, h }
+        BfcCh {
+            k,
+            l_pre,
+            slots: vec![(0, 0); 1 << 12],
+            size: 0,
+        }
+    }
+
+    /// Where a key is, or the empty slot it would go to.
+    #[inline]
+    fn slot(&self, prefix: u32, key: u64) -> usize {
+        let mixed = (key >> 14 ^ u64::from(prefix) << 44).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut at = (mixed >> (64 - self.slots.len().trailing_zeros())) as usize;
+        loop {
+            let (held, its) = self.slots[at];
+            if held == 0 || (held >> 14 == key >> 14 && its == prefix) {
+                return at;
+            }
+            at = (at + 1) & (self.slots.len() - 1);
+        }
     }
 
     /// `get_subhash`.
     #[inline]
-    fn subhash(&self, x: &[u64; 2]) -> (usize, u64) {
+    fn subhash(&self, x: &[u64; 2]) -> (u32, u64) {
         if self.k <= 32 {
             let t = self.k * 2 - self.l_pre;
             let z = (x[0] << self.k) | x[1];
             let key = ((z & ((1u64 << t) - 1)) << 14) | 1;
-            ((z >> t) as usize, key)
+            ((z >> t) as u32, key)
         } else {
             let t = self.k - self.l_pre;
             let shift = if t + self.k < BFC_CH_KEYBITS {
@@ -113,27 +121,43 @@ impl BfcCh {
                 BFC_CH_KEYBITS - t
             };
             let key = ((((x[0] & ((1u64 << t) - 1)) << shift) ^ x[1]) << 14) | 1;
-            ((x[0] >> t) as usize, key)
+            ((x[0] >> t) as u32, key)
         }
     }
 
     /// `bfc_ch_insert`. With one thread the sub-table lock never fails, so the return value and
     /// `forced` have no case left.
-    pub(crate) fn insert(&mut self, x: &[u64; 2], is_high: bool) {
-        let (i, key) = self.subhash(x);
-        let h = self.h[i].get_or_insert_with(|| Box::new(CntHash::new()));
-        let (k, ret) = h.put(key);
-        let slot = &mut h.keys[k as usize];
-        if ret != 0 {
-            if is_high {
-                *slot |= 1 << 8;
+    ///
+    /// Where the k-mer is goes to the end of `places`, whose others are kept true.
+    pub(crate) fn insert(&mut self, x: &[u64; 2], is_high: bool, places: &mut Vec<u32>) {
+        let (prefix, key) = self.subhash(x);
+        let at = self.slot(prefix, key);
+        places.push(at as u32);
+        let held = &mut self.slots[at].0;
+        if *held != 0 {
+            if (*held & 0xff) != 0xff {
+                *held += 1;
             }
-        } else {
-            if (*slot & 0xff) != 0xff {
-                *slot += 1;
+            if is_high && ((*held >> 8) & 0x3f) != 0x3f {
+                *held += 1 << 8;
             }
-            if is_high && ((*slot >> 8) & 0x3f) != 0x3f {
-                *slot += 1 << 8;
+            return;
+        }
+        self.slots[at] = (key | u64::from(is_high) << 8, prefix);
+        self.size += 1;
+        if self.size > self.slots.len() / 2 {
+            let empty = vec![(0, 0); self.slots.len() * 2];
+            let held = std::mem::replace(&mut self.slots, empty);
+            let mut moved = vec![0; held.len()];
+            for (moved, (key, prefix)) in moved.iter_mut().zip(held) {
+                if key != 0 {
+                    let at = self.slot(prefix, key);
+                    self.slots[at] = (key, prefix);
+                    *moved = at as u32;
+                }
+            }
+            for place in places.iter_mut().filter(|place| **place != NO_KMER) {
+                *place = moved[*place as usize];
             }
         }
     }
@@ -142,27 +166,24 @@ impl BfcCh {
     #[inline]
     pub(crate) fn kmer_occ(&self, z: &BfcKmer) -> i32 {
         let x = bfc_kmer_hash(self.k, z);
-        let (i, key) = self.subhash(&x);
-        let Some(h) = &self.h[i] else {
-            return -1;
-        };
-        let itr = h.get(key);
-        if itr == h.end() {
-            -1
-        } else {
-            (h.keys[itr as usize] & 0x3fff) as i32
+        let (prefix, key) = self.subhash(&x);
+        match self.slots[self.slot(prefix, key)].0 {
+            0 => -1,
+            held => (held & 0x3fff) as i32,
         }
+    }
+
+    /// [`Self::kmer_occ`] of the k-mer that [`Self::insert`] put in this place.
+    #[inline]
+    pub(crate) fn occ_at(&self, place: u32) -> i32 {
+        (self.slots[place as usize].0 & 0x3fff) as i32
     }
 
     /// `bfc_ch_hist`: `cnt`, and the mode the function returns.
     pub(crate) fn hist(&self) -> ([u64; 256], i32) {
         let mut cnt = [0u64; 256];
-        for h in self.h.iter().flatten() {
-            for k in 0..h.end() {
-                if h.exist(k) {
-                    cnt[(h.keys[k as usize] & 0xff) as usize] += 1;
-                }
-            }
+        for (key, _) in self.slots.iter().filter(|(key, _)| *key != 0) {
+            cnt[(key & 0xff) as usize] += 1;
         }
         let mut max = 0u64;
         let mut max_i = -1;

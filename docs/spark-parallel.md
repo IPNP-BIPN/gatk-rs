@@ -7,21 +7,16 @@ it is a golden.
 ## The port's own threads
 
 The only parallel path in the Spark tools is bwa-mem3's batch, split over threads by
-`gatk_tools::bwa_aligner::align_sequences` with one insert-size model and global read numbers for
+`gatk_tools::bwa_aligner::align_batch` with one insert-size model and global read numbers for
 the whole batch. It is reached by `BwaSpark`,
 `BwaAndMarkDuplicatesPipelineSpark`, `ReadsPipelineSpark`, `PathSeqBwaSpark`, `PathSeqFilterSpark`
 and `PathSeqPipelineSpark`, and `bwa_threads` ties its thread count to `RAYON_NUM_THREADS`. No gatk-rs crate
 uses rayon. `PileupSpark` reads the core count only for a task number in a stderr message.
 
-Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2
-prepare assembly regions on `RAYON_NUM_THREADS` threads, the cores by default
-(`gatk_tools::in_order`). A region's trimming, assembly and likelihoods run on any thread, at most
-two regions per thread ahead of the one being genotyped; its genotyping, which draws from the run's
-generator and moves the genotyping engine's state, and every write run on the calling thread in
-region order. A run with a sink written from inside the preparation (`--debug-assembly-variants-out`,
-`--debug-genotyper-output`, `--alm-path`, `--debug-assembly-region-state`, `--pdhmm-results-file`,
-pileup detection's debug stdout, the graph outputs, an off ramp) stays on one thread. The rows of
-those four tools are run in full by the script below.
+Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2 walk
+their loci and call their regions on `RAYON_NUM_THREADS` threads, the cores by default.
+[hc-m2-threads.md](hc-m2-threads.md) lists what one region leaves to the next and what keeps it in
+order. The rows of those four tools are run in full by the script below.
 
 `tools/coverage/thread_independence.py` runs every row of those six tools and four rows of each other
 Spark tool at 1 and 4 threads, and compares exit, stdout and each file's digest. The `spark-threads`
@@ -161,5 +156,23 @@ limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDi
 a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, and
 Disq's CRAM writer. `--chart` and `--produce-plot` draw with R (docs/plots.md).
 
-3 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, and the whole-file
-index where Disq merges parts.
+6 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, the variant that a
+refusal names by its interval alone, every locus of `PileupSpark` in `part-00000`, the sharder's one
+partition, and the whole-file index where Disq merges parts.
+
+Silent, and found by running GATK 4.7.0.0 beside the port on small files:
+
+- An input that GATK reads in several partitions (a BAM above `--bam-partition-size`, 32 MiB by
+  default). The port gives the answer of one partition, which is also GATK's when it is given one:
+  - `MarkDuplicatesSpark --treat-unsorted-as-querygroup-ordered true` over a file whose header says
+    neither that it is sorted by name nor that it is grouped. GATK leaves the reads of a name in two
+    partitions where a cut falls between them, and there marks as a duplicate the unmapped mate of a read
+    that is not one: at most one name at each cut. Without that option, or with such a header, it puts the
+    reads of a name together first, and the port's answer is the same.
+  - `PathSeqFilterSpark`: the unpaired output has the same reads in another order. The paired output and
+    the metrics are the same.
+  - `PileupSpark`: joined in their order, the parts are the same text. A line can be in another part.
+  - Any BAM output: the port's `.sbi` has fewer offsets.
+- `HaplotypeCallerSpark --strict --shuffle` over several shards. GATK takes them in the order of their
+  hashes, and none without a read, so its regions end elsewhere and a GVCF's blocks with them.
+- `PrintReadsSpark --sharded-output true` writes reads whose header says `SO:duplicate`. GATK ends 3.

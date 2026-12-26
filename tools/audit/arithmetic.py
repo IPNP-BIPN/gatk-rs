@@ -102,6 +102,14 @@ FUSED_IN_REFERENCE = {
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", "self.mul_add(b, c)"),
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '#[target_feature(enable = "avx2,fma")]'),
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '&& std::arch::is_x86_feature_detected!("fma")'),
+    # The same of its partially determined PairHMM: `Avx512`'s two sums, and the same target feature.
+    ("crates/gatk-engine/src/pd_pair_hmm.rs", "c.mul_add(d, a * b)"),
+    ("crates/gatk-engine/src/pd_pair_hmm.rs", "m.mul_add(mm, y.mul_add(im, x * im))"),
+    ("crates/gatk-engine/src/pd_pair_hmm.rs", '#[target_feature(enable = "avx2,fma")]'),
+    (
+        "crates/gatk-engine/src/pd_pair_hmm.rs",
+        'if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")',
+    ),
 }
 
 # Whole files that transcribe a reference which itself fuses throughout: glibc 2.35's FMA `logf`

@@ -120,10 +120,41 @@ public class VariantFiltrationDump {
         run(dir, "mask-inverted", input, "--mask", mask.toString(), "--mask-name", "NotInMask",
                 "--filter-not-in-mask", "true");
 
+        masks(dir, input);
+
         // And the two ways an empty filter set can be written.
         run(dir, "no-filters", input, "--filter-name", "Never", "--filter-expression", "QD > 1000.0");
         run(dir, "no-filters-invalidated", input, "--filter-name", "Never",
                 "--filter-expression", "QD > 1000.0", "--invalidate-previous-filters", "true");
+    }
+
+    /** A mask in each format of features but VCF: over the record at 200, and past the others. */
+    static void masks(final Path dir, final Path input) throws Exception {
+        final String[][] files = {
+            {"counts.tsv", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000\n@RG\tID:GATKCopyNumber\tSM:a\n"
+                    + "CONTIG\tSTART\tEND\tCOUNT\nchr1\t101\t199\t3\nchr1\t200\t200\t4\nchr1\t301\t399\t5\n"},
+            {"pileup", "chr1\t199\tA\t1\t.\tI\nchr1\t200\tA\t1\t.\tI\nchr1\t301\tA\t1\t.\tI\n"},
+            {"rd.txt", "#Chr\tStart\tEnd\ta\nchr1\t100\t199\t3\nchr1\t199\t200\t4\nchr1\t300\t399\t5\n"},
+            {"baf.txt", "chr1\t198\t0.5\ta\nchr1\t199\t0.5\ta\nchr1\t300\t0.5\ta\n"},
+            {"bed", "chr1\t100\t199\nchr1\t199\t200\nchr1\t300\t399\n"},
+            {"interval_list", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000\nchr1\t101\t199\t+\ta\n"
+                    + "chr1\t200\t200\t+\tb\nchr1\t301\t399\t+\tc\n"},
+            {"table", "HEADER a\nchr1:101-199 x\nchr1:200 y\nchr1:301-399 z\n"},
+            {"gff3", "##gff-version 3.1.25\nchr1\tx\tgene\t101\t199\t.\t+\t.\tID=a\n"
+                    + "chr1\tx\tgene\t200\t200\t.\t+\t.\tID=b\nchr1\tx\tgene\t301\t399\t.\t+\t.\tID=c\n"},
+        };
+        for (final String[] each : files) {
+            final Path file = dir.resolve("kind." + each[0]);
+            Files.writeString(file, each[1], StandardCharsets.UTF_8);
+            System.out.printf("maskfile\t%s\t%s%n", each[0], ReferenceQueryDump.escape(each[1]));
+            try {
+                new IndexFeatureFile().instanceMain(new String[] {"-I", file.toString()});
+            } catch (final Exception e) {
+                System.out.printf("error\tindex-%s\t%s:%s%n", each[0], e.getClass().getName(),
+                        ReferenceQueryDump.escape(String.valueOf(e.getMessage())));
+            }
+            run(dir, "kind-" + each[0], input, "--mask", file.toString(), "--mask-name", "m");
+        }
     }
 
     static Path writeVcf(final Path dir, final String label, final String... records)

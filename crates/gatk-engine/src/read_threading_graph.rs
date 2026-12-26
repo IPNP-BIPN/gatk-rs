@@ -32,7 +32,9 @@
 //! k-mer of a sequence is never its threading start. Both are the reference's behaviour.
 
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashSet};
+use std::ops::Range;
 
 use crate::fx_hash::{FxHashMap, FxHashSet};
 
@@ -106,6 +108,8 @@ impl Vertex {
 pub struct Edge {
     pub source: usize,
     pub target: usize,
+    /// The target's last base, which every base of every read is held against.
+    suffix: u8,
     pub is_ref: bool,
     pub multiplicity: i32,
     current_single_sample: i32,
@@ -123,7 +127,13 @@ enum Kept {
 }
 
 impl Edge {
-    fn new(source: usize, target: usize, is_ref: bool, multiplicity: i32, capacity: usize) -> Edge {
+    fn new(
+        (source, target): (usize, usize),
+        suffix: u8,
+        is_ref: bool,
+        multiplicity: i32,
+        capacity: usize,
+    ) -> Edge {
         let single_sample = if capacity == 1 {
             Kept::One(multiplicity)
         } else {
@@ -134,6 +144,7 @@ impl Edge {
         Edge {
             source,
             target,
+            suffix,
             is_ref,
             multiplicity,
             current_single_sample: multiplicity,
@@ -173,79 +184,226 @@ impl Edge {
     }
 }
 
-/// `determineNonUniqueKmers`: the k-mers of a sequence that came earlier in it, one sequence after
-/// another. A k-mer of A, C, G and T alone is two bits a base, which tells k-mers apart as their
-/// bytes do; anything else is compared as bytes.
-#[derive(Default)]
-pub(crate) struct RepeatedKmers {
-    /// An open-addressing set of codes. A slot belongs to the sequence whose number it carries, so
-    /// nothing is cleared between sequences.
-    slots: Vec<(u64, u64)>,
-    sequence: u64,
+/// `determineNonUniqueKmers`: the k-mers that come twice in one sequence, one sequence after another
+/// and the reference first. A k-mer of A, C, G and T alone is two bits a base, which tells k-mers
+/// apart as their bytes do; a sequence with anything else in it is compared as bytes.
+///
+/// A k-mer the reference has twice is known from the reference. So a read need not be taken k-mer by
+/// k-mer where it follows the reference: there it can only repeat a k-mer by coming back to a place
+/// it was at before.
+struct RepeatedKmers<'a> {
+    k: usize,
+    /// The reference, when its k-mers are in `slots`.
+    reference: &'a [u8],
+    /// An open-addressing set of codes, never more than half full, so a probe ends. A slot belongs to
+    /// the reference or to the sequence whose number it carries, so nothing is cleared in between.
+    slots: Vec<Slot>,
+    sequence: u32,
+    /// The places on the reference the sequence was at.
+    followed: Vec<Range<usize>>,
     repeated: Vec<usize>,
 }
 
-impl RepeatedKmers {
-    /// Where each repeated k-mer of `bases` starts.
-    pub(crate) fn find(&mut self, bases: &[u8], k: usize) -> &[usize] {
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    code: u64,
+    /// The number of the sequence the k-mer was met in, [`REFERENCE`] for the reference's.
+    sequence: u32,
+    /// Where on the reference it is.
+    place: u32,
+}
+
+const REFERENCE: u32 = u32::MAX;
+
+/// The two bits of a base: distinct for A, C, G and T.
+fn bits(base: u8) -> u64 {
+    u64::from((base >> 1) & 3)
+}
+
+/// Whether there is nothing but A, C, G and T.
+fn is_plain(bases: &[u8]) -> bool {
+    let plain = |base: u8| (base == b'A') | (base == b'C') | (base == b'G') | (base == b'T');
+    bases.iter().fold(true, |all, base| all & plain(*base))
+}
+
+/// How many bases two sequences have in common from their start.
+fn shared(a: &[u8], b: &[u8]) -> usize {
+    let blocks = a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0);
+    let same = 16 * blocks.take_while(|(a, b)| a == b).count();
+    let rest = a[same..].iter().zip(&b[same..]);
+    same + rest.take_while(|(a, b)| a == b).count()
+}
+
+impl<'a> RepeatedKmers<'a> {
+    /// For sequences of at most `longest` bases, and where each repeated k-mer of the reference
+    /// starts.
+    fn new(reference: &'a [u8], k: usize, longest: usize) -> (RepeatedKmers<'a>, Vec<usize>) {
+        let mut kmers = RepeatedKmers {
+            k,
+            reference: &[],
+            slots: Vec::new(),
+            sequence: 0,
+            followed: Vec::new(),
+            repeated: Vec::new(),
+        };
+        if (1..=31).contains(&k) {
+            let size = (2 * (reference.len() + longest)).next_power_of_two();
+            kmers.slots = vec![Slot::default(); size];
+        }
+        let repeated = kmers.find(reference).to_vec();
+        if !kmers.slots.is_empty() && is_plain(reference) {
+            for slot in &mut kmers.slots {
+                if slot.sequence == kmers.sequence {
+                    slot.sequence = REFERENCE;
+                }
+            }
+            kmers.reference = reference;
+        }
+        (kmers, repeated)
+    }
+
+    /// Where a k-mer of `bases` starts that came before, but for those the reference has twice.
+    fn find(&mut self, bases: &[u8]) -> &[usize] {
+        let k = self.k;
         self.repeated.clear();
-        if bases.len() < k {
-            return &self.repeated;
-        }
-        if !(1..=31).contains(&k) || !bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+        if self.slots.is_empty() || !is_plain(bases) {
             let mut seen = FxHashSet::default();
-            let starts = 0..=bases.len() - k;
+            let starts = 0..(bases.len() + 1).saturating_sub(k);
             self.repeated
-                .extend(starts.filter(|&i| !seen.insert(&bases[i..i + k])));
+                .extend(starts.filter(|&at| !seen.insert(&bases[at..at + k])));
             return &self.repeated;
-        }
-        // At most half full, so a probe ends.
-        let size = (2 * bases.len()).next_power_of_two();
-        if self.slots.len() < size {
-            self.slots = vec![(0, 0); size];
-            self.sequence = 0;
         }
         self.sequence += 1;
-        let last = self.slots.len() - 1;
-        let mask = (1u64 << (2 * k)) - 1;
-        let mut code = 0u64;
-        for (i, base) in bases.iter().enumerate() {
-            let bits = match base {
-                b'A' => 0,
-                b'C' => 1,
-                b'G' => 2,
-                _ => 3,
+        self.followed.clear();
+        let mut at = 0;
+        while at + k <= bases.len() {
+            let start = bases[at..at + k - 1].iter();
+            let mut code = start.fold(0, |code, base| (code << 2) | bits(*base));
+            // One base more at a time, up to a k-mer of the reference.
+            let place = loop {
+                code = ((code << 2) | bits(bases[at + k - 1])) & ((1 << (2 * k)) - 1);
+                match self.place(code, at) {
+                    Place::Reference(place) => break place,
+                    Place::Before => self.repeated.push(at),
+                    Place::New => {}
+                }
+                at += 1;
+                if at + k > bases.len() {
+                    return &self.repeated;
+                }
             };
-            code = ((code << 2) | bits) & mask;
-            if i + 1 < k {
-                continue;
+            let kmers = 1 + shared(&bases[at + k..], &self.reference[place + k..]);
+            let follows = place..place + kmers;
+            for before in &self.followed {
+                let twice = before.start.max(place)..before.end.min(follows.end);
+                self.repeated.extend(twice.map(|on| at + on - place));
             }
-            // Fibonacci hashing: the product's high half spreads the code over the slots.
-            let mut slot = (code.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & last;
-            loop {
-                if self.slots[slot].1 != self.sequence {
-                    self.slots[slot] = (code, self.sequence);
-                    break;
-                }
-                if self.slots[slot].0 == code {
-                    self.repeated.push(i + 1 - k);
-                    break;
-                }
-                slot = (slot + 1) & last;
-            }
+            self.followed.push(follows);
+            at += kmers;
         }
         &self.repeated
     }
+
+    /// Whether a k-mer is the reference's or came before in the sequence; it did from here on.
+    fn place(&mut self, code: u64, at: usize) -> Place {
+        let last = self.slots.len() - 1;
+        // Fibonacci hashing: the product's high half spreads the code over the slots.
+        let mut slot = (code.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & last;
+        loop {
+            let held = &mut self.slots[slot];
+            if held.sequence != self.sequence && held.sequence != REFERENCE {
+                *held = Slot {
+                    code,
+                    sequence: self.sequence,
+                    place: at as u32,
+                };
+                return Place::New;
+            }
+            if held.code == code {
+                return match held.sequence {
+                    REFERENCE => Place::Reference(held.place as usize),
+                    _ => Place::Before,
+                };
+            }
+            slot = (slot + 1) & last;
+        }
+    }
 }
 
-/// `SequenceForKmers`.
+enum Place {
+    /// On the reference, at this place of it.
+    Reference(usize),
+    /// Earlier in the sequence.
+    Before,
+    New,
+}
+
+/// `ReadThreadingGraph.determineNonUniqueKmers` over a sequence is not empty.
+pub(crate) fn has_non_unique_kmers(sequence: &[u8], kmer_size: usize) -> bool {
+    !RepeatedKmers::new(sequence, kmer_size, 0).1.is_empty()
+}
+
+/// `SequenceForKmers`: a run of usable bases, and those of its read before it.
 #[derive(Debug, Clone)]
 struct SequenceForKmers {
-    sequence: Vec<u8>,
+    /// Where the read's bases begin in [`ReadThreadingGraph::bases`].
+    read: usize,
     start: usize,
     stop: usize,
     count: i32,
     is_ref: bool,
+}
+
+/// The reference once it was threaded into the empty graph: its k-mer `i` is vertex `i`, and edge `i`,
+/// which goes on from there, is the first out of it. A sequence that goes the same way is counted by
+/// where it joins and where it leaves.
+#[derive(Default)]
+struct ReferenceWalk<'a> {
+    bases: &'a [u8],
+    /// How many more go along each edge than along the one before, and one more for the end.
+    changes: Vec<i32>,
+    /// Whether anything but the one edge of the reference leads to each vertex, or nothing does.
+    entered: Vec<bool>,
+}
+
+impl ReferenceWalk<'_> {
+    /// How many bases a sequence shares with the reference on from `vertex`, each a step of
+    /// `extendChainByOne` along the reference's edges.
+    fn follow(&mut self, vertex: usize, bases: &[u8], k: usize, count: i32) -> usize {
+        if vertex + 1 >= self.changes.len() {
+            return 0;
+        }
+        let along = shared(bases, &self.bases[vertex + k..]);
+        if along > 0 {
+            self.changes[vertex] += count;
+            self.changes[vertex + along] -= count;
+        }
+        along
+    }
+
+    /// `increaseCountsInMatchedKmers` from a vertex of the reference, back to the first that is
+    /// entered from elsewhere; false from any other vertex.
+    fn come_from(&mut self, vertex: usize, k: usize, count: i32) -> bool {
+        let Some(entered) = self.entered.get(..=vertex) else {
+            return false;
+        };
+        let back = entered.iter().rev().take(k - 1);
+        let along = back.take_while(|entered| !**entered).count();
+        self.changes[vertex - along] += count;
+        self.changes[vertex] -= count;
+        true
+    }
+
+    /// Adds what the sequences followed so far to the edges' counts.
+    fn count(&mut self, edges: &mut [Edge]) {
+        let mut count = 0;
+        for (edge, change) in self.changes.iter_mut().enumerate() {
+            count += std::mem::take(change);
+            if count != 0 {
+                edges[edge].inc_multiplicity(count);
+            }
+        }
+    }
 }
 
 /// `ReadThreadingGraph`.
@@ -266,6 +424,8 @@ pub struct ReadThreadingGraph {
     incoming: Vec<EdgeList>,
     /// `pending`, a `LinkedHashMap` from sample to its sequences.
     pending: Vec<(String, Vec<SequenceForKmers>)>,
+    /// The bases of the pending sequences, one read after the other.
+    bases: Vec<u8>,
     /// `kmerToVertexMap`, a `LinkedHashMap`: the entries in insertion order (`None` once removed),
     /// and an index into them.
     /// The vertex of each tracked k-mer, whose sequence is the k-mer.
@@ -307,6 +467,7 @@ impl ReadThreadingGraph {
             outgoing: Vec::new(),
             incoming: Vec::new(),
             pending: Vec::new(),
+            bases: Vec::new(),
             kmer_entries: Vec::new(),
             kmer_index: FxHashMap::default(),
             non_unique: FxHashSet::default(),
@@ -436,18 +597,26 @@ impl ReadThreadingGraph {
                 "Invalid count {count}"
             )));
         }
-        let entry = SequenceForKmers {
-            sequence: sequence.to_vec(),
-            start,
-            stop,
-            count,
-            is_ref,
-        };
-        match self.pending.iter_mut().find(|(name, _)| name == sample) {
-            Some((_, list)) => list.push(entry),
-            None => self.pending.push((sample.to_string(), vec![entry])),
-        }
+        let read = self.bases.len();
+        self.bases.extend_from_slice(&sequence[..stop]);
+        self.push_sequence(
+            sample,
+            SequenceForKmers {
+                read,
+                start,
+                stop,
+                count,
+                is_ref,
+            },
+        );
         Ok(())
+    }
+
+    fn push_sequence(&mut self, sample: &str, sequence: SequenceForKmers) {
+        match self.pending.iter_mut().find(|(name, _)| name == sample) {
+            Some((_, list)) => list.push(sequence),
+            None => self.pending.push((sample.to_string(), vec![sequence])),
+        }
     }
 
     /// `addRead(read, header)`: each maximal run of usable bases at least `k` long, as its own
@@ -458,26 +627,55 @@ impl ReadThreadingGraph {
         bases: &[u8],
         qualities: &[u8],
     ) -> Result<(), GraphError> {
-        let mut last_good: Option<usize> = None;
-        for end in 0..=bases.len() {
-            if end == bases.len() || !self.base_is_usable_for_assembly(bases[end], qualities[end]) {
-                if let Some(start) = last_good {
-                    if end - start >= self.kmer_size {
-                        self.add_sequence_for_sample(sample, bases, start, end, 1, false)?;
-                    }
+        let qualities = &qualities[..bases.len()];
+        let read = self.bases.len();
+        let mut end = 0;
+        while end < bases.len() {
+            let start = end;
+            end += self.usable_bases(&bases[start..], &qualities[start..]);
+            if end > start && end - start >= self.kmer_size {
+                if self.already_built {
+                    return Err(GraphError::AlreadyBuilt);
                 }
-                last_good = None;
-            } else if last_good.is_none() {
-                last_good = Some(end);
+                let copied = self.bases.len() - read;
+                self.bases.extend_from_slice(&bases[copied..end]);
+                self.push_sequence(
+                    sample,
+                    SequenceForKmers {
+                        read,
+                        start,
+                        stop: end,
+                        count: 1,
+                        is_ref: false,
+                    },
+                );
             }
+            // Past the base that ended the run.
+            end += 1;
         }
         Ok(())
+    }
+
+    /// How many bases are usable one after the other from the first on, sixteen at a time for as
+    /// long as all of them are.
+    fn usable_bases(&self, bases: &[u8], qualities: &[u8]) -> usize {
+        let usable =
+            |(base, quality): (&u8, &u8)| self.base_is_usable_for_assembly(*base, *quality);
+        let (blocks, _) = bases.as_chunks::<16>();
+        let blocks = blocks.iter().zip(qualities.as_chunks::<16>().0);
+        let all = |(bases, qualities): &(&[u8; 16], &[u8; 16])| {
+            let block = bases.iter().zip(*qualities);
+            block.fold(true, |all, base| all & usable(base))
+        };
+        let sure = 16 * blocks.take_while(all).count();
+        let rest = bases[sure..].iter().zip(&qualities[sure..]);
+        sure + rest.take_while(|base| usable(*base)).count()
     }
 
     /// `baseIsUsableForAssembly`: not an `N` (upper case only, as `BaseUtils.Base.N.base` is), and
     /// at the minimum quality.
     fn base_is_usable_for_assembly(&self, base: u8, quality: u8) -> bool {
-        base != b'N' && quality >= self.min_base_quality
+        (base != b'N') & (quality >= self.min_base_quality)
     }
 
     /// `buildGraphIfNecessary`.
@@ -490,20 +688,26 @@ impl ReadThreadingGraph {
             self.non_unique = self.determine_non_uniques();
         }
 
-        // `shouldRemoveReadsAfterGraphConstruction()`: the linked graph keeps them, to thread
-        // junction trees.
-        let pending = if self.linked {
-            self.pending.clone()
-        } else {
-            std::mem::take(&mut self.pending)
-        };
+        let bases = std::mem::take(&mut self.bases);
+        let pending = std::mem::take(&mut self.pending);
+        // Room for the reference and for as many k-mers more, which most graphs stay within.
+        let first = pending.iter().flat_map(|(_, sequences)| sequences).next();
+        self.reserve(2 * first.map_or(0, |sequence| sequence.stop));
+        let mut reference = ReferenceWalk::default();
         for (_, sequences) in &pending {
             for sequence in sequences {
-                self.thread_sequence(sequence)?;
+                let bases = &bases[sequence.read..][..sequence.stop];
+                self.thread_sequence(sequence, bases, &mut reference)?;
             }
+            reference.count(&mut self.edges);
             for edge in &mut self.edges {
                 edge.flush_single_sample_multiplicity();
             }
+        }
+        // `shouldRemoveReadsAfterGraphConstruction()`: the linked graph keeps them, to thread
+        // junction trees.
+        if self.linked {
+            (self.pending, self.bases) = (pending, bases);
         }
         self.already_built = true;
         for vertex in self.kmer_entries.iter().flatten() {
@@ -512,18 +716,41 @@ impl ReadThreadingGraph {
         Ok(())
     }
 
+    fn reserve(&mut self, more: usize) {
+        self.vertices.reserve(more);
+        self.vertex_alive.reserve(more);
+        self.outgoing.reserve(more);
+        self.incoming.reserve(more);
+        self.edges.reserve(more);
+        self.edge_alive.reserve(more);
+        self.kmer_entries.reserve(more);
+        self.kmer_index.reserve(more);
+    }
+
     /// `determineNonUniques`: every k-mer seen twice within any one pending sequence.
     fn determine_non_uniques(&self) -> FxHashSet<Vec<u8>> {
         let k = self.kmer_size;
+        let sequences = || self.pending.iter().flat_map(|(_, sequences)| sequences);
+        // `determineNonUniqueKmers` starts at 0, not at `start`.
+        let bases = |sequence: &SequenceForKmers| &self.bases[sequence.read..][..sequence.stop];
+        let reference = sequences().find(|sequence| sequence.is_ref);
+        let reference = reference.map_or(&[][..], bases);
+        let longest = sequences().map(|sequence| sequence.stop).max();
+
         let mut non_unique = FxHashSet::default();
-        let mut repeats = RepeatedKmers::default();
-        for (_, sequences) in &self.pending {
-            for sequence in sequences {
-                // `determineNonUniqueKmers` starts at 0, not at `start`.
-                let bases = &sequence.sequence[..sequence.stop];
-                for &start in repeats.find(bases, k) {
-                    non_unique.insert(bases[start..start + k].to_vec());
-                }
+        let mut keep = |bases: &[u8], starts: &[usize]| {
+            non_unique.extend(starts.iter().map(|&start| bases[start..start + k].to_vec()));
+        };
+        let (mut kmers, repeated) = RepeatedKmers::new(reference, k, longest.unwrap_or(0));
+        keep(reference, &repeated);
+        let mut sequences = sequences().peekable();
+        while let Some(sequence) = sequences.next() {
+            // Of a read's runs, each holds the bases of those before it.
+            if sequences
+                .peek()
+                .is_none_or(|next| next.read != sequence.read)
+            {
+                keep(bases(sequence), kmers.find(bases(sequence)));
             }
         }
         non_unique
@@ -531,13 +758,13 @@ impl ReadThreadingGraph {
 
     /// `findStart`: 0 for the reference, else the first position in `start .. stop - k` whose
     /// k-mer may start a thread.
-    fn find_start(&self, sequence: &SequenceForKmers) -> Option<usize> {
+    fn find_start(&self, sequence: &SequenceForKmers, bases: &[u8]) -> Option<usize> {
         if sequence.is_ref {
             return Some(0);
         }
         let k = self.kmer_size;
         let end = sequence.stop.checked_sub(k)?;
-        (sequence.start..end).find(|&i| self.is_threading_start(&sequence.sequence[i..i + k]))
+        (sequence.start..end).find(|&i| self.is_threading_start(&bases[i..i + k]))
     }
 
     /// `isThreadingStart`.
@@ -554,49 +781,64 @@ impl ReadThreadingGraph {
         }
     }
 
-    /// `threadSequence`.
-    fn thread_sequence(&mut self, sequence: &SequenceForKmers) -> Result<(), GraphError> {
-        let Some(start) = self.find_start(sequence) else {
+    /// `threadSequence`, given the sequence's bases up to its stop.
+    fn thread_sequence<'a>(
+        &mut self,
+        sequence: &SequenceForKmers,
+        bases: &'a [u8],
+        reference: &mut ReferenceWalk<'a>,
+    ) -> Result<(), GraphError> {
+        let Some(start) = self.find_start(sequence, bases) else {
             return Ok(());
         };
         let k = self.kmer_size;
-        let starting = self.get_or_create_kmer_vertex(&sequence.sequence[start..start + k]);
+        let first = self.vertices.is_empty();
+        let mut vertex = self.get_or_create_kmer_vertex(&bases[start..start + k], true);
 
         // `INCREASE_COUNTS_BACKWARDS`.
-        let original = self.vertices[starting].sequence.clone();
-        if k >= 2 {
-            self.increase_counts_in_matched_kmers(
-                sequence.count,
-                starting,
-                &original,
-                k as isize - 2,
-            );
+        let before = &bases[start..start + k - 1];
+        if self.increase_counts_through_branches || !reference.come_from(vertex, k, sequence.count)
+        {
+            self.increase_counts_in_matched_kmers(sequence.count, vertex, before);
         }
 
         if sequence.is_ref {
             if self.ref_source.is_some() {
                 return Err(GraphError::TwoRefSources);
             }
-            self.reference_path = Some(vec![starting]);
-            self.ref_source = Some(sequence.sequence[sequence.start..sequence.start + k].to_vec());
+            self.reference_path = Some(vec![vertex]);
+            self.ref_source = Some(bases[sequence.start..sequence.start + k].to_vec());
         }
 
-        let mut vertex = starting;
-        if sequence.stop >= k {
-            for i in start + 1..=sequence.stop - k {
-                vertex = self.extend_chain_by_one(
-                    vertex,
-                    &sequence.sequence,
-                    i,
-                    sequence.count,
-                    sequence.is_ref,
-                )?;
-                if sequence.is_ref {
-                    if let Some(path) = self.reference_path.as_mut() {
-                        path.push(vertex);
-                    }
+        let mut next = start + 1;
+        while next + k <= bases.len() {
+            let along = reference.follow(vertex, &bases[next + k - 1..], k, sequence.count);
+            if along > 0 {
+                vertex += along;
+                next += along;
+                continue;
+            }
+            vertex =
+                self.extend_chain_by_one(vertex, bases, next, sequence.count, sequence.is_ref)?;
+            if let Some(entered) = reference.entered.get_mut(vertex) {
+                *entered = true;
+            }
+            if sequence.is_ref {
+                if let Some(path) = self.reference_path.as_mut() {
+                    path.push(vertex);
                 }
             }
+            next += 1;
+        }
+        // The linked graph may come back to a vertex, so its reference is not numbered in order.
+        if sequence.is_ref && first && !self.linked {
+            let mut entered = vec![false; bases.len() - k + 1];
+            entered[0] = true;
+            *reference = ReferenceWalk {
+                bases,
+                changes: vec![0; entered.len()],
+                entered,
+            };
         }
         Ok(())
     }
@@ -604,60 +846,49 @@ impl ReadThreadingGraph {
     /// `increaseCountsInMatchedKmers`: walk back along the incoming edges whose source ends in the
     /// base before, adding the sequence's count, while the vertex has one way in (or always, if
     /// counts may go through branches).
-    fn increase_counts_in_matched_kmers(
-        &mut self,
-        count: i32,
-        vertex: usize,
-        original: &[u8],
-        offset: isize,
-    ) {
-        if offset == -1 {
+    fn increase_counts_in_matched_kmers(&mut self, count: i32, vertex: usize, before: &[u8]) {
+        let Some((base, before)) = before.split_last() else {
             return;
-        }
+        };
         // By index: the recursion changes multiplicities, never the incoming lists.
         for index in 0..self.incoming[vertex].len() {
             let edge = self.incoming[vertex][index];
             let previous = self.edges[edge].source;
-            let suffix = self.vertices[previous].suffix();
-            if suffix == original[offset as usize]
+            if self.vertices[previous].suffix() == *base
                 && (self.increase_counts_through_branches || self.incoming[vertex].len() == 1)
             {
                 self.edges[edge].inc_multiplicity(count);
-                self.increase_counts_in_matched_kmers(count, previous, original, offset - 1);
+                self.increase_counts_in_matched_kmers(count, previous, before);
             }
         }
     }
 
-    /// `getOrCreateKmerVertex`.
-    fn get_or_create_kmer_vertex(&mut self, kmer: &[u8]) -> usize {
-        match self.kmer_vertex(kmer, true) {
-            Some(vertex) => vertex,
-            None => self.create_vertex(kmer),
+    /// `getOrCreateKmerVertex`, or `getKmerVertex(kmer, allowRefSource)` and `createVertex` where it
+    /// has none: the vertex that tracks a k-mer, a new one the first time. A k-mer that is not unique
+    /// is not tracked: each time it comes it has a vertex of its own.
+    fn get_or_create_kmer_vertex(&mut self, kmer: &[u8], allow_ref_source: bool) -> usize {
+        let is_ref_source = || self.ref_source.as_deref() == Some(kmer);
+        let sequence = Kmer::from_slice(kmer);
+        if (!allow_ref_source && is_ref_source()) || self.non_unique.contains(kmer) {
+            return self.push_vertex(sequence);
+        }
+        match self.kmer_index.entry(sequence) {
+            Entry::Occupied(entry) => {
+                self.kmer_entries[*entry.get()].expect("a k-mer in the map has a vertex")
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(self.kmer_entries.len());
+                self.kmer_entries.push(Some(self.vertices.len()));
+                self.push_vertex(Kmer::from_slice(kmer))
+            }
         }
     }
 
-    /// `getKmerVertex(kmer, allowRefSource)`.
-    fn kmer_vertex(&self, kmer: &[u8], allow_ref_source: bool) -> Option<usize> {
-        if !allow_ref_source && self.ref_source.as_deref() == Some(kmer) {
-            return None;
-        }
+    /// `getKmerVertex(kmer, true)`.
+    fn kmer_vertex(&self, kmer: &[u8]) -> Option<usize> {
         self.kmer_index
             .get(kmer)
             .and_then(|&entry| self.kmer_entries[entry])
-    }
-
-    /// `createVertex`: a new vertex, tracked unless its k-mer is non-unique or already tracked.
-    fn create_vertex(&mut self, kmer: &[u8]) -> usize {
-        let sequence = Kmer::from_slice(kmer);
-        let vertex = self.push_vertex(sequence.clone());
-        if !self.non_unique.contains(kmer) {
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.kmer_index.entry(sequence)
-            {
-                slot.insert(self.kmer_entries.len());
-                self.kmer_entries.push(Some(vertex));
-            }
-        }
-        vertex
     }
 
     /// `addVertex(new MultiDeBruijnVertex(sequence))`.
@@ -683,34 +914,22 @@ impl ReadThreadingGraph {
         is_ref: bool,
     ) -> Result<usize, GraphError> {
         let next_base = sequence[kmer_start + self.kmer_size - 1];
-        for position in 0..self.outgoing[previous].len() {
-            let edge = self.outgoing[previous][position];
-            let target = self.edges[edge].target;
-            if self.vertices[target].suffix() == next_base {
-                self.edges[edge].inc_multiplicity(count);
-                return Ok(target);
+        for &edge in &self.outgoing[previous] {
+            let edge = &mut self.edges[edge];
+            if edge.suffix == next_base {
+                edge.inc_multiplicity(count);
+                return Ok(edge.target);
             }
         }
 
         let kmer = &sequence[kmer_start..kmer_start + self.kmer_size];
         // `getNextKmerVertexForChainExtension`: the linked graph merges into any tracked k-mer,
         // the reference source's included, and never refuses.
-        if self.linked {
-            let next = match self.kmer_vertex(kmer, true) {
-                Some(vertex) => vertex,
-                None => self.create_vertex(kmer),
-            };
-            self.add_edge(previous, next, is_ref, count);
-            return Ok(next);
-        }
-        let merge = self.kmer_vertex(kmer, false);
-        if is_ref && merge.is_some() {
+        let known = self.vertices.len();
+        let next = self.get_or_create_kmer_vertex(kmer, self.linked);
+        if is_ref && next < known && !self.linked {
             return Err(GraphError::UniqueVertexOnReference);
         }
-        let next = match merge {
-            Some(vertex) => vertex,
-            None => self.create_vertex(kmer),
-        };
         self.add_edge(previous, next, is_ref, count);
         Ok(next)
     }
@@ -718,8 +937,8 @@ impl ReadThreadingGraph {
     fn add_edge(&mut self, source: usize, target: usize, is_ref: bool, multiplicity: i32) {
         let edge = self.edges.len();
         self.edges.push(Edge::new(
-            source,
-            target,
+            (source, target),
+            self.vertices[target].suffix(),
             is_ref,
             multiplicity,
             self.pruning_samples,
@@ -1359,45 +1578,167 @@ mod tests {
         assert!(graph.kmer_to_vertex().all(|(k, _)| k != b"ACGT"));
     }
 
+    /// A number below `bound`, from a linear congruential generator.
+    fn below(state: &mut u64, bound: usize) -> usize {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 33) as usize % bound
+    }
+
+    /// A reference and reads of it: cut short or not, with bases changed, lost and added, and with
+    /// stretches that come twice, all of them of low entropy, so that short k-mers repeat too.
+    fn reference_and_reads(state: &mut u64) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut reference: Vec<u8> = (0..220).map(|_| b"AACGT"[below(state, 5)]).collect();
+        if below(state, 3) == 0 {
+            reference.extend_from_within(100..100 + 35);
+        }
+        if below(state, 8) == 0 {
+            reference[50] = b'N';
+        }
+        let reads = (0..40).map(|_| {
+            let start = below(state, 150);
+            let mut read = reference[start..start + 20 + below(state, 50)].to_vec();
+            for _ in 0..below(state, 4) {
+                let at = below(state, read.len());
+                match below(state, 6) {
+                    0 | 1 => read[at] = b"ACGT"[below(state, 4)],
+                    2 => read.truncate(at + 1),
+                    3 => drop(read.drain(at..read.len().min(at + 5))),
+                    4 => read.extend_from_within(..at),
+                    _ => read.insert(at, b"ACGTN"[below(state, 5)]),
+                }
+                read.push(b'A');
+            }
+            read
+        });
+        let reads = reads.collect();
+        (reference, reads)
+    }
+
     #[test]
-    fn the_two_bit_scan_finds_the_non_unique_kmers_the_bytes_do() {
-        // Low-entropy sequences, so k-mers repeat; one holds an N and takes the byte path.
-        let mut state = 7u64;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            b"AACGT"[(state >> 33) as usize % 5]
-        };
-        // Each sequence ends with a copy of its first 35 bases, so every k up to 35 repeats.
-        let mut sequences: Vec<Vec<u8>> = (0..40)
-            .map(|_| {
-                let mut sequence: Vec<u8> = (0..60).map(|_| next()).collect();
-                sequence.extend_from_within(..35);
-                sequence
-            })
-            .collect();
-        sequences[3][17] = b'N';
-        for k in [3, 10, 25, 31, 32] {
-            let mut graph = ReadThreadingGraph::new(k, 10, 1);
-            let mut expected = FxHashSet::default();
-            for sequence in &sequences {
-                graph.add_sequence(sequence, false).unwrap();
-                let mut seen = HashSet::new();
-                for kmer in sequence.windows(k) {
-                    if !seen.insert(kmer) {
-                        expected.insert(kmer.to_vec());
-                    }
+    fn the_non_unique_kmers_are_those_that_come_twice_in_a_sequence() {
+        let mut state = 7;
+        for round in 0..60 {
+            let (reference, reads) = reference_and_reads(&mut state);
+            for k in [3, 10, 25, 31, 32] {
+                let mut graph = ReadThreadingGraph::new(k, 10, 1);
+                let mut expected = FxHashSet::default();
+                // Without the reference in every third round, and not the first in every fourth.
+                let known = usize::from(round % 3 != 0);
+                let first = if round % 4 == 0 { 5 } else { 0 };
+                let mut sequences: Vec<(&[u8], bool)> =
+                    reads.iter().map(|read| (&read[..], false)).collect();
+                for _ in 0..known {
+                    sequences.insert(first, (&reference, true));
+                }
+                for (sequence, is_ref) in sequences {
+                    graph.add_sequence(sequence, is_ref).unwrap();
+                    let mut seen = HashSet::new();
+                    let kmers = sequence.windows(k);
+                    expected.extend(kmers.filter(|kmer| !seen.insert(*kmer)).map(<[u8]>::to_vec));
+                }
+                assert_eq!(graph.determine_non_uniques(), expected, "{round}, k = {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn following_the_reference_is_going_one_base_at_a_time() {
+        let mut state = 11;
+        let (mut merged, mut branches) = (0, 0);
+        for round in 0..200 {
+            let (reference, reads) = reference_and_reads(&mut state);
+            let mut graph = ReadThreadingGraph::new([4, 10, 25][round % 3], 10, 1 + round % 2);
+            graph.set_threading_start_only_at_existing_vertex(round % 5 == 0);
+            graph.set_increase_counts_through_branches(round % 7 == 0);
+            graph.add_sequence(&reference, true).unwrap();
+            for (index, read) in reads.iter().enumerate() {
+                let sample = ["s1", "s2"][index % 2];
+                let quality = |_| if below(&mut state, 30) == 0 { 5 } else { 30 };
+                let qualities: Vec<u8> = read.iter().map(quality).collect();
+                graph.add_read(sample, read, &qualities).unwrap();
+            }
+
+            let mut by_base = graph.clone();
+            by_base.non_unique = by_base.determine_non_uniques();
+            let (bases, pending) = (by_base.bases.clone(), by_base.pending.clone());
+            for (_, sequences) in &pending {
+                for sequence in sequences {
+                    let bases = &bases[sequence.read..][..sequence.stop];
+                    by_base
+                        .thread_sequence(sequence, bases, &mut ReferenceWalk::default())
+                        .unwrap();
+                }
+                for edge in &mut by_base.edges {
+                    edge.flush_single_sample_multiplicity();
                 }
             }
-            assert!(!expected.is_empty());
-            assert_eq!(graph.determine_non_uniques(), expected, "k = {k}");
+
+            graph.build_graph_if_necessary().unwrap();
+            let edges = |graph: &ReadThreadingGraph| -> Vec<(usize, usize, bool, i32, i32)> {
+                let edges = graph.edge_ids().map(|edge| graph.edge(edge));
+                edges
+                    .map(|edge| {
+                        let counts = (edge.multiplicity, edge.pruning_multiplicity());
+                        (edge.source, edge.target, edge.is_ref, counts.0, counts.1)
+                    })
+                    .collect()
+            };
+            assert_eq!(edges(&graph), edges(&by_base), "round {round}");
+            let kmers = |graph: &ReadThreadingGraph| -> Vec<Kmer> {
+                let vertices = graph.vertex_ids().map(|vertex| graph.vertex(vertex));
+                vertices.map(|vertex| vertex.sequence.clone()).collect()
+            };
+            assert_eq!(kmers(&graph), kmers(&by_base), "round {round}");
+            assert_eq!(graph.reference_path(), by_base.reference_path());
+            assert!(graph.kmer_to_vertex().eq(by_base.kmer_to_vertex()));
+            let known = reference.len() - graph.kmer_size + 1;
+            let into = |edge: &usize| (graph.edge(*edge).source, graph.edge(*edge).target);
+            let crossing = graph.edge_ids().map(|edge| into(&edge));
+            for (source, target) in crossing {
+                merged += usize::from(source >= known && target < known);
+                branches += usize::from(source < known && target >= known);
+            }
+        }
+        assert!(
+            merged > 500 && branches > 500,
+            "{merged} back into the reference, {branches} out of it"
+        );
+    }
+
+    #[test]
+    fn a_reads_runs_of_usable_bases_are_its_sequences() {
+        let mut state = 5;
+        for _ in 0..200 {
+            let length = below(&mut state, 90);
+            let odd = 1 + below(&mut state, 40);
+            let mut base = || b"ACGTN"[below(&mut state, 5 * odd).saturating_sub(5 * odd - 5)];
+            let bases: Vec<u8> = (0..length).map(|_| base()).collect();
+            let quality = |_| if below(&mut state, odd) == 0 { 9 } else { 10 };
+            let qualities: Vec<u8> = (0..length).map(quality).collect();
+            let mut graph = ReadThreadingGraph::new(3, 10, 1);
+            graph.add_sequence(b"ACGT", true).unwrap();
+            graph.add_read("s1", &bases, &qualities).unwrap();
+
+            let usable = |at: usize| bases[at] != b'N' && qualities[at] >= 10;
+            let starts = (0..length).filter(|&at| usable(at) && (at == 0 || !usable(at - 1)));
+            let runs = starts.map(|start| {
+                let stop = (start..length).find(|&at| !usable(at)).unwrap_or(length);
+                (start, stop, &bases[..stop])
+            });
+            let runs: Vec<_> = runs.filter(|(start, stop, _)| stop - start >= 3).collect();
+            let kept = graph.pending.get(1).map_or(&[][..], |(_, runs)| runs);
+            let kept: Vec<_> = (kept.iter())
+                .map(|run| (run.start, run.stop, &graph.bases[run.read..][..run.stop]))
+                .collect();
+            assert_eq!(kept, runs);
         }
     }
 
     #[test]
     fn the_pruning_multiplicity_keeps_the_largest_per_sample_counts() {
-        let mut edge = Edge::new(0, 1, false, 3, 2);
+        let mut edge = Edge::new((0, 1), b'A', false, 3, 2);
         edge.flush_single_sample_multiplicity();
         edge.inc_multiplicity(1);
         edge.flush_single_sample_multiplicity();

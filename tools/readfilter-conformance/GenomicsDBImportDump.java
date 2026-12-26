@@ -23,6 +23,8 @@
  *     returned\t<label>\t<what the tool returned, escaped>
  *     stdout\t<label>\t<what the tool printed, escaped>
  *     error\t<label>\t<exception class>:<message, escaped, cwd masked>
+ *     died\t<label>\t<the exit status of a JVM the library took down>
+ *     place\t<label>\t<file of the workspace>\t<base64 of what is put there before the update>
  *     dir\t<label>\t<a directory under the run's output, masked>
  *     file\t<label>\t<path under the run's output, masked>\t<base64 of its masked bytes>
  *
@@ -211,6 +213,11 @@ public class GenomicsDBImportDump {
     static final String ONE = line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", ".", "GT", "0/1");
 
     public static void main(final String[] args) throws Exception {
+        if (args.length > 0) {
+            run(args[0], Arrays.copyOfRange(args, 1, args.length));
+            System.out.flush();
+            System.exit(0);
+        }
         Files.createDirectories(DIR);
         input("a.g.vcf", rich());
         input("b.g.vcf", blocks());
@@ -240,7 +247,7 @@ public class GenomicsDBImportDump {
         // A block-compressed input, read through its tabix index.
         final ByteArrayOutputStream compressed = new ByteArrayOutputStream();
         try (htsjdk.samtools.util.BlockCompressedOutputStream stream =
-                new htsjdk.samtools.util.BlockCompressedOutputStream(compressed, (java.io.File) null)) {
+                new htsjdk.samtools.util.BlockCompressedOutputStream(compressed, (java.nio.file.Path) null)) {
             stream.write(blocks().getBytes(StandardCharsets.UTF_8));
         }
         inputBytes("bgz.vcf.gz", compressed.toByteArray());
@@ -346,9 +353,261 @@ public class GenomicsDBImportDump {
         run("workspace-is-a-file", "-V", a, "--genomicsdb-workspace-path", at("map.txt"), "-L", "chr1");
         run("workspace-no-parent", "-V", a, "--genomicsdb-workspace-path", out("workspace-no-parent") + "/no/such", "-L", "chr1");
 
+        later();
+
         // The importer leaves threads behind that instanceMain, unlike main, does not exit past.
         System.out.flush();
         System.exit(0);
+    }
+
+    /** Updates, a header beside the inputs, streams of several samples and sample columns as text. */
+    static void later() throws Exception {
+        final String a = at("a.g.vcf");
+        final String b = at("b.g.vcf");
+        final String c = at("c.g.vcf");
+        final String d = at("d.g.vcf");
+        final String[] both = {"-V", a, "-V", b, "-L", "chr1", "-L", "chr2"};
+        update("update", both, "-V", c, "-V", d);
+        update("update-batches", both, "-V", c, "-V", d, "--batch-size", "1");
+        update("update-consolidated", both, "-V", c, "-V", d, "--consolidate");
+        update("update-batches-consolidated", new String[] {"-V", a, "-V", b, "-V", at("big.g.vcf"), "-L", "chr1:150-5000",
+                "--batch-size", "1"}, "-V", c, "-V", d, "--batch-size", "1", "--consolidate");
+        update("update-outside-consolidated", new String[] {"-V", a, "-L", "chr3", "-L", "chr1:1-10"}, "-V", c, "--consolidate");
+        update("update-merged-contigs-consolidated", new String[] {"-V", a, "-L", "chr1", "-L", "chr2", "-L", "chr3",
+                "--merge-contigs-into-num-partitions", "2"}, "-V", b, "--consolidate");
+        ws("consolidated", "-V", a, "-V", b, "-V", c, "-V", d, "-L", "chr1:150-1500", "--batch-size", "1", "--consolidate");
+        ws("consolidated-one-batch", "-V", a, "-V", b, "-L", "chr1", "--consolidate");
+        update("update-an-mnp", both, "-V", c, "-V", at("mnp.g.vcf"));
+
+        // The workspace's own files, laid out by something else.
+        final String[] one = {"-V", a, "-L", "chr1"};
+        for (final String file : List.of("vidmap.json", "callset.json")) {
+            final String label = "update-relaid-" + file.replace(".json", "");
+            first(label, one);
+            final Path held = Path.of(out(label)).resolve(file);
+            // One line, and a number where the reference writes one as a string.
+            final String text = Files.readString(held).replaceAll("\\s*\n\\s*", " ").replaceAll(": \"([0-9]+)\"([,}\\s])", ": $1$2");
+            Files.writeString(held, text);
+            System.out.printf("place\t%s\t%s\t%s%n", label, file,
+                    Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8)));
+            run(label, "-V", c, "--genomicsdb-update-workspace-path", out(label));
+        }
+
+        first("update-callsets-reversed", both);
+        final Path callsets = Path.of(out("update-callsets-reversed")).resolve("callset.json");
+        final List<String> entries = java.util.regex.Pattern.compile("\\{\\s*\"sample_name\"[^}]*\\}")
+                .matcher(Files.readString(callsets)).results().map(java.util.regex.MatchResult::group).collect(Collectors.toList());
+        final String reversed = "{ \"callsets\": [" + entries.get(1) + ", " + entries.get(0) + "] }";
+        Files.writeString(callsets, reversed);
+        System.out.printf("place\tupdate-callsets-reversed\tcallset.json\t%s%n",
+                Base64.getEncoder().encodeToString(reversed.getBytes(StandardCharsets.UTF_8)));
+        run("update-callsets-reversed", "-V", c, "--genomicsdb-update-workspace-path", out("update-callsets-reversed"));
+
+        // A header of its own.
+        input("header.vcf", HEADER.replace("##source=HaplotypeCaller", "##INFO=<ID=EXTRA,Number=1,Type=Integer,Description=\"e\">\n"
+                + "##source=Given") + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tANY\n");
+        input("map_plain.txt", "zed\t" + at("b.g.vcf") + "\nalpha\t" + at("a.g.vcf") + "\n");
+        final String header = at("header.vcf");
+        final String absolute = Path.of(header).toAbsolutePath().toString();
+        ws("header-with-a-map", "--sample-name-map", at("map_plain.txt"), "--header", absolute, "-L", "chr1");
+        ws("header-relative", "--sample-name-map", at("map_plain.txt"), "--header", header, "-L", "chr1");
+        ws("header-with-variant", "-V", a, "--header", absolute, "-L", "chr1");
+        ws("header-with-variant-batches", "-V", a, "-V", b, "--header", absolute, "-L", "chr1", "--batch-size", "1");
+        update("update-header-with-variant", one, "-V", c, "--header", absolute);
+
+        // Streams of several samples.
+        final String columns = HEADER + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tX\tY\tZ\n";
+        input("three.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\tDP=9\tGT:AD:PGT\t0/1:3,4,0:0|1\t0/0:9,0,0:.\t1/1\n"
+                + "chr1\t6\t.\tA\tG,<NON_REF>\t.\t.\t.\tGT\t0/0\t0|1\t./.\n"
+                + "chr1\t8\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t0/0:10:30:9:0,30,450\t0/0:1:3:1:0,3,45\t0/0:2:6:2:0,6,90\n");
+        index("three.g.vcf");
+        input("map_three.txt", "Y\t" + at("three.g.vcf") + "\nX\t" + at("three.g.vcf") + "\n");
+        input("map_other.txt", "other\t" + at("three.g.vcf") + "\nalpha\t" + a + "\n");
+        input("sites.g.vcf", HEADER + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\tDP=9\n");
+        index("sites.g.vcf");
+        input("map_sites.txt", "S\t" + at("sites.g.vcf") + "\n");
+        ws("map-three-samples", "--sample-name-map", at("map_three.txt"), "-L", "chr1");
+        ws("map-another-name", "--sample-name-map", at("map_other.txt"), "-L", "chr1");
+        ws("map-no-sample", "--sample-name-map", at("map_sites.txt"), "-L", "chr1");
+
+        // Sample columns that a parsed genotype does not give back: the stream carries their text.
+        column("ad-missing-inside", "GT:AD", "0/1:1,.,0");
+        column("pl-missing-inside", "GT:PL", "0/1:0,.,2,.,.,.");
+        column("ad-all-missing", "GT:AD", "0/1:.,.,.");
+        column("strings-missing", "GT:PGT:PID:FT", "0/1:.:.:.");
+        column("list-missing", "GT:XS", "0/1:.");
+        column("list-of-missing", "GT:XS", "0/1:.,.");
+        column("ft-list", "GT:FT", "0/1:b;a;b");
+        column("gt-allele-beyond", "GT", "0/7");
+        column("gt-half-missing", "GT", "./1");
+        column("gt-haploid", "GT", "1");
+        column("gt-haploid-missing", "GT", ".");
+        column("gt-triploid", "GT", "0/1/2");
+        column("gt-mixed-phase", "GT", "0/1|2");
+        column("gt-last", "DP:GT", "3:0/1");
+        column("no-gt", "DP:GQ", "3:9");
+        column("trailing-dropped", "GT:AD:DP:GQ:PL", "0/1:1,2,0");
+        column("strings-dropped", "GT:PGT:AD:XS", "0/1");
+        column("empty-value", "GT:AD:DP", "0/1::4");
+        column("all-missing", "GT:AD:DP:GQ:PL:SB:XF", "./.:.:.:.:.:.:.");
+        column("sb-missing", "GT:SB", "0/1:.,.,.,.");
+        column("float-forms", "GT:XF", "0/1:1e-3,.5,-0");
+        column("integer-forms", "GT:XI", "0/1:-1,+2,007");
+        column("no-format", ".", ".");
+
+        // What the library's VCF reader makes of a text it does not like, which can be the end of the
+        // JVM: each in one of its own.
+        alone("gt-leading-phase", "GT", "|0/1");
+        alone("gt-letters", "GT", "0/x");
+        alone("gt-empty", "GT:DP", ":3");
+        alone("gt-dropped", "DP:GT", "3");
+        alone("int-letters", "GT:XI", "0/1:1,x");
+        alone("int-overflow", "GT:XI", "0/1:3000000000,1");
+        alone("int-reserved", "GT:XI", "0/1:-2147483648,1");
+        alone("float-letters", "GT:XF", "0/1:1,x,2");
+        alone("float-names", "GT:XF", "0/1:nan,inf,-Infinity");
+        alone("ad-short", "GT:AD", "0/1:1,2");
+        alone("ad-long", "GT:AD", "0/1:1,2,3,4");
+        alone("sb-short", "GT:SB", "0/1:1,2");
+        alone("dp-two", "GT:DP", "0/1:3,4");
+        alone("undeclared", "GT:ZZ", "0/1:3");
+        alone("more-values", "GT:DP", "0/1:3:4");
+        alone("repeated-key", "GT:DP:DP", "0/1:3:4");
+        alone("one-dot", "GT:DP:AD", ".");
+        alone("empty-list-item", "GT:XI", "0/1:1,,2");
+        alone("trailing-comma", "GT:XI", "0/1:1,");
+        input("three_missing.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\tDP=10;MQ_DP=11;RAW_MQandDP=100,8;AS_RAW_MQ=|2.00|0.00;"
+                + "AS_SB_TABLE=1,2|3,4|5,0;AS_RAW_MQRankSum=|0.5,7|;AS_QUALapprox=|50|0;TREE_SCORE=1.5\t"
+                + "GT:SB:DP:AD:PL:XF:PGT:XI:MIN_DP\t0/1:.:.:.:.:.:.:1:4\t0/1:1,2,3,4:5:1,2,3:0,1,2,3,4,5:1,2,3:0|1:1,2:5\t1\n");
+        index("three_missing.g.vcf");
+        input("map_missing.txt", "X\t" + at("three_missing.g.vcf") + "\n");
+        ownJvm("map-three-missing", "--sample-name-map", at("map_missing.txt"), "-L", "chr1");
+        // What a query does not add up is every sample's whole, and what it does is shared out.
+        input("three_ranks.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\tDP=10;BaseQRankSum=1.5;ReadPosRankSum=nan;TREE_SCORE=2.5;NI=7,8;NF=2.5;"
+                + "MLEAC=4,0;MLEAF=0.5,0.1;QUALapprox=100;VarDP=11;RAW_GT_COUNT=7,8,9;F2=1.5,2.5\tGT\t0/1\t0/1\t0/1\n");
+        index("three_ranks.g.vcf");
+        input("map_ranks.txt", "X\t" + at("three_ranks.g.vcf") + "\nY\t" + at("three_ranks.g.vcf") + "\n");
+        ownJvm("map-three-ranks", "--sample-name-map", at("map_ranks.txt"), "-L", "chr1");
+        // An INFO value is the record's own text to the library, whatever Java would make of it.
+        for (final String value : List.of("nan", "-NaN", "+NAN", "inf", "-Infinity", "+INF", "infinity", "1e400",
+                "1.5f", "1.5d", "0x1p3", "5.", ".5", "1e39", "1e-50", "-0", "1.5x",
+                "1e", "2e+", "-", "+.5", "1e5e5", "x", "")) {
+            info("float", "BaseQRankSum=" + value + ";F2=1," + value + ";NF=" + value + ",1," + value, value);
+        }
+        for (final String value : List.of("+5", "007", "0x10", "1.5", "2147483647", "2147483648", "-2147483648", "-2147483647",
+                "-2147483641", "-2147483640", "99999999999999999999", "-", "-7x", "x", "")) {
+            info("int", "MQ_DP=" + value + ";RAW_MQandDP=1," + value + ";RAW_GT_COUNT=" + value + ",1,2;NI=3," + value + ",4", value);
+        }
+        input("one_missing.g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".",
+                "AS_RAW_MQ=|2.00|0.00;AS_VarDP=|7|0", "GT", "0/1")));
+        index("one_missing.g.vcf");
+        ownJvm("one-missing", "-V", at("one_missing.g.vcf"), "-L", "chr1");
+        ownJvm("merged-contigs-but-one", "-V", a, "-V", b, "-L", "chr1", "-L", "chr3", "--merge-contigs-into-num-partitions", "1");
+        input("three_dropped.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\t.\tGT:PGT:DP:XI:XF:SB\t0/1\t0/0:0|1:3:1,2:1,2,3:1,2,3,4\t1:1|0\n"
+                + "chr1\t6\t.\tA\tC,<NON_REF>\t.\t.\t.\tDP:GT\t3\t4:0/1\t5\n"
+                + "chr1\t7\t.\tA\tC,<NON_REF>\t.\t.\t.\tGT:PGT\t0:\t0/1:0|1\t0/1/1:0|1|1\n"
+                + "chr1\t8\t.\tA\tC,<NON_REF>\t.\t.\t.\tDP:XI:PGT\t3\t4\t5\n");
+        index("three_dropped.g.vcf");
+        input("three_dropped_floats.g.vcf", columns
+                + "chr1\t8\t.\tA\tC,<NON_REF>\t.\t.\t.\tDP:XI:XF:PGT\t3\t4\t5\n");
+        index("three_dropped_floats.g.vcf");
+        input("map_dropped_floats.txt", "X\t" + at("three_dropped_floats.g.vcf") + "\n");
+        input("map_dropped.txt", "X\t" + at("three_dropped.g.vcf") + "\n");
+        input("three_without.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\t.\tDP:GT\t3\t4\t5\n");
+        index("three_without.g.vcf");
+        input("map_without.txt", "X\t" + at("three_without.g.vcf") + "\n");
+        ownJvm("map-three-gt-dropped", "--sample-name-map", at("map_without.txt"), "-L", "chr1");
+        input("three_short.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\t.\tGT:AD\t0/1:.\t0/0:.\t1/1:.\n");
+        index("three_short.g.vcf");
+        input("map_short.txt", "X\t" + at("three_short.g.vcf") + "\n");
+        ownJvm("map-three-short", "--sample-name-map", at("map_short.txt"), "-L", "chr1");
+        ownJvm("map-three-dropped", "--sample-name-map", at("map_dropped.txt"), "-L", "chr1");
+        ownJvm("map-three-dropped-floats", "--sample-name-map", at("map_dropped_floats.txt"), "-L", "chr1");
+        // Columns out of the names' order: htsjdk parses such genotypes as it reads them, and the
+        // stream then has them encoded again.
+        input("unsorted.g.vcf", HEADER + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tZ\tX\n"
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\tDP=9\tGT:XI:AD:PGT:FT\t0/1:+7,08:3,4,0:.:b;a\t0/0:1:9,0,0:0|0:PASS\n"
+                + "chr1\t8\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t0|0:10:30:9:0,30,450\t0/0:1:3:1:0,3,45\n");
+        index("unsorted.g.vcf");
+        input("map_unsorted.txt", "X\t" + at("unsorted.g.vcf") + "\nZ\t" + at("unsorted.g.vcf") + "\n");
+        ownJvm("map-unsorted", "--sample-name-map", at("map_unsorted.txt"), "-L", "chr1");
+        input("info_short.g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", "MLEAC=1", "GT", "0/1")));
+        index("info_short.g.vcf");
+        ownJvm("info-short", "-V", at("info_short.g.vcf"), "-L", "chr1");
+    }
+
+    /** One record with those INFO fields, in a JVM of its own. */
+    static void info(final String kind, final String fields, final String value) throws Exception {
+        final String label = "info-" + kind + "-" + (value.isEmpty() ? "empty" : value);
+        input(label + ".g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", fields, "GT", "0/1")));
+        index(label + ".g.vcf");
+        ownJvm(label, "-V", at(label + ".g.vcf"), "-L", "chr1");
+    }
+
+    /** {@link #column} in a JVM of its own. */
+    static void alone(final String label, final String format, final String value) throws Exception {
+        final String name = columnFile(label, format, value);
+        ownJvm("column-" + label, "-V", at(name), "-L", "chr1");
+    }
+
+    /** {@link #ws} in a JVM of its own, or {@code died\t<label>\t<exit status>}. */
+    static void ownJvm(final String label, final String... rest) throws Exception {
+        final List<String> argv = new ArrayList<>(Arrays.asList(rest));
+        argv.add("--genomicsdb-workspace-path");
+        argv.add(out(label));
+        final List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), "GenomicsDBImportDump", label));
+        command.addAll(argv);
+        final Path rows = Files.createTempFile("rows", ".txt");
+        final int status = new ProcessBuilder(command).redirectOutput(rows.toFile())
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start().waitFor();
+        if (status == 0) {
+            System.out.print(Files.readString(rows));
+        } else {
+            argv.add(0, "GenomicsDBImport");
+            System.out.printf("argv\t%s\t%s%n", label, ReferenceQueryDump.escape(masked(String.join("\t", argv))));
+            System.out.printf("died\t%s\t%d%n", label, status);
+        }
+    }
+
+    /** One record with that sample column, imported from a file of its own. */
+    static void column(final String label, final String format, final String value) throws Exception {
+        ws("column-" + label, "-V", at(columnFile(label, format, value)), "-L", "chr1");
+    }
+
+    static String columnFile(final String label, final String format, final String value) throws Exception {
+        final String name = "column-" + label + ".g.vcf";
+        input(name, vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", "DP=3", format, value)));
+        index(name);
+        return name;
+    }
+
+    static void index(final String name) {
+        new Main().instanceMain(new String[] {"IndexFeatureFile", "-I", at(name)});
+    }
+
+    /** The import that makes the workspace of the update `label`. */
+    static void first(final String label, final String... rest) throws Exception {
+        final List<String> argv = new ArrayList<>(Arrays.asList(rest));
+        argv.add("--genomicsdb-workspace-path");
+        argv.add(out(label));
+        Files.createDirectories(DIR.resolve("out").resolve(label));
+        run(label + "-first", argv.toArray(new String[0]));
+    }
+
+    static void update(final String label, final String[] made, final String... rest) throws Exception {
+        first(label, made);
+        final List<String> argv = new ArrayList<>(Arrays.asList(rest));
+        argv.add("--genomicsdb-update-workspace-path");
+        argv.add(out(label));
+        run(label, argv.toArray(new String[0]));
     }
 
     static String at(final String name) {
@@ -380,7 +639,7 @@ public class GenomicsDBImportDump {
         final List<String> argv = new ArrayList<>();
         argv.add("GenomicsDBImport");
         argv.addAll(Arrays.asList(rest));
-        System.out.printf("argv\t%s\t%s%n", label, ReferenceQueryDump.escape(String.join("\t", argv)));
+        System.out.printf("argv\t%s\t%s%n", label, ReferenceQueryDump.escape(masked(String.join("\t", argv))));
         final Path outDir = DIR.resolve("out").resolve(label);
         Files.createDirectories(outDir);
         final ByteArrayOutputStream outBytes = new ByteArrayOutputStream();
@@ -483,7 +742,7 @@ public class GenomicsDBImportDump {
         final byte[] raw = Files.readAllBytes(path);
         final String name = path.getFileName().toString();
         if (name.equals("vcfheader.vcf")) {
-            return new String(raw, StandardCharsets.UTF_8).replaceAll("Date=\"[^\"]*\"", "Date=\"<masked>\"")
+            return masked(new String(raw, StandardCharsets.UTF_8).replaceAll("Date=\"[^\"]*\"", "Date=\"<masked>\""))
                     .getBytes(StandardCharsets.UTF_8);
         }
         if (name.equals("__array_schema.tdb")) {

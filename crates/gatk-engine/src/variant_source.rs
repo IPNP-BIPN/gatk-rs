@@ -49,6 +49,7 @@
 //! - `let Some(x) = y else { ... }` unwraps `y` or takes the early exit in the braces;
 //! - a `trait` is a Java interface.
 
+use crate::contig_spans::ContigSpans;
 use crate::interval::SimpleInterval;
 
 /// The location of one feature, which is all the traversal looks at: Java's `Locatable`, with
@@ -110,6 +111,10 @@ pub fn traverse<'a, T: Located>(
         return features.iter().collect();
     };
 
+    // The index's part, once for all the intervals: each query then looks only where its interval
+    // is, and finds what a scan of every feature would.
+    let spans = ContigSpans::new(features);
+
     let mut emitted: Vec<&'a T> = Vec::new();
     let mut previous: Option<&SimpleInterval> = None;
 
@@ -124,10 +129,7 @@ pub fn traverse<'a, T: Located>(
             Some(&intervals[index - 1])
         };
 
-        for feature in features {
-            if !current.overlaps(feature.contig(), feature.start(), feature.stop()) {
-                continue;
-            }
+        for feature in spans.overlapping(current) {
             // The novelty test: one interval of memory, so a feature can be emitted more than once
             // when the intervals are not the sorted, non-overlapping list the class asks for.
             let novel = match previous {

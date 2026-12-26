@@ -152,7 +152,7 @@ public class RecordTransformDump {
         header.addProgramRecord(existing);
 
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             for (int i = 0; i < 6; i++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("r" + i);
@@ -225,7 +225,7 @@ public class RecordTransformDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

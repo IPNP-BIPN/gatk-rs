@@ -230,16 +230,8 @@ pub fn update_mask_by_solitary_intervals(
     count_passing(mask)
 }
 
-/// One interval of the output.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Interval {
-    /// The contig.
-    pub contig: String,
-    /// One-based inclusive start.
-    pub start: i32,
-    /// One-based inclusive end.
-    pub end: i32,
-}
+/// One interval of the output, one-based and closed.
+pub type Interval = crate::model_segments_models::Span;
 
 /// The Picard interval list: a SAM header, then five tab-separated columns per interval.
 ///

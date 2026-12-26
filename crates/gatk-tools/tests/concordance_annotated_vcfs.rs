@@ -141,7 +141,9 @@ fn routed(text: &str, file: AnnotatedVcf) -> Vec<(String, String)> {
             &eval.reference,
             &eval.alternates,
         )
-    }) {
+    })
+    .unwrap()
+    {
         for (target, side) in writes(step.state) {
             if target != file {
                 continue;
