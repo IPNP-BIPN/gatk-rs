@@ -393,6 +393,18 @@ def write_edges(out, contigs):
         ['##INFO=<ID=SOR2,Number=A,Type=Float,Description="x">'],
     )
     write("multiple_values", [site(300, base(300), alt(300), "MQ=1,2")])
+    write("blank_line", plain[:1] + [""] + plain[1:])
+    write("blank_end", plain + [""])
+    write("odd_lines", plain, [
+        "##FILTER=plain", "##contig=plain", "##INFO=plain", "##FORMAT=plain", "##note=x,IDX=3", "##note=x,IDX=3>",
+        '##FILTER=<ID=placed,Description="A place",IDX=40>', '##FILTER=<ID=text,Description="A place",IDX=x>',
+        '##FILTER=<ID=under,Description="A place",IDX=-1>',
+        '##FILTER=<ID=spaced,Description="A place",IDX= 41>', '##FILTER=<ID=tail,Description="A place",IDX=9z>',
+        '##INFO=<Number=1,Type=Integer,Description="No ID">', "##contig=<length=5>",
+        '##INFO=<ID=wide,Number=1,Type=Integer,Description="A place",IDX=300>',
+    ])
+    write("taken_place", plain, ['##FILTER=<ID=bare,Description="At 0, which PASS has",IDX=>'])
+    write("taken_contig", plain, ["##contig=<ID=k,IDX=4>", "##contig=<ID=l,IDX=4>"])
     write_types(write, site, base, alt)
     # Not a single line of any of them is one of the 71, which stay where they are.
     assert body
@@ -429,7 +441,9 @@ def write_types(write, site, base, alt):
     pos = 200
     for values in lists:
         records.append(site(pos, base(pos), alt(pos), f"IL={values}", layout="GT:IL", one=f"0/1:{column(values)}", two="0/1:5"))
-        pos += 1
+        # The 1D score of c1:203 is on a rounding boundary, one side or the other by the CPU
+        # (tools/reports/limits.json, nvscorevariants-bits).
+        pos += 2 if pos == 202 else 1
     for values in texts:
         records.append(site(pos, base(pos), alt(pos), f"ST={values};DB", layout="GT:ST:CH", one=f"0/1:{values}:c", two="0/1:zz:."))
         pos += 1
@@ -454,6 +468,8 @@ def write_types(write, site, base, alt):
         site(501, base(501), alt(501), "CNN_1D=3;DP=4"),
     ]
     write("types", records, extra)
+    # Those that pysam can write as BCF, less the empty text the port's copy of a BCF refuses.
+    write("widths", [record for record in records[:-1] if "ST=;" not in record], extra)
     write("gt_letters", [site(300, base(300), alt(300), one="a/b")])
     write("gt_half", [site(300, base(300), alt(300), one="0/")])
     write("gt_empty", [site(300, base(300), alt(300), layout="GT:DP", one=":3", two="0/1:4")])
@@ -478,6 +494,7 @@ def write_types(write, site, base, alt):
 BINARY = [
     "variants", "symbolic", "empty", "gatk_header", "breakend", "end_tag", "not_a_number",
     "short_samples", "multiple_values", "types", "gt_dropped", "scored_integer", "scored_string", "scored_float",
+    "blank_end", "odd_lines", "widths",
 ]
 
 
@@ -491,7 +508,7 @@ def write_binary(out):
                     with pysam.VariantFile(path, mode, header=vcf.header) as copy:
                         for record in vcf:
                             copy.write(record)
-            except OSError:
+            except (OSError, ValueError):
                 # Not one that it can write.
                 os.remove(path)
     plain = gzip.decompress(open(f"{out}/end_tag.bcf", "rb").read())

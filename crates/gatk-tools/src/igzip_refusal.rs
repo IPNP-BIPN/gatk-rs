@@ -192,6 +192,8 @@ mod tests {
         assert_eq!(walk(&[1, 5, 0, 5, 0]), Err(BLOCK));
         // A stored block cut after two of its five bytes.
         assert_eq!(walk(&[1, 5, 0, 0xfa, 0xff, 1, 2]), Ok(2));
+        // A stored block, then one of no type.
+        assert_eq!(walk(&[0, 2, 0, 0xfd, 0xff, 1, 2, 7]), Err(BLOCK));
         // Fixed codes: 3 bases back before anything was written, then a length code of none.
         let bits = |text: &str| -> Vec<u8> {
             let bits: Vec<u8> = text

@@ -641,3 +641,27 @@ impl Read for Members {
         Ok(0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A set of them is read by GATK given the memory: the refusal is of the length alone.
+    #[test]
+    fn only_a_contig_longer_than_an_array_can_be_is_out_of_memory() {
+        let class = |size: i64| {
+            let entry = Entry {
+                contig: "c".to_string(),
+                size,
+                location: 3,
+                bases_per_line: 60,
+                bytes_per_line: 61,
+            };
+            let mut read = |_: &mut [u8], _: i64| Err(Thrown::non_user("read", ""));
+            let ended = whole_sequence(&entry, &mut read, &mut |_| ());
+            ended.expect_err("nothing is read").exception
+        };
+        assert_eq!(class(i64::from(i32::MAX) - 2), "read");
+        assert_eq!(class(i64::from(i32::MAX) - 1), "java.lang.OutOfMemoryError");
+    }
+}

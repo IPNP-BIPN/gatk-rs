@@ -652,6 +652,11 @@ impl PairHmmLikelihoodEngine {
                     }
                 }
             }
+            // The native kernel is called once every read has its penalties.
+            let refused = match refused {
+                Some(error) if native.is_some() => return Err(error),
+                refused => refused,
+            };
             let hmm_reads: Vec<HmmRead<'_>> = (processed.iter().zip(&imputed))
                 .map(|(read, (insertion, deletion, gap_continuation))| HmmRead {
                     bases: &read.bases,
@@ -699,10 +704,7 @@ impl PairHmmLikelihoodEngine {
                 .into_iter()
                 .flatten()
                 .collect(),
-                // The penalties of every read come first, and no read is no call.
-                Some(_) if refused.is_some() || hmm_reads.is_empty() => {
-                    vec![Vec::new(); haplotypes.len()]
-                }
+                Some(_) if hmm_reads.is_empty() => vec![Vec::new(); haplotypes.len()],
                 Some(kernel) => {
                     let flags = pd.iter().map(|pd| pd.alternate_bases.as_slice());
                     let pairs: Vec<_> = views.iter().copied().zip(flags).collect();
@@ -710,10 +712,10 @@ impl PairHmmLikelihoodEngine {
                         crate::pd_pair_hmm::gkl_likelihoods(kernel, &pairs, &hmm_reads)
                             .map_err(LikelihoodEngineError::Thrown)?;
                     // GKL's PairHMM leaves the thread flushing subnormals to zero, which its
-                    // PDPairHMM then does too; no answer over 2^-1920 can hold one.
+                    // PDPairHMM then does too.
                     let native =
                         matches!(self.arguments.pair_hmm, PairHmmImplementation::Native(_));
-                    if native && scored.iter().flatten().any(|&answer| answer < -578.0) {
+                    if native && reach_subnormals(&scored) {
                         return Err(LikelihoodEngineError::Thrown(
                             "gatk_rs::PortLimitation: a read is so unlikely that the native \
                              PDPairHMM reaches subnormal numbers, which --pair-hmm-implementation \
@@ -735,12 +737,7 @@ impl PairHmmLikelihoodEngine {
                         .collect()
                 }
             };
-            let answered = if native.is_some() && refused.is_some() {
-                0
-            } else {
-                hmm_reads.len()
-            };
-            for (r, read) in hmm_reads.iter().enumerate().take(answered) {
+            for (r, read) in hmm_reads.iter().enumerate() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     let likelihood = std::mem::replace(&mut answers[a][r], Ok(0.0))
                         .map_err(LikelihoodEngineError::Thrown)?;
@@ -790,6 +787,11 @@ impl PairHmmLikelihoodEngine {
         self.filter_poorly_modeled(&mut result, &hmm_qualities)?;
         Ok(result)
     }
+}
+
+/// Whether a sum behind one of these answers may have held a subnormal, as none over 2^-1920 did.
+fn reach_subnormals(answers: &[Vec<f64>]) -> bool {
+    answers.iter().flatten().any(|&answer| answer < -578.0)
 }
 
 pub fn log10_min_true_likelihood(length: usize, maximum_error_per_base: f64, cap: bool) -> f64 {
@@ -958,6 +960,12 @@ fn for_each_tandem_repeat_length(bases: &[u8], mut each: impl FnMut(usize, i32))
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_under_two_to_the_minus_1920_may_hide_a_subnormal() {
+        assert!(!reach_subnormals(&[vec![0.0, -577.9], vec![]]));
+        assert!(reach_subnormals(&[vec![0.0], vec![0.0, -578.1]]));
+    }
 
     #[test]
     fn every_offset_has_the_repeat_length_found_there() {

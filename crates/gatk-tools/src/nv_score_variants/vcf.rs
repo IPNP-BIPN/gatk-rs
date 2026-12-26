@@ -96,6 +96,7 @@
 //!   `.find(..)` are `anyMatch` and `findFirst` with the predicate inline.
 //! - A function's last expression, with no `;`, is its return value.
 
+use super::Stop;
 use std::collections::HashMap;
 
 /// A header line's `Type`.
@@ -193,6 +194,20 @@ fn structured_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// `bcf_hdr_set_idx`: the place asked for, unless another ID has it, or the one after the last.
+fn free_place<'a>(
+    taken: impl Iterator<Item = &'a i32> + Clone,
+    asked: Option<i32>,
+) -> Result<i32, Stop> {
+    match asked {
+        Some(place) if taken.clone().any(|held| *held == place) => Err(Stop::Python(format!(
+            "ValueError: the header gives IDX={place} to two IDs"
+        ))),
+        Some(place) => Ok(place),
+        None => Ok(taken.max().map_or(0, |last| last + 1)),
+    }
+}
+
 // `impl Header { ... }` holds the methods of `Header`; Java would write them inside the class.
 impl Header {
     /// `bcf_hdr_parse`: the `##` lines in file order, and the `#CHROM` line.
@@ -203,7 +218,7 @@ impl Header {
     /// Because it is added before the rest of the input and `Header::add_line` keeps the first of
     /// two lines with one ID, a PASS line anywhere but first in the input is dropped, whatever its
     /// description says. A file with no `##` lines at all gets the same two lines.
-    pub fn parse(meta: &[&str], columns: &str) -> Header {
+    pub fn parse(meta: &[&str], columns: &str) -> Result<Header, Stop> {
         // `..Header::default()` fills every field not named with its empty value.
         let mut header = Header {
             samples: columns.split('\t').skip(9).map(str::to_string).collect(),
@@ -219,16 +234,16 @@ impl Header {
                     header.lines.push((*line).to_string());
                 } else {
                     header.lines.push("##fileformat=VCFv4.2".to_string());
-                    header.add_line(line, &mut seen);
+                    header.add_line(line, &mut seen)?;
                 }
                 // The filter every header has, whatever it says about it later.
                 header.add_line(
                     "##FILTER=<ID=PASS,Description=\"All filters passed\">",
                     &mut seen,
-                );
+                )?;
                 continue;
             }
-            header.add_line(line, &mut seen);
+            header.add_line(line, &mut seen)?;
         }
         // Still `first`: there were no `##` lines at all.
         if first {
@@ -236,9 +251,9 @@ impl Header {
             header.add_line(
                 "##FILTER=<ID=PASS,Description=\"All filters passed\">",
                 &mut seen,
-            );
+            )?;
         }
-        header
+        Ok(header)
     }
 
     /// The ID at a place of BCF's dictionary.
@@ -248,10 +263,12 @@ impl Header {
     }
 
     /// `bcf_hdr_register_hrec`: `id` gets `place`, or the next one, unless it has one.
-    fn register(&mut self, id: &str, place: Option<i32>) {
-        let next = self.ids.values().max().map_or(0, |last| last + 1);
-        let place = place.unwrap_or(next);
-        self.ids.entry(id.to_string()).or_insert(place);
+    fn register(&mut self, id: &str, place: Option<i32>) -> Result<(), Stop> {
+        if !self.ids.contains_key(id) {
+            let place = free_place(self.ids.values(), place)?;
+            self.ids.insert(id.to_string(), place);
+        }
+        Ok(())
     }
 
     /// `bcf_hdr_add_hrec`, which ignores what it already has.
@@ -261,42 +278,56 @@ impl Header {
     /// **How**: a structured `FILTER`, `INFO`, `FORMAT` or `contig` line is identified by its
     /// `ID`; any other line by its whole value. A line whose key and identity were seen before is
     /// dropped, so the **first** definition of an ID wins, both for what is printed and for the
-    /// `Type` the records are parsed with. A line with no `=` is dropped.
-    fn add_line(&mut self, line: &str, seen: &mut Vec<(String, String)>) {
-        let Some(equals) = line.find('=') else { return };
+    /// `Type` the records are parsed with. A line with no `=` is dropped, and so is one of the
+    /// four without an `ID` or whose `IDX` is not a number.
+    fn add_line(&mut self, line: &str, seen: &mut Vec<(String, String)>) -> Result<(), Stop> {
+        let Some(equals) = line.find('=') else {
+            return Ok(());
+        };
         // `line[2..equals]`: the text between the leading `##` and the first `=`.
         let key = line[2..equals].to_string();
-        let structured = line[equals + 1..].starts_with('<');
+        let of_dictionary = ["FILTER", "INFO", "FORMAT", "contig"].contains(&key.as_str());
         // Where a BCF's header says the ID is in its dictionary, which a VCF's does not print.
-        let place = line
-            .rfind(",IDX=")
-            .filter(|_| structured && line.ends_with('>'));
-        let (line, place) = match place.map(|at| (at, line[at + 5..line.len() - 1].parse().ok())) {
-            Some((at, Some(place))) => (&*format!("{}>", &line[..at]), Some(place)),
-            _ => (line, None),
-        };
-        // A `match` arm with `if` (a guard) only matches when the condition also holds.
-        let identity = match key.as_str() {
-            "FILTER" | "INFO" | "FORMAT" | "contig" if structured => {
-                structured_field(line, "ID").unwrap_or_default().to_string()
+        let (line, place) = match structured_field(line, "IDX") {
+            None => (line, None),
+            Some(text) => {
+                let bare = line.strip_suffix(&*format!(",IDX={text}>"));
+                let Some(bare) = bare.filter(|_| of_dictionary) else {
+                    return Err(Stop::Limitation(format!(
+                        "the header line {line} has an IDX where htslib writes none"
+                    )));
+                };
+                // `strtol`, to which no digit at all is a zero.
+                let number = match text {
+                    "" => Some(0),
+                    text => text.trim_start().parse().ok(),
+                };
+                let Some(place) = number.filter(|place| (0..i32::MAX - 1).contains(place)) else {
+                    return Ok(());
+                };
+                (&*format!("{bare}>"), Some(place))
             }
+        };
+        let identity = match structured_field(line, "ID") {
+            Some(id) if of_dictionary => id.to_string(),
+            None if of_dictionary => return Ok(()),
             _ => line[equals + 1..].to_string(),
         };
         // `|(k, i)| ...` is a closure, Java's `(k, i) -> ...`; `*k` reads through the reference.
         if seen.iter().any(|(k, i)| *k == key && *i == identity) {
-            return;
+            return Ok(());
         }
         match key.as_str() {
-            "FILTER" if structured => {
+            "FILTER" => {
                 self.filters.push(identity.clone());
-                self.register(&identity, place);
+                self.register(&identity, place)?;
             }
-            "contig" if structured => {
+            "contig" => {
                 self.contigs.push(identity.clone());
-                let next = self.contig_ids.iter().max().map_or(0, |last| last + 1);
-                self.contig_ids.push(place.unwrap_or(next));
+                let place = free_place(self.contig_ids.iter(), place)?;
+                self.contig_ids.push(place);
             }
-            "INFO" | "FORMAT" if structured => {
+            "INFO" | "FORMAT" => {
                 let kind = match structured_field(line, "Type") {
                     Some("Integer") => Kind::Integer,
                     Some("Float") => Kind::Float,
@@ -312,7 +343,7 @@ impl Header {
                     Some(text) => text.parse().map_or(Number::Variable, Number::Fixed),
                 };
                 let definition = Definition { kind, number };
-                self.register(&identity, place);
+                self.register(&identity, place)?;
                 if key == "INFO" {
                     self.info.insert(identity.clone(), definition);
                 } else {
@@ -323,6 +354,7 @@ impl Header {
         }
         seen.push((key, identity));
         self.lines.push(line.to_string());
+        Ok(())
     }
 
     /// `header.info.add`, which leaves a line it already has where it is.
@@ -344,10 +376,10 @@ impl Header {
     ///
     /// `false` when the input already defines the ID, which `header.info.add` refuses.
     pub fn add_info(&mut self, id: &str, description: &str) -> bool {
-        if self.info.contains_key(id) {
+        // The place after the last is always free.
+        if self.info.contains_key(id) || self.register(id, None).is_err() {
             return false;
         }
-        self.register(id, None);
         self.info.insert(
             id.to_string(),
             Definition {

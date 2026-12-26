@@ -373,21 +373,15 @@ impl<'a> Names<'a> {
         arguments: &[Value],
     ) -> Result<Held<'a>, JexlError> {
         if let Held::Indexed(holder, getter) = held {
-            // `x.0` and `x['a']` hand the getter a number or a text; it has no method of its own but
-            // `get` and `set`.
+            // `x.0` and `x['a']` hand the getter a number or a text, as `x.get('a')` does. Its `set`
+            // finds no setter, which is answered as a method that is not there.
             let none = || JexlError::Invocation(format!("no method {method}"));
             let index = match (method.strip_prefix('.'), arguments) {
                 (Some(number), _) => number.parse().ok().map(Value::Int),
-                (None, [index]) if method == jexl::ELEMENT => Some(index.clone()),
+                (None, [index]) if [jexl::ELEMENT, "get"].contains(&method) => Some(index.clone()),
                 _ => None,
             };
-            let index = match index {
-                Some(index) => index,
-                None if ["get", "set"].contains(&method) => {
-                    return Err(unknown("indexed property", method))
-                }
-                None => return Err(none()),
-            };
+            let index = index.ok_or_else(none)?;
             // Of a getter's forms, the engine asks the one with a single argument.
             let taken = match getter.as_str() {
                 "getGenotype" => matches!(index, Value::Str(_) | Value::Int(_)),

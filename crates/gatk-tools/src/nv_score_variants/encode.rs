@@ -852,7 +852,8 @@ mod tests {
             .collect();
         let of = |lines: &[String]| {
             let meta: Vec<&str> = lines.iter().map(String::as_str).collect();
-            let header = Header::parse(&meta, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");
+            let header = Header::parse(&meta, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+                .unwrap_or_else(|_| panic!("a header"));
             let record =
                 Record::parse(&header, "chr20\t10\t.\tA\tC\t50\tPASS\tDP=7").expect("a record");
             annotations(&record, &header.info)

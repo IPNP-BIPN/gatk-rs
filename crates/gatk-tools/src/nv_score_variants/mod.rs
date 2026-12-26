@@ -162,7 +162,7 @@ impl Variants {
             let line = read_line(path, &mut lines)?.ok_or_else(invalid)?;
             if line.starts_with("#CHROM") {
                 let meta: Vec<&str> = meta.iter().map(String::as_str).collect();
-                break Header::parse(&meta, &line);
+                break Header::parse(&meta, &line)?;
             }
             if line.starts_with("##") {
                 meta.push(line);
@@ -228,13 +228,8 @@ impl Iterator for Variants {
         if self.binary {
             return self.binary_record().transpose();
         }
-        loop {
-            match read_line(&self.path, &mut self.reader).transpose()? {
-                Ok(line) if line.is_empty() => {}
-                Ok(line) => return Some(Record::parse(&self.header, &line).map_err(Stop::Python)),
-                Err(stop) => return Some(Err(stop)),
-            }
-        }
+        let line = read_line(&self.path, &mut self.reader).transpose()?;
+        Some(line.and_then(|line| Record::parse(&self.header, &line).map_err(Stop::Python)))
     }
 }
 

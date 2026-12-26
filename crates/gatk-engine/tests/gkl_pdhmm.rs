@@ -16,15 +16,23 @@ fn bytes(hex: &str) -> Vec<u8> {
     pairs.map(|p| digit(p[0]) << 4 | digit(p[1])).collect()
 }
 
+/// The dump `GKL_PDHMM_DUMP` names, or the golden and what a CPU with AVX-512 answered.
+fn dumps() -> Vec<String> {
+    if let Ok(path) = std::env::var("GKL_PDHMM_DUMP") {
+        return vec![std::fs::read_to_string(path).expect("the dump")];
+    }
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../gatk-tools/tests/data");
+    ["gkl_pdhmm.txt.gz", "gkl_pdhmm_avx512.txt.gz"]
+        .map(|name| corpus::read_golden(&data.join(name)))
+        .to_vec()
+}
+
 #[test]
 fn every_likelihood_has_gkls_bits() {
-    let text = match std::env::var("GKL_PDHMM_DUMP") {
-        Ok(path) => std::fs::read_to_string(path).expect("the dump"),
-        Err(_) => corpus::read_golden(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../gatk-tools/tests/data/gkl_pdhmm.txt.gz"),
-        ),
-    };
+    dumps().iter().for_each(|text| replay(text));
+}
+
+fn replay(text: &str) {
     let rows = |kind: &str, case: &str| -> Vec<Vec<Vec<u8>>> {
         let start = format!("{kind}\t{case}\t");
         text.lines()

@@ -485,6 +485,28 @@ public class GenomicsDBImportDump {
         index("three_missing.g.vcf");
         input("map_missing.txt", "X\t" + at("three_missing.g.vcf") + "\n");
         ownJvm("map-three-missing", "--sample-name-map", at("map_missing.txt"), "-L", "chr1");
+        // What a query does not add up is every sample's whole, and what it does is shared out.
+        input("three_ranks.g.vcf", columns
+                + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\tDP=10;BaseQRankSum=1.5;ReadPosRankSum=nan;TREE_SCORE=2.5;NI=7,8;NF=2.5;"
+                + "MLEAC=4,0;MLEAF=0.5,0.1;QUALapprox=100;VarDP=11;RAW_GT_COUNT=7,8,9;F2=1.5,2.5\tGT\t0/1\t0/1\t0/1\n");
+        index("three_ranks.g.vcf");
+        input("map_ranks.txt", "X\t" + at("three_ranks.g.vcf") + "\nY\t" + at("three_ranks.g.vcf") + "\n");
+        ownJvm("map-three-ranks", "--sample-name-map", at("map_ranks.txt"), "-L", "chr1");
+        // An INFO value is the record's own text to the library, whatever Java would make of it.
+        for (final String value : List.of("nan", "-NaN", "+NAN", "inf", "-Infinity", "+INF", "infinity", "1e400",
+                "1.5f", "1.5d", "0x1p3", "5.", ".5", "1e39", "1e-50", "-0", "1.5x",
+                "1e", "2e+", "-", "+.5", "1e5e5", "x", "")) {
+            info("float", "BaseQRankSum=" + value + ";F2=1," + value + ";NF=" + value + ",1," + value, value);
+        }
+        for (final String value : List.of("+5", "007", "0x10", "1.5", "2147483647", "2147483648", "-2147483648", "-2147483647",
+                "-2147483641", "-2147483640", "99999999999999999999", "-", "-7x", "x", "")) {
+            info("int", "MQ_DP=" + value + ";RAW_MQandDP=1," + value + ";RAW_GT_COUNT=" + value + ",1,2;NI=3," + value + ",4", value);
+        }
+        input("one_missing.g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".",
+                "AS_RAW_MQ=|2.00|0.00;AS_VarDP=|7|0", "GT", "0/1")));
+        index("one_missing.g.vcf");
+        ownJvm("one-missing", "-V", at("one_missing.g.vcf"), "-L", "chr1");
+        ownJvm("merged-contigs-but-one", "-V", a, "-V", b, "-L", "chr1", "-L", "chr3", "--merge-contigs-into-num-partitions", "1");
         input("three_dropped.g.vcf", columns
                 + "chr1\t5\t.\tA\tC,<NON_REF>\t.\t.\t.\tGT:PGT:DP:XI:XF:SB\t0/1\t0/0:0|1:3:1,2:1,2,3:1,2,3,4\t1:1|0\n"
                 + "chr1\t6\t.\tA\tC,<NON_REF>\t.\t.\t.\tDP:GT\t3\t4:0/1\t5\n"
@@ -519,6 +541,14 @@ public class GenomicsDBImportDump {
         input("info_short.g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", "MLEAC=1", "GT", "0/1")));
         index("info_short.g.vcf");
         ownJvm("info-short", "-V", at("info_short.g.vcf"), "-L", "chr1");
+    }
+
+    /** One record with those INFO fields, in a JVM of its own. */
+    static void info(final String kind, final String fields, final String value) throws Exception {
+        final String label = "info-" + kind + "-" + (value.isEmpty() ? "empty" : value);
+        input(label + ".g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", fields, "GT", "0/1")));
+        index(label + ".g.vcf");
+        ownJvm(label, "-V", at(label + ".g.vcf"), "-L", "chr1");
     }
 
     /** {@link #column} in a JVM of its own. */

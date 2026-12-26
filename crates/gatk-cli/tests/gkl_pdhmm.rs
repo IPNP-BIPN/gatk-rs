@@ -66,9 +66,11 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
 fn the_native_kernel_gives_the_references_calls() {
     let text = match std::env::var("GKL_PDHMM_DUMP") {
         Ok(path) => std::fs::read_to_string(path).expect("the dump"),
+        // This file is `gkl_pdhmm_avx512` too, over another golden.
         Err(_) => corpus::read_golden(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../gatk-tools/tests/data/gkl_pdhmm.txt.gz"),
+                .join("../gatk-tools/tests/data")
+                .join(concat!(env!("CARGO_CRATE_NAME"), ".txt.gz")),
         ),
     };
     let dir = scratch();
@@ -132,6 +134,25 @@ fn the_native_kernel_gives_the_references_calls() {
             "HaplotypeCaller",
             format!("{scalar} {argument}"),
         ));
+    }
+    let overlap = "--use-pdhmm-overlap-optimization";
+    for (label, arguments) in [
+        ("margin", format!("{scalar} {overlap}")),
+        (
+            "margin-zero",
+            format!("{scalar} {overlap} --allele-informative-reads-overlap-margin 0"),
+        ),
+        (
+            "sample-without-reads",
+            format!("{scalar} --read-filter SampleReadFilter --sample s1"),
+        ),
+        (
+            "native-pair-hmm",
+            scalar.replace(" LOGLESS_CACHING", " AVX_LOGLESS_CACHING"),
+        ),
+    ] {
+        let arguments = format!("{arguments} --pdhmm-results-file");
+        runs.push(plain(label, "HaplotypeCaller", arguments));
     }
     if !has("hc-scalar") {
         runs.retain(|(label, ..)| label.starts_with("hc-avx"));

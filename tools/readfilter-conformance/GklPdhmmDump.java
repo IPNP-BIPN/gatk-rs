@@ -313,6 +313,16 @@ public class GklPdhmmDump {
             HcAllAnnotationsDump.run(dir, more[0], HaplotypeCaller::new, bam, fasta,
                     HcPileupDump.concat(scalar, List.of(more[1], more[2])));
         }
+        // A read whose distance to a haplotype's alleles is the margin, a margin of none, a sample
+        // without a read, and GKL's other PairHMM beside this one.
+        withFile(dir, "margin", "--pdhmm-results-file", bam, fasta,
+                HcPileupDump.concat(scalar, List.of("--use-pdhmm-overlap-optimization")));
+        withFile(dir, "margin-zero", "--pdhmm-results-file", bam, fasta, HcPileupDump.concat(scalar,
+                List.of("--use-pdhmm-overlap-optimization", "--allele-informative-reads-overlap-margin", "0")));
+        withFile(dir, "sample-without-reads", "--pdhmm-results-file", bam, fasta,
+                HcPileupDump.concat(scalar, List.of("--read-filter", "SampleReadFilter", "--sample", "s1")));
+        withFile(dir, "native-pair-hmm", "--pdhmm-results-file", bam, fasta, scalar.stream()
+                .map(word -> word.equals("LOGLESS_CACHING") ? "AVX_LOGLESS_CACHING" : word).toList());
         HcAllAnnotationsDump.run(dir, "memory-zero-no-pdhmm", HaplotypeCaller::new, bam, fasta,
                 HcPileupDump.concat(java, List.of("-L", "chr2:360-440", "--native-dragen-pd-pair-memory-limit", "0")));
     }
