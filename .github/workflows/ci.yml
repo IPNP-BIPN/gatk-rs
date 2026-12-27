@@ -1441,7 +1441,7 @@ jobs:
           sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/gatk.json"))["source"]["sha"])')
           GIT_LFS_SKIP_SMUDGE=1 git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/gatk.git gatk-src
           test "$(git -C gatk-src rev-parse HEAD)" = "$sha"
-          python3 -c 'import json; print(*(w["test"] + "[%d]" % w["index"] for l in json.load(open("tools/reports/limits.json"))["limits"] for w in l.get("witness", []) if "test" in w), sep="\n")' > /tmp/witness-tests
+          python3 -c 'import json; print(*(w["test"] for l in json.load(open("tools/reports/limits.json"))["limits"] for w in l.get("witness", []) if "test" in w), sep="\n")' > /tmp/witness-tests
           python3 tools/coverage/test_resources.py lfs-include --only /tmp/witness-tests > /tmp/lfs-include
           echo "lfs_key=$(sha256sum /tmp/lfs-include | cut -c1-16)" >> "$GITHUB_ENV"
 

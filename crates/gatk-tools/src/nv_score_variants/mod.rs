@@ -24,7 +24,7 @@ use gatk_engine::interval::SimpleInterval;
 use gatk_engine::reads::ReadsDataSource;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The arguments the Java half hands to the script.
 #[derive(Clone, Debug)]
@@ -116,6 +116,33 @@ fn read_bytes(reader: &mut dyn BufRead, count: u32) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
+/// `tbx_seqnames` of the index `tbx_index_load3` finds beside a file: none where it cannot be read.
+fn index_names(path: &str) -> Vec<String> {
+    let names = |index: PathBuf| -> Option<Vec<String>> {
+        let mut text = Vec::new();
+        let blocks = BufReader::new(File::open(index).ok()?);
+        (htsjdk_bgzf::read::BgzfReader::new(blocks).read_to_end(&mut text)).ok()?;
+        // Past the magic, and a CSI's shift, depth and length: the format's six numbers, after
+        // the count of the contigs in a TBI, and the length of the names.
+        let at = match text.get(..4)? {
+            b"TBI\x01" => 32,
+            b"CSI\x01" => 40,
+            _ => return None,
+        };
+        let length = u32::from_le_bytes(text.get(at..at + 4)?.try_into().ok()?) as usize;
+        let names = String::from_utf8_lossy(text.get(at + 4..at + 4 + length)?).into_owned();
+        Some(names.split_terminator('\0').map(str::to_string).collect())
+    };
+    let beside = ["csi", "tbi"].into_iter().flat_map(|extension| {
+        [
+            PathBuf::from(format!("{path}.{extension}")),
+            Path::new(path).with_extension(extension),
+        ]
+    });
+    let index = { beside }.find(|index| index.exists());
+    index.and_then(names).unwrap_or_default()
+}
+
 impl Variants {
     fn open(path: &str) -> Result<Variants, Stop> {
         let failed = |error| failed(path, error);
@@ -157,18 +184,28 @@ impl Variants {
         } else {
             Box::new(&mut reader)
         };
-        let mut meta = Vec::new();
-        let header = loop {
+        let mut meta: Vec<String> = Vec::new();
+        let mut header = loop {
             let line = read_line(path, &mut lines)?.ok_or_else(invalid)?;
-            if line.starts_with("#CHROM") {
+            // `hts_detect_format`.
+            if !binary && meta.is_empty() && !line.starts_with("##fileformat=VCF") {
+                return Err(invalid());
+            }
+            if line.starts_with("#CHROM\t") {
                 let meta: Vec<&str> = meta.iter().map(String::as_str).collect();
                 break Header::parse(&meta, &line)?;
             }
-            if line.starts_with("##") {
+            // `bcf_hdr_parse` goes on without any other line, which `vcf_hdr_read` stops at.
+            if line.starts_with("##") || binary {
                 meta.push(line);
+            } else if !line.is_empty() {
+                return Err(invalid());
             }
         };
         drop(lines);
+        if !binary {
+            header.add_contigs(&index_names(path))?;
+        }
         Ok(Variants {
             path: path.to_string(),
             compressed,
