@@ -5,6 +5,8 @@
 //! declare nor a sample with too many fields is refused. The lines expected here are GATK
 //! 4.7.0.0's, measured on this file.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 const HEADER: &str = "##fileformat=VCFv4.2
 ##INFO=<ID=ExcessHet,Number=1,Type=Float,Description=\"x\">
 ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"x\">
@@ -34,9 +36,12 @@ fn record(index: usize, filter: &str) -> String {
 }
 
 fn run(tool: &str, arguments: &[&str]) -> gatk_cli::Outcome {
+    // The tests run at once, so each run has its own directory.
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "gatk-cli-genotypes-copied-{tool}-{}",
-        arguments.len()
+        "gatk-cli-genotypes-copied-{}-{}",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
