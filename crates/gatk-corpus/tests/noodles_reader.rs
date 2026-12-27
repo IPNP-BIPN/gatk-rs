@@ -473,6 +473,12 @@ type Bam = (Found, sam::Header, Vec<BamRecord>);
 fn compare_bai(found: &Found, bams: &[Bam], report: &mut Report) {
     use csi::binning_index::{BinningIndex, ReferenceSequence as _};
 
+    // noodles reads the -1 bins of `bai-bins-negative` as 4,294,967,295 and reserves 72 GB for them,
+    // which macOS grants and Linux ends the process for.
+    if found.bytes.get(8..12) == Some(&[0xff; 4]) {
+        let what = "noodles reserves room for as many bins as the index says, and it says -1";
+        return report.differ("bai", &found.at, what.to_string());
+    }
     let ours = htsjdk_bam::index::read_bai(&found.bytes);
     let theirs = bam::bai::io::Reader::new(found.bytes.as_slice()).read_index();
     let (ours, theirs) = match (ours, theirs) {
