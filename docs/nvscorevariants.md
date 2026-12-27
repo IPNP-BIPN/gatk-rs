@@ -98,11 +98,17 @@ it, a T with no annotation at c1:203, which GATK scored under the 1D model:
 The record moved to c1:204 on 2026-12-26 and the comparison has no tolerance. Over the fixture's other
 rows, two models and two MKL settings, scores move by up to 5.7e-6 and none prints otherwise.
 
-GATK's own `test2DModel` has two rows on a rounding boundary. 20:110980 scores 1.755499840 at four
-threads and 1.755498886 at one under Rosetta, and prints 1.755 as the port does; GATK prints 1.756 on
-some of the CI's x86-64 runners, and under Rosetta with `MKL_CBWR=COMPATIBLE`, which also turns
-20:287637 from 8.957 into 8.956. No other byte of the file moves. The replay of that test reads those
-two scores as either value (`nvscore-boundary`, proven by `nvscorevariants-bits` in
+GATK's own `test2DModel` has one row on a rounding boundary, 20:110980, and GATK prints it by the CPU
+(CI run 52051852711, 13 thread, kernel and reproducibility settings on each machine):
+
+| CPU | by default | `MKL_CBWR=COMPATIBLE` | the 11 other settings |
+|---|---|---|---|
+| Xeon Platinum 8573C, Xeon 6975P-C | 1.755 | 1.756 | 1.755, and 1.756 under `AVX2,STRICT` |
+| EPYC 9V74, EPYC 7763 | 1.756 | 1.756 | 1.756 |
+| the port, on every host | 1.755 | | |
+
+Under Rosetta it scores 1.755499840 at four threads and 1.755498886 at one. The replay of that test
+reads this one score as either value (`nvscore-boundary`, proven by `nvscorevariants-bits` in
 `tools/reports/limits.json`) and compares the rest as written.
 
 ## What #73 can claim, and what it cannot

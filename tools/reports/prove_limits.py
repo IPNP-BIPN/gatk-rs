@@ -74,7 +74,8 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
     `"java_options": [a, b]` or `"env": [a, b]`, the CPUs each run gets, its JVM options or one
     `NAME=value` of its environment, for an instability that moves from host to host rather than
     from run to run. Both runs must end with `"exit"`, 0 unless the witness is a refusal: one that
-    never got as far as what it is there to show proves nothing. `"within"` keeps, of a zip, the
+    never got as far as what it is there to show proves nothing. `"by_cpu"` records the text each CPU
+    vendor's runs hold, for an answer no setting moves on one CPU. `"within"` keeps, of a zip, the
     members whose names end so: those outside may move for the same cause, and no rule masks them.
     """
     sys.path.insert(0, str(REPO / "tools" / "coverage"))
@@ -132,14 +133,15 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
         seen = {}
 
         def spy(command, **kwargs):
+            asked = tuple(command)
             if cpus is not None and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["--cpus", str(cpus)] + command[2:]
             if options and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["-e", f"JAVA_TOOL_OPTIONS={options}"] + command[2:]
             if env and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["-e", env] + command[2:]
-            seen["result"] = real_run(command, **kwargs)
-            return seen["result"]
+            seen[asked] = real_run(command, **kwargs)
+            return seen[asked]
 
         run_array.subprocess.run = spy
         run_array.FIRED.clear()
@@ -149,7 +151,7 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
             compared = read(answer)
             fired = set(run_array.FIRED)
             # The same run read again, not run again, with one rule left out.
-            run_array.subprocess.run, run_array.clear = lambda *_, **__: seen["result"], lambda _: None
+            run_array.subprocess.run, run_array.clear = lambda command, **_: seen[tuple(command)], lambda _: None
             without = {}
             for rule in rules:
                 run_array.OFF = rule
@@ -161,6 +163,19 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
             run_array.subprocess.run, run_array.clear, run_array.OFF = real_run, real_clear, None
         runs.append({"exit": answer[0], "compared": compared, "without": without, "fired": fired})
     return runs
+
+
+def both_as_recorded(witness, cpu, first, second, rule):
+    """Whether both runs hold, with `rule` left out, what `"by_cpu"` records for this CPU's vendor and
+    not what it records for another: the reference that moves from CPU to CPU and from no run to the
+    next. Each vendor's answer is measured again wherever the proof runs on it."""
+    recorded = witness.get("by_cpu", {})
+    here = {text for vendor, text in recorded.items() if vendor.lower() in cpu.lower()}
+    others = set(recorded.values()) - here
+    texts = [run["without"][rule] for run in (first, second)]
+    return len(here) == 1 and bool(others) and all(
+        text in answer for text in here for answer in texts) and not any(
+        text in answer for text in others for answer in texts)
 
 
 def main(argv):
@@ -201,7 +216,8 @@ def main(argv):
                     equal = first["compared"] == second["compared"]
                     # Left out alone, the rule is all that stands between two runs and one answer.
                     proves = [rule for rule in masks if ended and equal and rule in first["fired"] | second["fired"]
-                              and first["without"][rule] != second["without"][rule]]
+                              and (first["without"][rule] != second["without"][rule]
+                                   or both_as_recorded(witness, report["host"]["cpu"], first, second, rule))]
                     if proves or not equal or not ended:
                         break
                 verdict = {**witness, "exits": exits, "equal_as_compared": equal, "proves": proves,

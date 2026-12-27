@@ -23,7 +23,7 @@ REAL_RUN = subprocess.run
 prove_limits.time = SimpleNamespace(sleep=lambda _: None)  # made-up runs need no second between them
 
 
-def proven(witness, rule, code, stderr="", files=None):
+def proven(witness, rule, code, stderr="", files=None, cpu=""):
     """Whether `rule` ends proven by a witness whose runs write `files` and `stderr`, `{}` being the run's number."""
     count = [0]
 
@@ -41,6 +41,7 @@ def proven(witness, rule, code, stderr="", files=None):
         prove_limits.LIMITS.write_text(json.dumps({"limits": [
             {"id": "x", "tools": [], "rules": [f"run_array:{rule}"], "witness": [witness]}]}))
         run_array.build_fixtures = lambda workdir: workdir.mkdir(parents=True, exist_ok=True) or workdir
+        prove_limits.host = lambda: {"cpu": cpu}
         subprocess.run = run
         try:
             with contextlib.redirect_stdout(io.StringIO()):
@@ -51,6 +52,7 @@ def proven(witness, rule, code, stderr="", files=None):
 
 refusal, output = {"tool": "PileupSpark", "row": 2, "exit": 3}, {"tool": "ReferenceBlockConcordance", "row": 0}
 started = {"x.txt": "# Started on: {}\n"}
+by_cpu, one = {**output, "by_cpu": {"Intel": "on: 1\n", "AMD": "on: 2\n"}}, {"x.txt": "# Started on: 1\n"}
 cases = [
     ("a refusal whose clock moves", True, proven(refusal, "error-log-time", 3, REFUSED)),
     ("an output whose date moves", True, proven(output, "start-time", 0, files=started)),
@@ -59,6 +61,9 @@ cases = [
     ("two equal refusals", False, proven(output, "start-time", 1, "Exception: Cannot read a.bam")),
     ("a date that does not move", False, proven(output, "start-time", 0, files={"x.txt": "# Started on: 1\n"})),
     ("an answer that moves past the rule", False, proven(output, "start-time", 0, files={**started, "y.txt": "{}"})),
+    ("what this vendor's CPUs print", True, proven(by_cpu, "start-time", 0, files=one, cpu="INTEL(R) XEON(R)")),
+    ("what another vendor's print", False, proven(by_cpu, "start-time", 0, files=one, cpu="AMD EPYC 7763")),
+    ("a CPU of neither vendor", False, proven(by_cpu, "start-time", 0, files=one, cpu="arm")),
 ]
 wrong = [f"{what}: said {'proven' if said else 'not proven'}" for what, expected, said in cases if said != expected]
 print("\n".join(wrong) or f"{len(cases)} made-up witnesses judged as they should be")
