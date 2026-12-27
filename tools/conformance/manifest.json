@@ -8869,7 +8869,7 @@
         {
           "dump": "NVScoreVariantsDump",
           "golden": "crates/gatk-tools/tests/data/nvscorevariants.txt.gz",
-          "why": "Frozen from the candidate artefact of run 41550922972, on an Intel Xeon Platinum 8573C with AVX-512, where the port's printed scores and VCFs matched the reference's."
+          "why": "Frozen from the candidate artefact of run 52034547081 (x86-64, AVX-512), byte for byte the dump the port was written against on another host."
         }
       ]
     },
