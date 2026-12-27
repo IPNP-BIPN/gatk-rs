@@ -116,10 +116,14 @@ NORMALISATIONS = {
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
     "as-mq-missing-element": ("mask", "an empty element of INFO `AS_MQ` read as the `.` the port writes for it, "
                                       "and the .md5 of that VCF taken over the text so read"),
+    "nvscore-boundary": ("mask", "NVScoreVariants' score at two records of GATK's test2DModel, read as either of "
+                                 "the two values that GATK prints there"),
 }
 FIRED = set()
 OFF = None  # a rule left out: `tools/reports/prove_limits.py` reads GATK's runs without it to prove it
-ROW = threading.local()  # `fired`: the same for the one replayed row this thread is on, when a replay sets it
+# Per thread, what a replay sets for its one row: `fired`, the same as FIRED for that row, and `ulp`, the
+# last-digit rule limits.json names the test under. An array's rows never go through such a rule.
+ROW = threading.local()
 
 
 def note(rule):
@@ -130,6 +134,11 @@ def note(rule):
     if hasattr(ROW, "fired"):
         ROW.fired.add(rule)
     return rule != OFF
+
+
+def ulp(rule):
+    """Whether the test on this thread is one whose limit rounds these digits."""
+    return rule == getattr(ROW, "ulp", None)
 
 
 def masks():
@@ -563,6 +572,8 @@ def read_output(out_dir, row_args=()):
             raw = as_mq_filled(raw)
         try:
             text = without_start_time(raw.decode("utf-8"))
+            if ulp("nvscore-boundary") and NVSCORE_BOUNDARY.search(text) and note("nvscore-boundary"):
+                text = NVSCORE_BOUNDARY.sub(r"\1<either>", text)
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
         except UnicodeDecodeError:
             masked = bcf_without_date(raw)
@@ -1040,6 +1051,11 @@ def traversals_unordered(raw):
         chosen = min(forward, backward)
         records.append(f"{prefix} {chosen[0]}\n{chosen[1]}")
     return "UNORDERED " + "\n".join(sorted(records))
+
+
+# GATK's `test2DModel` has two scores within MKL's own variation of a rounding boundary. MKL picks its
+# kernels by the CPU, so GATK prints one value or the other there (`nvscorevariants-bits` in limits.json).
+NVSCORE_BOUNDARY = re.compile(r"^(20\t(?:(110980)|287637)\t.*;CNN_2D=)(?(2)1\.75[56]|8\.95[67])(?=\t)", re.MULTILINE)
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)

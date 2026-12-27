@@ -63,6 +63,7 @@ MEASURED = DATA / "measured.json"
 RECORDED = DATA / "recorded.json"
 INPUTS = DATA / "inputs"  # what recorded tests wrote, by the SHA-1 of its content
 MANIFEST = HERE.parent / "conformance" / "manifest.json"
+LIMITS = HERE.parent / "reports" / "limits.json"
 
 # Where the reference's checkout is mounted on both sides; GATK's tests run with it as `user.dir`.
 ROOT = "/work/fixtures"
@@ -2153,9 +2154,17 @@ def chained(steps, program):
         for s in steps)
 
 
+def named_by_limits(key, invocation):
+    """What the limits say under `key` of this test, each limit that names it."""
+    return [limit[key] for limit in json.loads(LIMITS.read_text())["limits"]
+            if invocation["id"] in limit.get(key, {}).get("tests", [])]
+
+
 def run_reference(invocation, workdir, steps):
     """What the test asks of GATK, run in its container: `run_array.run_oracle`'s answer."""
     oracle = f'java {run_array.JAVA_OPENS} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
+    # Read by both sides, the port's after this one on the same thread.
+    run_array.ROW.ulp = next((one["rule"] for one in named_by_limits("last_digits", invocation)), None)
     setup = setup_command(invocation) + chained(earlier_steps(invocation, steps), oracle)
     return run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"], setup=setup, image=invocation.get("image"))
 

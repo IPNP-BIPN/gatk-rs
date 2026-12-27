@@ -76,7 +76,7 @@ The orders behind the zeros:
 ## Whole-tool comparison
 
 `tools/nvscorevariants/NVScoreVariantsDump.py` against `crates/gatk-tools/tests/nv_score_variants_output.rs`:
-**158 runs, 1,439 score rows, every line of the score files, VCFs and BCFs equal, and the same `Tool
+**184 runs, 1,487 score rows, every line of the score files, VCFs and BCFs equal, and the same `Tool
 returned` value** (2026-12-26, GATK 4.7.0.0 under Rosetta). Those include what `create_output_vcf.py` does on the way out: Tool
 returned 1 with a truncated VCF on a symbolic allele without `END`, on an undefined INFO, FILTER, FORMAT
 or contig, on a breakend and on an empty file, and six-digit floats through htslib everywhere else.
@@ -98,9 +98,12 @@ it, a T with no annotation at c1:203, which GATK scored under the 1D model:
 The record moved to c1:204 on 2026-12-26 and the comparison has no tolerance. Over the fixture's other
 rows, two models and two MKL settings, scores move by up to 5.7e-6 and none prints otherwise.
 
-GATK's own `test2DModel` has one row on a rounding boundary: 20:110980 scores 1.755499840 at four
-threads and 1.755498886 at one under Rosetta, and GATK on the CI's x86-64 runner prints 1.756 where the
-port and GATK under Rosetta print 1.755.
+GATK's own `test2DModel` has two rows on a rounding boundary. 20:110980 scores 1.755499840 at four
+threads and 1.755498886 at one under Rosetta, and prints 1.755 as the port does; GATK prints 1.756 on
+some of the CI's x86-64 runners, and under Rosetta with `MKL_CBWR=COMPATIBLE`, which also turns
+20:287637 from 8.957 into 8.956. No other byte of the file moves. The replay of that test reads those
+two scores as either value (`nvscore-boundary`, proven by `nvscorevariants-bits` in
+`tools/reports/limits.json`) and compares the rest as written.
 
 ## What #73 can claim, and what it cannot
 
@@ -170,11 +173,24 @@ at the directory, or put them beside the executable. Without them the tool stops
 output is a `.vcf`, `.vcf.gz` or `.bcf` by its name, as pysam writes them. Three inputs end GATK's
 own run, and the port's with it: a BCF that is not compressed (a segmentation fault, `Tool returned:
 139`), any file under plain gzip, and a record without a FORMAT column under a header that has
-samples. So do a blank line among the records, and a header whose `IDX` gives two IDs one place. A
-FILTER, INFO, FORMAT or contig line without an `ID`, or with an `IDX` that is no number, is dropped as
-htslib drops it. The port refuses in its own words a GPU accelerator, a BCF to BCF copy of a record
-whose bytes are not those htslib gives its values, and an `IDX` elsewhere than at the end of one of
-those four kinds of line.
+samples. So do a blank line among the records, a header whose `IDX` gives two IDs one place, a VCF whose
+first line does not start with `##fileformat=VCF`, a line that starts with neither `##` nor `#CHROM`
+among the header's, and a `#CHROM` line with other columns than the eight, an empty sample name or the
+same name twice.
+
+The header is htslib's reading of the input's, and not a copy of it:
+
+* a line that cannot be read is dropped, and so is a FILTER, INFO, FORMAT or contig line without an
+  `ID`, or with an `IDX` or a contig `length` that is no number;
+* the first of two lines with one key and one `ID` stays, whatever the key (`##ALT`,
+  `##GATKCommandLine`). Quotes are a part of the `ID`;
+* a structured line is printed from its fields, so what follows its `>` goes. `IDX` is left out of a
+  VCF, and stands in a BCF where the input has it or else last;
+* the contigs that the `.tbi` or `.csi` beside a VCF names and its header does not are added.
+
+The port refuses in its own words a GPU accelerator, a BCF to BCF copy of a record whose bytes are not
+those htslib gives its values, and a header whose first line is structured and has no `ID`, which
+htslib repeats at each copy.
 
 For #1021 and #250: no `tch` or runtime is needed, so that evaluation can stop at this result. The cost
 is speed. At first every term of the sums went through a scalar software FMA. The sums now leave out

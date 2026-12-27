@@ -102,7 +102,29 @@
         "stays exact. The other row is in a GATK test: `NVScoreVariantsIntegrationTest#test2DModel`, 20:110980, is",
         "`CNN_2D=1.756` in GATK on the CI runner (run 51693782743) and 1.755 in the port. The same image and",
         "command under Rosetta (2026-12-25) print 1.755, from 1.755499840 at four threads and 1.755498886 at",
-        "one: GATK's own runs lie eight units in the last place apart, two under the 1.7555 that rounds up."
+        "one: GATK's own runs lie eight units in the last place apart, two under the 1.7555 that rounds up.",
+        "`MKL_CBWR=COMPATIBLE` prints 1.756 there too, and 8.956 for 8.957 at 20:287637; `MKL_CBWR=AVX2` prints",
+        "what the default does, and no other byte of the file moves (2026-12-26). The replay reads those two",
+        "scores as either value, and compares everything else as written."
+      ],
+      "rules": [
+        "run_array:nvscore-boundary"
+      ],
+      "last_digits": {
+        "tests": [
+          "NVScoreVariantsIntegrationTest#test2DModel"
+        ],
+        "rule": "nvscore-boundary"
+      },
+      "witness": [
+        {
+          "tool": "NVScoreVariants",
+          "test": "NVScoreVariantsIntegrationTest#test2DModel",
+          "env": [
+            "MKL_CBWR=AVX2",
+            "MKL_CBWR=COMPATIBLE"
+          ]
+        }
       ]
     },
     {
@@ -345,8 +367,7 @@
         },
         {
           "tool": "FindBreakpointEvidenceSpark",
-          "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal",
-          "index": 0,
+          "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal[0]",
           "cpus": [
             4,
             0.05
@@ -358,8 +379,7 @@
         },
         {
           "tool": "HaplotypeCaller",
-          "test": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations",
-          "index": 2
+          "test": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations[2]"
         }
       ]
     },

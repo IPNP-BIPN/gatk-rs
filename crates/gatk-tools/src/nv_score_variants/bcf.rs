@@ -342,10 +342,7 @@ pub fn parse(header: &Header, shared: &[u8], each: &[u8]) -> Option<Record> {
         .collect::<Option<Vec<_>>>()?;
     let alternates = names.split_off(names.len().min(1));
     let (count, kind) = bytes.size()?;
-    let filters = match count {
-        0 => Vec::new(),
-        _ => bytes.integers(count, kind)?,
-    };
+    let filters = bytes.integers(count, kind)?;
     let filters = filters.iter().map(|id| header.name(*id));
     let mut info = Vec::with_capacity(info_count as usize);
     for _ in 0..info_count {
@@ -387,7 +384,18 @@ pub fn parse(header: &Header, shared: &[u8], each: &[u8]) -> Option<Record> {
         record.format.push(key);
     }
     let same = self::record(header, &record).ok()?;
-    record.rewritten = same[8..8 + shared.len().min(same.len() - 8)] != *shared
-        || same[8 + shared.len().min(same.len() - 8)..] != *each;
+    record.rewritten = same[8..].strip_prefix(shared) != Some(each);
     Some(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Type 0 is for no value at all, as `bcf_record_check` has it.
+    #[test]
+    fn values_of_no_type_are_no_integers() {
+        assert_eq!(Bytes(&[]).integers(0, 0), Some(vec![]));
+        assert_eq!(Bytes(&[1, 2]).integers(2, 0), None);
+    }
 }
