@@ -128,10 +128,6 @@ pub struct DatasetEngine {
     pub truth: Option<Vec<VariantContext>>,
     queues: [VecDeque<i32>; 3],
     random: JavaRandom,
-    /// What draws the reads kept of a set above its downsampling count. GATK's draw has no seed, so
-    /// each of its runs keeps other reads: this is one of its answers, the same at every run
-    /// (broadinstitute/gatk#9591), and its own, so that no call depends on a dataset.
-    draws: JavaRandom,
     pub text: String,
 }
 
@@ -142,7 +138,6 @@ impl DatasetEngine {
             truth,
             queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             random: JavaRandom::new(1),
-            draws: JavaRandom::gatk(),
             text: String::new(),
         }
     }
@@ -159,6 +154,11 @@ pub struct Datasets {
     pub read_groups: Vec<String>,
     /// The sequence dictionary's contigs, in order.
     pub contigs: Vec<String>,
+    /// What draws the reads kept of a set above its downsampling count: `Collections.shuffle`'s one
+    /// generator, which both engines draw from. GATK's has no seed, so each of its runs keeps other
+    /// reads: this is one of its answers, the same at every run (broadinstitute/gatk#9591), and no
+    /// call depends on it.
+    pub draws: JavaRandom,
 }
 
 impl Datasets {
@@ -225,6 +225,7 @@ impl Datasets {
                 fragments,
                 haplotypes,
                 contig_index,
+                &mut self.draws,
             )?;
         }
         Ok(())
@@ -301,6 +302,7 @@ fn add_datum(
     fragments: &AlleleLikelihoods<Fragment, Haplotype>,
     haplotypes: &[&Haplotype],
     contig_index: i64,
+    draws: &mut JavaRandom,
 ) -> Result<(), DatasetError> {
     let ref_bases = ReferenceBases::local_bases(reference_window.0, reference_window.1, vc);
     let ref_allele = vc.alleles[0].base_string();
@@ -436,6 +438,8 @@ fn add_datum(
         let (class, message) = e.thrown();
         runtime(class, message)
     })?;
+    // The normal's reads are drawn first, and then left out of the dataset.
+    kept_reads(normal_samples, reads, arguments, &[], draws);
     let tumor_reads = read_vectors(
         vc,
         &tumor_samples,
@@ -444,7 +448,7 @@ fn add_datum(
         arguments,
         &alt_downsample,
         read_groups,
-        &mut engine.draws,
+        draws,
     )?;
 
     for n in 0..num_alt {
@@ -523,21 +527,16 @@ fn add_datum(
 /// One featurized read: `None` where the reference adds a null.
 type ReadVector = Vec<Option<i64>>;
 
-/// `FeaturizedReadSets.getReadVectors` for the tumour: in the call's allele order, each allele's
-/// informative best reads over the samples, downsampled, then featurized.
-#[allow(clippy::too_many_arguments)]
-fn read_vectors(
-    vc: &VariantContext,
+/// Each allele's informative best reads over the samples, in the likelihoods' allele order, cut by the
+/// shuffle to the allele's downsampling count.
+fn kept_reads<'r>(
     samples: &[String],
-    reads: &AlleleLikelihoods<BamRecord, Allele>,
-    fragments: &AlleleLikelihoods<Fragment, Haplotype>,
+    reads: &'r AlleleLikelihoods<BamRecord, Allele>,
     arguments: &DatasetArguments,
     alt_downsample: &[(Allele, usize)],
-    read_groups: &[String],
     draws: &mut JavaRandom,
-) -> Result<Vec<Vec<ReadVector>>, DatasetError> {
-    let allele_count = reads.number_of_alleles();
-    let mut by_allele: Vec<Vec<BamRecord>> = vec![Vec::new(); allele_count];
+) -> Vec<Vec<&'r BamRecord>> {
+    let mut by_allele: Vec<Vec<&BamRecord>> = vec![Vec::new(); reads.number_of_alleles()];
     for sample in samples {
         let Some(s) = reads.index_of_sample(sample) else {
             continue;
@@ -550,7 +549,7 @@ fn read_vectors(
                 continue;
             };
             let evidence = reads.sample_evidence(s).unwrap_or(&[]);
-            by_allele[index].push(evidence[best.evidence_index].clone());
+            by_allele[index].push(&evidence[best.evidence_index]);
         }
     }
     for (index, reads_of_allele) in by_allele.iter_mut().enumerate() {
@@ -568,6 +567,23 @@ fn read_vectors(
             reads_of_allele.truncate(downsample);
         }
     }
+    by_allele
+}
+
+/// `FeaturizedReadSets.getReadVectors` for the tumour: in the call's allele order, each allele's
+/// informative best reads over the samples, downsampled, then featurized.
+#[allow(clippy::too_many_arguments)]
+fn read_vectors(
+    vc: &VariantContext,
+    samples: &[String],
+    reads: &AlleleLikelihoods<BamRecord, Allele>,
+    fragments: &AlleleLikelihoods<Fragment, Haplotype>,
+    arguments: &DatasetArguments,
+    alt_downsample: &[(Allele, usize)],
+    read_groups: &[String],
+    draws: &mut JavaRandom,
+) -> Result<Vec<Vec<ReadVector>>, DatasetError> {
+    let by_allele = kept_reads(samples, reads, arguments, alt_downsample, draws);
     // `bestHaplotypes`: each fragment's reads, the later put winning.
     let mut best_haplotypes: Vec<(BamRecord, Haplotype)> = Vec::new();
     for sample in samples {

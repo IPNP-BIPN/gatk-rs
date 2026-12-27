@@ -757,7 +757,14 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
         ));
     }
     let first = (kept.first()).map(|locus| (place(locus), locus.contig.as_str()));
-    first_refusal(parser, first, whole, shard_size, input_splits(parser))?;
+    first_refusal(
+        parser,
+        first,
+        whole,
+        shard_size,
+        input_splits(parser),
+        (1, 1),
+    )?;
     refuse_vcf_name(&output)?;
     if genotypes {
         // The covering array compares this line of the log.
@@ -1056,7 +1063,14 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
     let first = (records.first()).map(|read| place_of(read, &places, &header));
-    first_refusal(parser, first, &whole, shard_size, input_splits(parser))?;
+    first_refusal(
+        parser,
+        first,
+        &whole,
+        shard_size,
+        input_splits(parser),
+        (1, 1),
+    )?;
     // `getDownsamplingInfo`, asked for once the shards are cut and before the tool's own work.
     options
         .downsampling_info()
@@ -1087,7 +1101,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             options,
             &|_| true,
         )
-        .map_err(locus_task_failure)?;
+        .map_err(|error| locus_task_failure(shuffle, error))?;
         for one in &applied {
             let base = super::base_under(reference.as_mut(), one);
             // `saveAsTextFile` ends every record with a newline of its own, after the tool's.
@@ -1313,12 +1327,15 @@ pub(super) fn shards_of(
 
 /// A read that cannot be piled up (a leading deletion, once WellformedReadFilter is disabled) fails
 /// the task that piles it up, so Spark reports the task, not a user error. The rest is the
-/// driver's.
-fn locus_task_failure(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
+/// driver's. `--shuffle` groups the reads by shard first, a stage of its own.
+fn locus_task_failure(shuffle: bool, error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
     match error {
         gatk_tools::locus_walker::LocusWalkerError::States(error) => {
             let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
-            evidence_task_failure(&format!("{}: {}", error.class(), error.message()))
+            task_failure_in(
+                shuffle.into(),
+                &format!("{}: {}", error.class(), error.message()),
+            )
         }
         error => super::locus_traversal_error(error),
     }
@@ -1327,13 +1344,15 @@ fn locus_task_failure(error: gatk_tools::locus_walker::LocusWalkerError) -> Thro
 /// What `SparkSharder` refuses while the RDD is built, before the tool runs, and `--shuffle` does not:
 /// `first` is the place in the best dictionary and the contig of the first read or variant. With none
 /// `computePartitionReadExtents` leaves nothing, so the first shard's partition index is -1 in
-/// whichever task `parallelize` gave that shard.
+/// whichever task `parallelize` gave that shard. `before` is the stages and the tasks that the tool's
+/// jobs ran until then.
 pub(super) fn first_refusal(
     parser: &Parser,
     first: Option<(Option<usize>, &str)>,
     intervals: &[SimpleInterval],
     shard_size: i32,
     partitions: usize,
+    before: (usize, usize),
 ) -> Result<(), Thrown> {
     // `--strict` cuts the reads a second time, by its regions, and never shuffles that.
     let shuffle = flag(parser, "shuffle");
@@ -1366,8 +1385,9 @@ pub(super) fn first_refusal(
             .find(|i| i * shards / slices < (i + 1) * shards / slices)
             .unwrap_or(0);
         eprintln!(
-            "ERROR Executor - Exception in task {task}.0 in stage 1.0 (TID {})",
-            task + 1
+            "ERROR Executor - Exception in task {task}.0 in stage {}.0 (TID {})",
+            before.0,
+            before.1 + task
         );
         return Err(Thrown::non_user(
             "java.lang.ArrayIndexOutOfBoundsException",
@@ -2515,19 +2535,34 @@ fn sv_partitioned_metadata(
 /// A failure of a task, which the log names once the run ends by it: one that was only read ahead of
 /// what ended it is not in there, whatever the threads.
 pub(super) fn evidence_task_failure(message: &str) -> Thrown {
+    task_failure_in(0, message)
+}
+
+/// [`evidence_task_failure`] past the tool's first shuffles: `stage` is how many ran before, of one
+/// task each, which is also the number of the task.
+/// shortcut: a stage of several tasks counts as one, until a comparison reads the number there.
+fn task_failure_in(stage: u32, message: &str) -> Thrown {
     Thrown::non_user(
         "org.apache.spark.SparkException",
-        format!("{TASK_FAILED}{message}"),
+        format!("{TASK_FAILED}{stage}{ONCE}{message}"),
     )
 }
 
-/// What a job whose task threw starts its message with, over the exception's class and message.
-const TASK_FAILED: &str = "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: ";
+/// What a job whose task threw starts its message with, around the stage and over the exception's
+/// class and message.
+const TASK_FAILED: &str = "Job aborted due to stage failure: Task 0 in stage ";
+const ONCE: &str = ".0 failed 1 times: ";
+
+/// The stage and the cause of what [`task_failure_in`] made.
+fn failed_stage(thrown: &Thrown) -> Option<(&str, &str)> {
+    let message = thrown.message.as_deref()?;
+    message.strip_prefix(TASK_FAILED)?.split_once(ONCE)
+}
 
 /// The executor's line for what ends the run, if that is a task's failure.
 pub(crate) fn log_task_failure(thrown: &Thrown) {
-    if (thrown.message.as_ref()).is_some_and(|message| message.starts_with(TASK_FAILED)) {
-        eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+    if let Some((stage, _)) = failed_stage(thrown) {
+        eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {stage})");
     }
 }
 
@@ -2560,12 +2595,11 @@ pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
 fn write_job(thrown: Thrown) -> Thrown {
     // A decode's own refusal is what the run would end with otherwise.
     let thrown = reads_input::take_decode_refusal().unwrap_or(thrown);
-    let cause = |message: &String| message.strip_prefix(TASK_FAILED).map(str::to_string);
-    let Some(cause) = thrown.message.as_ref().and_then(cause) else {
+    let Some((_, cause)) = failed_stage(&thrown) else {
         return thrown;
     };
     log_task_failure(&thrown);
-    job_aborted(&cause)
+    job_aborted(cause)
 }
 
 /// What the driver throws over a failure in the job that writes, `cause` staying in the log.
@@ -2607,10 +2641,11 @@ fn splits_of(parser: &Parser, input: &str) -> usize {
 }
 
 /// A task's failure in an assembly tool, whose contig alignments are a cached RDD: the block
-/// manager logs what stopped that one first, under the number the tool's RDDs have reached.
+/// manager logs what stopped that one first, under the number the tool's RDDs have reached. `stage`
+/// is where the tool's jobs are by then.
 fn assembly_task_failure(
     parser: &Parser,
-    cached_rdd: u32,
+    (cached_rdd, stage): (u32, u32),
     partitions: usize,
     message: &str,
 ) -> Thrown {
@@ -2621,7 +2656,7 @@ fn assembly_task_failure(
             "WARN  BlockManager - Putting block rdd_{cached_rdd}_{partition} failed due to exception org.broadinstitute.hellbender.exceptions.GATKException: {message}."
         );
     }
-    evidence_task_failure(message)
+    task_failure_in(stage, message)
 }
 
 /// `DiscoverVariantsFromContigAlignmentsSAMSpark.runTool`: the arguments, the external calls, the
@@ -2673,8 +2708,9 @@ pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Ou
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
     let mut reference = SparkReference::open(&reference_path)?;
+    // The reads are grouped by name in stage 0, and an assembly is read off its group in the next.
     let adjacencies = sv_discovery::adjacencies(&records, &header, bam_partitions(parser))
-        .map_err(|message| evidence_task_failure(&message))?;
+        .map_err(|message| task_failure_in(1, &message))?;
 
     check_sv_truth(parser, &header, |padding| {
         adjacencies.check_padded_breakpoints(padding)
@@ -2869,7 +2905,7 @@ fn sv_assembly_interpretation(
     partitions: usize,
 ) -> Result<(), Thrown> {
     use gatk_tools::sv_discovery::assembly;
-    let in_task = |message: String| assembly_task_failure(parser, 23, partitions, &message);
+    let in_task = |message: String| assembly_task_failure(parser, (23, 4), partitions, &message);
 
     let classified =
         assembly::preprocess(records, header, canonical, partitions).map_err(in_task)?;
@@ -3109,7 +3145,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
     })?;
     let mut reference = SparkReference::open(&reference_path)?;
     let partitions = bam_partitions(parser);
-    let in_task = |message: String| assembly_task_failure(parser, 32, partitions, &message);
+    let in_task = |message: String| assembly_task_failure(parser, (32, 7), partitions, &message);
 
     let complex = assembly::complex_calls_from_variants(variants).map_err(in_task)?;
     let one_segment =
@@ -4133,7 +4169,14 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
     let first = (records.first()).map(|read| place_of(read, &places, &header));
-    first_refusal(parser, first, &intervals, shard_size, input_splits(parser))?;
+    first_refusal(
+        parser,
+        first,
+        &intervals,
+        shard_size,
+        input_splits(parser),
+        (1, 1),
+    )?;
     // `getDownsamplingInfo`, asked for once the shards are cut and before the tool's own work.
     options
         .downsampling_info()
@@ -4159,7 +4202,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                 options,
                 &|_| true,
             )
-            .map_err(locus_task_failure)?,
+            .map_err(|error| locus_task_failure(shuffle, error))?,
         );
     }
     allelic_counts_table(parser, &header, &mut reference, &applied, &sample, &output)
@@ -5387,7 +5430,9 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
                 ));
             }
             if flag(parser, "sharded-output") {
-                eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+                // `sanitize` runs jobs of its own first, one of whose stages is skipped.
+                let (stage, task) = if sanitize { (5, 4) } else { (0, 0) };
+                eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {task})");
                 return Err(Thrown::non_user(
                     "org.apache.spark.SparkException",
                     "Job aborted.",
@@ -6574,21 +6619,19 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
         .collect();
     let contigs = &contigs;
+    let merged_index = |at: usize, old: i32| {
+        let sequence = usize::try_from(old).ok();
+        let sequence = sequence.and_then(|old| own_headers[at].sequences.get(old));
+        sequence
+            .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
+            .unwrap_or(old)
+    };
     // The reads of one input, as `getReads` gives them. The marking goes over them twice, once for
     // the names that are not duplicates and once to mark and write, so they are never all held.
     let translate = |at: usize| {
-        let own = &own_headers[at];
         move |record: &mut BamRecord| {
-            let index = |old: i32| match usize::try_from(old) {
-                Ok(at) => own
-                    .sequences
-                    .get(at)
-                    .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
-                    .unwrap_or(old),
-                Err(_) => old,
-            };
-            record.reference_index = index(record.reference_index);
-            record.mate_reference_index = index(record.mate_reference_index);
+            record.reference_index = merged_index(at, record.reference_index);
+            record.mate_reference_index = merged_index(at, record.mate_reference_index);
         }
     };
     let translating = merged.merged_dictionaries;
@@ -6675,6 +6718,12 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             )?,
             false => Cuts::default(),
         });
+        if translating {
+            // The partitions are cut in the file, and the reads met under the merged header.
+            for (_, place) in &mut cuts[at].firsts {
+                place.2 = merged_index(at, place.2);
+            }
+        }
     }
     // The partitions of the inputs before each.
     let before: Vec<usize> = (cuts.iter())

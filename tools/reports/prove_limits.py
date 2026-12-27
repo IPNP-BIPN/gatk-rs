@@ -69,24 +69,33 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
     of `rules` left out, and the masks it went through.
 
     A limit on a covering-array mask (`run_array:<rule>`) names `witness` rows, each `{"tool",
-    "row"}` of the tool's t=2 array, or `{"tool", "test", "index"}`, a replayed invocation of GATK's
+    "row"}` of the tool's t=2 array, with the arguments of `"set"` in place of the row's, or `{"tool", "test"}`, the id of a replayed invocation of GATK's
     own tests (tools/coverage/test_resources/gatk.json), and optionally `"cpus": [a, b]`,
     `"java_options": [a, b]` or `"env": [a, b]`, the CPUs each run gets, its JVM options or one
     `NAME=value` of its environment, for an instability that moves from host to host rather than
     from run to run. Both runs must end with `"exit"`, 0 unless the witness is a refusal: one that
-    never got as far as what it is there to show proves nothing.
+    never got as far as what it is there to show proves nothing. `"within"` keeps, of a zip, the
+    members whose names end so: those outside may move for the same cause, and no rule masks them.
     """
     sys.path.insert(0, str(REPO / "tools" / "coverage"))
     import run_array
     import test_resources
 
     tool, real_run, real_clear = witness["tool"], subprocess.run, run_array.clear
+
+    def read(answer):
+        text = run_array.outcome(*answer, keep_output)
+        if "within" not in witness:
+            return text
+        kept = [member for member in text.split(" [") if member.split(": ", 1)[0].endswith(witness["within"])]
+        assert kept, f"no member of {tool}'s answer ends with {witness['within']}"
+        return " [".join(kept)
+
     if "test" in witness:
         if not gatk:
             raise SystemExit(f"{witness['test']} is a witness: --gatk names the pinned checkout with its inputs")
         steps = test_resources.steps_by_test()
-        named = f"{witness['test']}[{witness['index']}]"
-        invocation = next(i for tests in steps.values() for i in tests if i["id"] == named and i["tool"] == tool)
+        invocation = next(i for tests in steps.values() for i in tests if i["id"] == witness["test"] and i["tool"] == tool)
         missing = test_resources.not_fetched(gatk, test_resources.resources([invocation]))
         if missing:
             raise SystemExit("not fetched, see `test_resources.py lfs-include`:\n  " + "\n  ".join(missing))
@@ -102,7 +111,9 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
         run_array.FIXTURES_DIR, run_array.MOUNTS = str(fixtures), []
         array = json.loads(run_array.array_file(tool, 2).read_text())
         row = next(r for r in array["array"] if r["row"] == witness["row"])
-        args = run_array.row_arguments(row, array.get("excluded", []))
+        changed = witness.get("set", {})
+        args = [arg for arg in run_array.row_arguments(row, array.get("excluded", [])) if arg.split("=")[0] not in changed]
+        args += [f"{name}={value}" for name, value in changed.items()]
         keep_output = run_array.output_on_failure(tool)
         # What measure.py prepares before such a tool's rows, once per corpus.
         if run_array.past_the_interpreter(tool) == "python" and not (fixtures / ".scorers").exists():
@@ -135,14 +146,17 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
         time.sleep(1)  # A date in seconds moves between any two runs.
         try:
             answer = run()
-            compared = run_array.outcome(*answer, keep_output)
+            compared = read(answer)
             fired = set(run_array.FIRED)
             # The same run read again, not run again, with one rule left out.
             run_array.subprocess.run, run_array.clear = lambda *_, **__: seen["result"], lambda _: None
             without = {}
             for rule in rules:
                 run_array.OFF = rule
-                without[rule] = run_array.outcome(*run(), keep_output)
+                if rule == "reference-held-still":
+                    # What it changes is the run, not the reading: GATK as it is, run again.
+                    run_array.subprocess.run, run_array.clear = spy, real_clear
+                without[rule] = read(run())
         finally:
             run_array.subprocess.run, run_array.clear, run_array.OFF = real_run, real_clear, None
         runs.append({"exit": answer[0], "compared": compared, "without": without, "fired": fired})
@@ -186,7 +200,7 @@ def main(argv):
                     ended = exits == [witness.get("exit", 0)] * 2
                     equal = first["compared"] == second["compared"]
                     # Left out alone, the rule is all that stands between two runs and one answer.
-                    proves = [rule for rule in masks if ended and equal and rule in first["fired"] & second["fired"]
+                    proves = [rule for rule in masks if ended and equal and rule in first["fired"] | second["fired"]
                               and first["without"][rule] != second["without"][rule]]
                     if proves or not equal or not ended:
                         break

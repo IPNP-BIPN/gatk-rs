@@ -1184,6 +1184,7 @@ fn permutect_datasets(
             .into_iter()
             .map(|s| s.name)
             .collect(),
+        draws: gatk_engine::java_random::JavaRandom::gatk(),
     }))
 }
 

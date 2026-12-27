@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run_array  # noqa: E402
 
-source = (HERE / "run_array.py").read_text()
+source = (HERE / "run_array.py").read_text() + (HERE / "test_resources.py").read_text()
 noted = set(re.findall(r'note\("([a-z0-9-]+)"\)', source)) | set(re.findall(r'\("(error-[a-z-]+)", ', source))
 declared = set(run_array.NORMALISATIONS)
 assert noted == declared, f"noted but undeclared: {noted - declared}; declared but never noted: {declared - noted}"
@@ -38,17 +38,34 @@ def fired(call):
 
 # A rule left out, as tools/reports/prove_limits.py leaves one out, is the only one not applied; it is still noted.
 dated = "12:34:56.789 ERROR Executor - Exception in task 1.0 in stage 2.0 (TID 3) /temp45.x"
-for run_array.OFF, said in ((None, "ERROR Executor - Exception in a task /temp<n>.x"),
-                            ("error-log-time", "12:34:56.789 ERROR Executor - Exception in a task /temp<n>.x"),
-                            ("error-temp-file", "ERROR Executor - Exception in a task /temp45.x")):
-    line, rules = fired(lambda: run_array.first_error(dated))
+for run_array.OFF, said in ((None, "ERROR Executor - Exception in task 0.0 in stage 2.0 (TID 2) /temp<n>.x"),
+                            ("error-log-time", "12:34:56.789 ERROR Executor - Exception in task 0.0 in stage 2.0 (TID 2) /temp<n>.x"),
+                            ("error-temp-file", "ERROR Executor - Exception in task 0.0 in stage 2.0 (TID 2) /temp45.x")):
+    line, rules = fired(lambda: run_array.first_error(dated, "ReadsPipelineSpark"))
     assert line == said and rules == {"error-log-time", "error-spark-task", "error-temp-file"}, (line, rules)
 run_array.OFF = None
+line, rules = fired(lambda: run_array.first_error(dated, "PileupSpark"))
+assert "task 1.0 in stage 2.0 (TID 3)" in line and rules == {"error-log-time", "error-temp-file"}, (line, rules)
+proven = [limit["tools"] for limit in json.loads((HERE.parent / "reports" / "limits.json").read_text())["limits"] if "run_array:error-spark-task" in (limit.get("rules") or [])]
+assert proven == [sorted(run_array.FIRST_TASK_TOOLS)], proven
+
+# The last-digit rules round what an EM loop converged to and nothing shorter, and only for a test a limit names.
+near, far = "p=-11.455949718485078\tn=100\t0.25\t1.0E-10", "p=-11.45594971848511\tn=100\t0.25\t1.0E-10"
+assert run_array.learned_priors_rounded(near) == run_array.learned_priors_rounded(far) == "p=-11.4559497\tn=100\t0.25\t1.0E-10"
+assert run_array.learned_priors_rounded("-11.4559498123") != run_array.learned_priors_rounded(near)
+assert not run_array.ulp("learned-priors-ulp")
 
 text, rules = fired(lambda: run_array.without_start_time("# Started on: Mon Dec 07 10:00:00 UTC 2026\nx\n"))
 assert rules == {"start-time"} and "<start time>" in text, (text, rules)
 _, rules = fired(lambda: run_array.without_start_time("no clock here\n"))
 assert rules == set(), rules
+
+# A command line copied from an input keeps its date; the run's own goes.
+dated = '##GATKCommandLine=<ID=X,Date="{}">\n'
+_, rules = fired(lambda: run_array.without_start_time(dated.format("Thu Jun 05 22:02:01 EST 2014")))
+assert rules == set(), rules
+_, rules = fired(lambda: run_array.without_start_time(dated.format(f"June 5, {run_array.THIS_YEAR} at 10:02:01 PM CET")))
+assert rules == {"start-time"}, rules
 
 # A BCF's date goes, with its share of the header's length, and nothing else does.
 def bcf(date, record):

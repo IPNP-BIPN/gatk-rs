@@ -79,6 +79,8 @@ public class MarkDuplicatesPartitionsDump {
         long_.addAll(reads.subList(300, reads.size()));
         write("long-none", "none", long_);
         write("long-grouped", "grouped", long_);
+        // A contig more in front of the others, which moves the index of both under the merged header.
+        write("other-contigs", "other-contigs", reads.subList(0, 700));
         try (final var files = Files.walk(DIR.resolve("in"))) {
             for (final Path file : files.filter(Files::isRegularFile).sorted().toList()) {
                 System.out.println("file " + DIR.resolve("in").relativize(file) + "="
@@ -116,6 +118,8 @@ public class MarkDuplicatesPartitionsDump {
         run("two-grouped", size, List.of("queryname", "grouped"));
         run("two-any-order", size, List.of("none", "grouped"), TREAT, "true",
                 "--allow-multiple-sort-orders-in-input", "true");
+        run("two-dictionaries", size, List.of("grouped", "other-contigs"));
+        run("two-dictionaries-whole", "0", List.of("grouped", "other-contigs"));
     }
 
     static void run(final String label, final String size, final List<String> inputs, final String... rest)
@@ -238,6 +242,9 @@ public class MarkDuplicatesPartitionsDump {
 
     static SAMFileHeader header(final String said) {
         final SAMFileHeader header = new SAMFileHeader();
+        if (said.equals("other-contigs")) {
+            header.addSequence(new SAMSequenceRecord("chr0", 3000));
+        }
         header.addSequence(new SAMSequenceRecord("chr1", 8000));
         header.addSequence(new SAMSequenceRecord("chr2", 5000));
         for (final String id : new String[] {"g1", "g2"}) {
@@ -250,7 +257,7 @@ public class MarkDuplicatesPartitionsDump {
             case "unsorted" -> header.setSortOrder(SAMFileHeader.SortOrder.unsorted);
             case "unknown" -> header.setSortOrder(SAMFileHeader.SortOrder.unknown);
             case "queryname" -> header.setSortOrder(SAMFileHeader.SortOrder.queryname);
-            case "grouped" -> header.setGroupOrder(SAMFileHeader.GroupOrder.query);
+            case "grouped", "other-contigs" -> header.setGroupOrder(SAMFileHeader.GroupOrder.query);
             default -> { }
         }
         return header;

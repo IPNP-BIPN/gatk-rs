@@ -221,6 +221,7 @@
         "BQSRPipelineSpark",
         "BaseRecalibratorSpark",
         "BwaSpark",
+        "CalculateAverageCombinedAnnotations",
         "CalculateGenotypePosteriors",
         "CollectAllelicCountsSpark",
         "CollectBaseDistributionByCycleSpark",
@@ -228,6 +229,7 @@
         "CollectMultipleMetricsSpark",
         "CollectQualityYieldMetricsSpark",
         "CombineGVCFs",
+        "CompareReferences",
         "Concordance",
         "CpxVariantReInterpreterSpark",
         "CreateSomaticPanelOfNormals",
@@ -235,6 +237,7 @@
         "ExtractSVEvidenceSpark",
         "ExtractVariantAnnotations",
         "FilterAlignmentArtifacts",
+        "FilterFuncotations",
         "FilterMutectCalls",
         "FilterVariantTranches",
         "FilterVcf",
@@ -246,10 +249,13 @@
         "GatherVcfs",
         "GenotypeGVCFs",
         "GnarlyGenotyper",
+        "GroupedSVCluster",
         "HaplotypeCaller",
         "HaplotypeCallerSpark",
+        "IndexFeatureFile",
         "JointGermlineCNVSegmentation",
         "LeftAlignAndTrimVariants",
+        "MTLowHeteroplasmyFilterTool",
         "MakeSitesOnlyVcf",
         "MarkDuplicatesSpark",
         "MeanQualityByCycleSpark",
@@ -257,6 +263,7 @@
         "MergeVcfs",
         "MethylationTypeCaller",
         "Mutect2",
+        "NuMTFilterTool",
         "PathSeqFilterSpark",
         "PathSeqPipelineSpark",
         "PathSeqScoreSpark",
@@ -271,6 +278,9 @@
         "RemoveNearbyIndels",
         "RenameSampleInVcf",
         "RevertSamSpark",
+        "SVAnnotate",
+        "SVCluster",
+        "SVConcordance",
         "ScoreVariantAnnotations",
         "SelectVariants",
         "SortVcf",
@@ -281,6 +291,7 @@
         "UpdateVCFSequenceDictionary",
         "UpdateVcfSequenceDictionary",
         "ValidateBasicSomaticShortMutations",
+        "VariantAnnotator",
         "VariantFiltration",
         "VariantRecalibrator",
         "VcfFormatConverter"
@@ -345,8 +356,7 @@
         },
         {
           "tool": "FindBreakpointEvidenceSpark",
-          "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal",
-          "index": 0,
+          "test": "FindBreakpointEvidenceSparkIntegrationTest#testFindBreakpointRunnableLocal[0]",
           "cpus": [
             4,
             0.05
@@ -358,24 +368,105 @@
         },
         {
           "tool": "HaplotypeCaller",
-          "test": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations",
-          "index": 2
+          "test": "HaplotypeCallerIntegrationTest#testOutputFileArgumentVariations[2]"
+        },
+        {
+          "tool": "CalculateAverageCombinedAnnotations",
+          "test": "CalculateAverageCombinedAnnotationsIntegrationTest#testExampleVariantWalker"
+        },
+        {
+          "tool": "CompareReferences",
+          "test": "CompareReferencesIntegrationTest#testFullAlignmentMode[2]"
+        },
+        {
+          "tool": "FilterFuncotations",
+          "test": "FilterFuncotationsIntegrationTest#testFilterUniform[7]"
+        },
+        {
+          "tool": "IndexFeatureFile",
+          "test": "VariantsSparkSinkUnitTest#testEnableDisableGVCFWriting[2]"
+        },
+        {
+          "tool": "MTLowHeteroplasmyFilterTool",
+          "test": "MTLowHeteroplasmyFilterToolTest#testNoLowHetVariantsFiltered"
+        },
+        {
+          "tool": "NuMTFilterTool",
+          "test": "Mutect2IntegrationTest#testNuMTFilterMitochondria[0]"
+        },
+        {
+          "tool": "SVAnnotate",
+          "test": "SVAnnotateIntegrationTest#testSVAnnotate[5]"
+        },
+        {
+          "tool": "SVConcordance",
+          "test": "SVConcordanceIntegrationTest#testSelfTruthSubset"
+        },
+        {
+          "tool": "VariantAnnotator",
+          "test": "VariantAnnotatorIntegrationTest#testDeNovo"
+        },
+        {
+          "tool": "SVCluster",
+          "row": 0,
+          "set": {
+            "--create-output-variant-index": "true"
+          }
+        },
+        {
+          "tool": "GroupedSVCluster",
+          "row": 0,
+          "set": {
+            "--create-output-variant-index": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "spark-first-task",
+      "title": "Which task of a failed Spark stage logs first",
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "verdict": "the same refusal, in the same stage; the line the log starts with is read as the first task's, whose number is compared",
+      "proof": [
+        "`SparkSharder.computePartitionReadExtents` leaves nothing for reads that are all filtered out, and each",
+        "task that places a shard then asks for the partition of index -1 (`SparkSharder.java`, the `binarySearch`",
+        "above `new PartitionLocatable<>(insertionPoint, interval)`). Under `--spark-master local[2]` two tasks fail",
+        "at once, each logs on its own thread, and the log starts with either: task 1.0 (TID 8), then task 0.0",
+        "(TID 7), 1 ms apart, on two CPUs, and task 0.0 first on one (row 4 of its t=2 array, 2026-12-26). The",
+        "stage, 12 without `--output-bam` and 18 with it, and the number of its first task do not move."
+      ],
+      "rules": [
+        "run_array:error-spark-task"
+      ],
+      "witness": [
+        {
+          "tool": "ReadsPipelineSpark",
+          "row": 4,
+          "exit": 3,
+          "cpus": [
+            4,
+            1
+          ]
         }
       ]
     },
     {
       "id": "array-identity-hash-order",
-      "title": "Two outputs are written in an order identity hashes decide",
+      "title": "Three outputs are written in an order identity hashes decide",
       "tools": [
         "CollectF1R2Counts",
+        "CompareDuplicatesSpark",
         "LocalAssembler",
         "Mutect2"
       ],
       "rules": [
         "run_array:histogram-columns",
-        "run_array:unordered-traversals"
+        "run_array:unordered-traversals",
+        "run_array:match-type-order"
       ],
-      "verdict": "byte-identical once CollectF1R2Counts' histogram columns are put in label order and LocalAssembler's traversals are sorted in one orientation",
+      "verdict": "byte-identical once CollectF1R2Counts' histogram columns are put in label order, LocalAssembler's traversals are sorted in one orientation and CompareDuplicatesSpark's MatchType counts are sorted by name",
       "proof": [
         "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
         "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
@@ -383,7 +474,9 @@
         "reference twice (`tools/reports/prove_limits.py`), the second time with one identity",
         "hash for every object (`-XX:hashCode=2`): on native x86-64 eight runs with the same CPUs",
         "drew one order (run 50627869058, AMD EPYC 9V74), and so did runs with 1 and with 4 CPUs (run",
-        "50667221613, Xeon 8573C)."
+        "50667221613, Xeon 8573C).",
+        "CompareDuplicatesSpark prints its counts over `Sets.newHashSet(MatchType.values())`, a hash set of enums.",
+        "Its witness numbers the objects in turn (`-XX:hashCode=3`): one hash for all of them breaks Spark's own maps."
       ],
       "witness": [
         {
@@ -401,6 +494,14 @@
             "",
             "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
           ]
+        },
+        {
+          "tool": "CompareDuplicatesSpark",
+          "test": "CompareDuplicatesSparkIntegrationTest#testOutputFile",
+          "java_options": [
+            "",
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=3"
+          ]
         }
       ]
     },
@@ -410,7 +511,7 @@
       "tools": [
         "DepthOfCoverage"
       ],
-      "verdict": "the same rows, with the transcripts of a gene that end together in another order; nothing is masked, so the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` stays a difference",
+      "verdict": "the same rows, with the transcripts of a gene that end together in another order; the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` is compared, byte for byte, with GATK run with one identity hash for every object",
       "proof": [
         "The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the",
         "map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native",
@@ -421,6 +522,25 @@
         "With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the",
         "port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives",
         "another order again, of the same rows."
+      ],
+      "rules": [
+        "run_array:reference-held-still"
+      ],
+      "held_still": {
+        "tests": [
+          "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals"
+        ],
+        "java_options": "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+      },
+      "witness": [
+        {
+          "tool": "DepthOfCoverage",
+          "test": "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals",
+          "java_options": [
+            "",
+            "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
+          ]
+        }
       ]
     },
     {
@@ -429,7 +549,7 @@
       "tools": [
         "Mutect2"
       ],
-      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. Nothing is masked, so `testPermutectDataset` and the steps of `testDreamTumorNormal` from Mutect2 on, which all hold its dataset, stay differences. The orientation models and `filteringStats.tsv` of the steps after Mutect2 are not this limit's",
+      "verdict": "the calls, their statistics and the F1R2 counts are the reference's; of a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` the port keeps as many reads as GATK, another draw, as between two runs of GATK. The replays that write a dataset are compared, byte for byte, with GATK whose `Collections.shuffle` starts from the port's seed",
       "proof": [
         "`FeaturizedReadSets` (line 80 at 4.7.0.0) calls `Collections.shuffle` on the reads and gives it no",
         "generator. Run 51222987938, x86-64: each step of `testDreamTumorNormal[2]` is replayed after the",
@@ -438,11 +558,38 @@
         "`1 60 29 0 1 30 71 318` in the second and `4 60 30 1 0 19 82 121` in the third. The port draws from",
         "a seed of its own and writes `4 60 31 1 0 41 60 209` each time. Of what Mutect2 itself writes in",
         "`[2]`, `[3]` and `[7]` the dataset alone differs. broadinstitute/gatk#9591 (open) gives the shuffle",
-        "a seeded generator. The cause removed (2026-12-24, arm64): with the shuffle of GATK 4.7.0.0 drawing",
+        "a seeded generator.",
+        "The cause removed (2026-12-24, arm64): with the shuffle of GATK 4.7.0.0 drawing",
         "from the port's seed and nothing else changed, every file of `testPermutectDataset` and of the",
         "Mutect2 step of `testDreamTumorNormal[2]`, `[3]` and `[7]` is the port's, and so is the dataset in",
         "the last three steps of each of its eight cases; without the seed `testPermutectDataset` differs, in",
-        "two of its datasets alone."
+        "two of its datasets alone.",
+        "The replay gives the JVM's one generator the port's seed through a Java agent (`SEEDED_SHUFFLE` in",
+        "`tools/coverage/test_resources.py`) and changes no class of GATK's; both datasets and the normal's",
+        "reads draw from that generator, in the port as in GATK."
+      ],
+      "rules": [
+        "run_array:reference-held-still"
+      ],
+      "held_still": {
+        "tests": [
+          "Mutect2IntegrationTest#testDreamTumorNormal[0].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[1].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[2].0",
+          "Mutect2IntegrationTest#testDreamTumorNormal[3].0",
+          "Mutect2IntegrationTest#testDreamTumorNormal[4].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[5].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[6].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[7].0",
+          "Mutect2IntegrationTest#testPermutectDataset"
+        ],
+        "seeded_shuffle": true
+      },
+      "witness": [
+        {
+          "tool": "Mutect2",
+          "test": "Mutect2IntegrationTest#testPermutectDataset"
+        }
       ]
     },
     {
@@ -589,20 +736,28 @@
       "decision": true,
       "tools": [
         "AlleleFrequencyQC",
+        "AnalyzeCovariates",
+        "CollectInsertSizeMetricsSpark",
+        "MeanQualityByCycleSpark",
         "PlotDenoisedCopyRatios",
-        "PlotModeledSegments"
+        "PlotModeledSegments",
+        "QualityScoreDistributionSpark"
       ],
       "rules": [
         "run_array:png-shape",
-        "run_array:r-exports-skipped"
+        "run_array:r-exports-skipped",
+        "run_array:pdf-shape"
       ],
-      "verdict": "a decision, not an instability: a PNG is compared by its pixel size and resolution and not by its pixels, and the `.data.rds`, `.ggplot.rds` and `.af_combined.png` files the scripts add are left out; every other file, every refusal and every exit status is compared as written",
+      "verdict": "a decision, not an instability: a PNG is compared by its pixel size and resolution and not by its pixels, a PDF by the number and the size of its pages, and the `.data.rds`, `.ggplot.rds` and `.af_combined.png` files the scripts add are left out; every other file, every refusal and every exit status is compared as written",
       "proof": [
         "GATK hands these plots to R scripts and keeps their exit status. #807 decided that gatk-rs's",
         "scripts are rewritten on ggplot2 and export the data they draw, so the pixels are not GATK's and",
         "no claim is made on them (`docs/plots.md`). What the pictures show is measured apart: suite",
         "`r-plots` compares the exported numbers with those GATK 4.7.0.0's own scripts hand to their",
-        "graphics calls, and the files around the pictures and the exit statuses (run 50961907086)."
+        "graphics calls, and the files around the pictures and the exit statuses (run 50961907086).",
+        "The four tools that draw a PDF write the numbers it is drawn from beside it, the metrics file or",
+        "AnalyzeCovariates' csv, and those are compared byte for byte; `metric_charts_end_to_end.rs` checks that",
+        "the script is handed that very file."
       ]
     },
     {
@@ -648,7 +803,7 @@
         "RampedHaplotypeCaller",
         "ReadsPipelineSpark"
       ],
-      "verdict": "a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines, which nothing masks",
+      "verdict": "a decision: on every CPU the port writes what GATK writes on arm64, and on x86-64 with HotSpot's log10 intrinsic off; GATK's default on x86-64 differs from both on isolated lines. The flow-based read likelihoods are the exception, GATK's default on x86-64 on every CPU. `testOfframp[2]` is compared, byte for byte, with GATK run with the intrinsic off; in `testOfframp[0]` the haplotype scores of the off-ramp are compared at 10 decimals, and everything else as written",
       "proof": [
         "The Java specification lets Math.log10 be off by one ulp; HotSpot's x86-64 intrinsic uses that",
         "and fdlibm's, on arm64, gives StrictMath's value. Where two haplotypes or events tie, that ulp",
@@ -668,7 +823,46 @@
         "`--disable-optimizations --pileup-detection --use-pdhmm --debug-assembly-region-state`): where a",
         "region has more haplotypes than the 128 kept and their scores tie, the ulp decides which are kept.",
         "16 of 126 regions keep others in GATK as it is, the same ones twice; with the option GATK writes the",
-        "port's file of 5,947,392 bytes. The calls are the same in all three."
+        "port's file of 5,947,392 bytes. The calls are the same in all three.",
+        "In `testOfframp[0]` the 227 are the scores of the `.haplotypes` members, 8.9e-16 apart at most; the read",
+        "likelihoods are GATK's as it is. With the intrinsic off GATK moves 466 of those likelihoods by an ulp,",
+        "so neither run is the port's whole file (2026-12-26). The port has the default's likelihoods, no rule",
+        "masks them, and the witness compares the `.haplotypes` members alone."
+      ],
+      "rules": [
+        "run_array:reference-held-still",
+        "run_array:offramp-log10-ulp"
+      ],
+      "held_still": {
+        "tests": [
+          "RampedHaplotypeCallerIntegrationTest#testOfframp[2]"
+        ],
+        "java_options": "-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10"
+      },
+      "last_digits": {
+        "tests": [
+          "RampedHaplotypeCallerIntegrationTest#testOfframp[0]"
+        ],
+        "rule": "offramp-log10-ulp"
+      },
+      "witness": [
+        {
+          "tool": "RampedHaplotypeCaller",
+          "test": "RampedHaplotypeCallerIntegrationTest#testOfframp[2]",
+          "java_options": [
+            "",
+            "-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10"
+          ]
+        },
+        {
+          "tool": "RampedHaplotypeCaller",
+          "test": "RampedHaplotypeCallerIntegrationTest#testOfframp[0]",
+          "java_options": [
+            "",
+            "-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10"
+          ],
+          "within": ".haplotypes"
+        }
       ]
     },
     {
@@ -678,7 +872,7 @@
         "FilterMutectCalls",
         "LearnReadOrientationModel"
       ],
-      "verdict": "the calls are the same; the learned priors differ from their 12th digit on. Nothing is masked, so the replays of `testDreamTumorNormal[2]`, `[3]`, `[5]`, `[6]`, `[7]` and `testTwoDreamTumorSamples[1]` from these tools on stay differences",
+      "verdict": "the calls are the same; the learned priors differ from their 12th digit on, and are compared at 9 significant digits in the tests named here, everything else as written; the covering arrays compare them as written",
       "proof": [
         "The Java specification lets Math.exp and log be off by one ulp. On x86-64 HotSpot has a stub for",
         "each; on arm64 its exp is fdlibm's. The port takes the platform's exp and a log rounded once. Both",
@@ -693,6 +887,49 @@
         "same files as in run 51512820005: in 4 of the 67 lines of three orientation models, by at most",
         "1.3e-15, and in 4 to 19 lines of five `filteringStats.tsv`, by at most 1.3e-12, both relative. No",
         "record of the filtered VCFs differs on either machine."
+      ],
+      "rules": [
+        "run_array:learned-priors-ulp"
+      ],
+      "last_digits": {
+        "tests": [
+          "Mutect2IntegrationTest#testDreamTumorNormal[0].3",
+          "Mutect2IntegrationTest#testDreamTumorNormal[0].5",
+          "Mutect2IntegrationTest#testDreamTumorNormal[1].3",
+          "Mutect2IntegrationTest#testDreamTumorNormal[1].5",
+          "Mutect2IntegrationTest#testDreamTumorNormal[2].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[2].4",
+          "Mutect2IntegrationTest#testDreamTumorNormal[3].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[3].4",
+          "Mutect2IntegrationTest#testDreamTumorNormal[4].3",
+          "Mutect2IntegrationTest#testDreamTumorNormal[4].5",
+          "Mutect2IntegrationTest#testDreamTumorNormal[5].3",
+          "Mutect2IntegrationTest#testDreamTumorNormal[5].5",
+          "Mutect2IntegrationTest#testDreamTumorNormal[6].3",
+          "Mutect2IntegrationTest#testDreamTumorNormal[6].5",
+          "Mutect2IntegrationTest#testDreamTumorNormal[7].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[7].4",
+          "Mutect2IntegrationTest#testTwoDreamTumorSamples[1].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[0].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[1].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[2].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[3].1",
+          "Mutect2IntegrationTest#testDreamTumorNormal[4].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[5].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[6].2",
+          "Mutect2IntegrationTest#testDreamTumorNormal[7].1"
+        ],
+        "rule": "learned-priors-ulp"
+      },
+      "witness": [
+        {
+          "tool": "FilterMutectCalls",
+          "test": "Mutect2IntegrationTest#testDreamTumorNormal[2].2",
+          "java_options": [
+            "",
+            "-XX:+UnlockDiagnosticVMOptions -XX:-UseLibmIntrinsic"
+          ]
+        }
       ]
     },
     {

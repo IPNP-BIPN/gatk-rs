@@ -59,50 +59,51 @@ fn a_name_is_marked_in_the_partitions_it_is_read_in() {
     }
     assert!(runs.len() >= 50, "{} runs", runs.len());
 
-    let wrong: Vec<String> = (runs.par_iter())
-        .filter_map(|(label, argv)| {
-            let argv = argv.replace(DIR, root.to_str().expect("a path"));
-            let arguments: Vec<String> = argv.split('\t').map(str::to_string).collect();
-            let after = |word: &str| {
-                let at = arguments.iter().position(|known| known == word);
-                arguments[at.expect("an argument") + 1].clone()
-            };
-            let folder = Path::new(&after("-O")).parent().map(Path::to_path_buf);
-            std::fs::create_dir_all(folder.expect("a folder")).expect("a folder");
-            let ended = gatk_cli::run(&arguments);
-            if let Some(error) = rows.get(&(*label, "error")) {
-                let (_, message) = error[0].split_once(':').expect("a class");
-                return (ended.status == 0 || !ended.stderr.contains(message)).then(|| {
-                    format!(
-                        "{label}: {} {}\n  GATK {message}",
-                        ended.status, ended.stderr
-                    )
-                });
-            }
-            if ended.status != 0 {
-                return Some(format!("{label}: {} {}", ended.status, ended.stderr));
-            }
-            let metrics = std::fs::read_to_string(after("-M")).expect("the metrics");
-            let metrics = metrics.lines().filter(|line| !line.starts_with('#'));
-            let ours = [
-                ("read", reads(&after("-O"))),
-                ("metrics", metrics.map(str::to_string).collect()),
-            ];
-            ours.into_iter().find_map(|(kind, ours)| {
-                let theirs = rows.get(&(*label, kind)).map_or(&[][..], Vec::as_slice);
-                let differ = ours
-                    .iter()
-                    .zip(theirs)
-                    .filter(|(ours, theirs)| ours != theirs);
-                let first = differ.clone().next();
-                (ours != theirs).then(|| {
-                    let count = differ.count();
-                    let (ours, theirs) = (ours.len(), theirs.len());
-                    format!("{label} {kind}: {ours} for {theirs}, {count} differ, first {first:?}")
-                })
+    // A pool apart: a run waits for its writer's thread, which deflates on the shared one.
+    let pool = rayon::ThreadPoolBuilder::new().build().expect("a pool");
+    let compared = (runs.par_iter()).filter_map(|(label, argv)| {
+        let argv = argv.replace(DIR, root.to_str().expect("a path"));
+        let arguments: Vec<String> = argv.split('\t').map(str::to_string).collect();
+        let after = |word: &str| {
+            let at = arguments.iter().position(|known| known == word);
+            arguments[at.expect("an argument") + 1].clone()
+        };
+        let folder = Path::new(&after("-O")).parent().map(Path::to_path_buf);
+        std::fs::create_dir_all(folder.expect("a folder")).expect("a folder");
+        let ended = gatk_cli::run(&arguments);
+        if let Some(error) = rows.get(&(*label, "error")) {
+            let (_, message) = error[0].split_once(':').expect("a class");
+            return (ended.status == 0 || !ended.stderr.contains(message)).then(|| {
+                format!(
+                    "{label}: {} {}\n  GATK {message}",
+                    ended.status, ended.stderr
+                )
+            });
+        }
+        if ended.status != 0 {
+            return Some(format!("{label}: {} {}", ended.status, ended.stderr));
+        }
+        let metrics = std::fs::read_to_string(after("-M")).expect("the metrics");
+        let metrics = metrics.lines().filter(|line| !line.starts_with('#'));
+        let ours = [
+            ("read", reads(&after("-O"))),
+            ("metrics", metrics.map(str::to_string).collect()),
+        ];
+        ours.into_iter().find_map(|(kind, ours)| {
+            let theirs = rows.get(&(*label, kind)).map_or(&[][..], Vec::as_slice);
+            let differ = ours
+                .iter()
+                .zip(theirs)
+                .filter(|(ours, theirs)| ours != theirs);
+            let first = differ.clone().next();
+            (ours != theirs).then(|| {
+                let count = differ.count();
+                let (ours, theirs) = (ours.len(), theirs.len());
+                format!("{label} {kind}: {ours} for {theirs}, {count} differ, first {first:?}")
             })
         })
-        .collect();
+    });
+    let wrong: Vec<String> = pool.install(|| compared.collect());
     assert!(
         wrong.is_empty(),
         "{} differ:\n{}",

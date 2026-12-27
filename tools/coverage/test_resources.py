@@ -63,6 +63,7 @@ MEASURED = DATA / "measured.json"
 RECORDED = DATA / "recorded.json"
 INPUTS = DATA / "inputs"  # what recorded tests wrote, by the SHA-1 of its content
 MANIFEST = HERE.parent / "conformance" / "manifest.json"
+LIMITS = HERE.parent / "reports" / "limits.json"
 
 # Where the reference's checkout is mounted on both sides; GATK's tests run with it as `user.dir`.
 ROOT = "/work/fixtures"
@@ -2145,18 +2146,76 @@ def earlier_steps(invocation, steps):
 STEP_FAILED = 97
 
 
-def chained(steps, program):
-    """Run the earlier steps first, each side with its own program, quietly unless one fails."""
+# On leaving the container, whatever way: the files that were there before this step, copied or
+# written by an earlier one, and that it left as they were are taken out of its answer. `sha1sum -c`
+# names each one unchanged `<path>: OK`; one that is gone is said, so that a deletion still differs.
+LEFT_ALONE = ("find /work/out -type f -exec sha1sum {} + > /work/tmp/earlier; "
+              "trap 'cut -c43- /work/tmp/earlier | while read -r f; do [ -e \"$f\" ] || { mkdir -p \"${f%/*}\"; echo > \"$f.deleted\"; }; done; "
+              "sha1sum -c /work/tmp/earlier 2>/dev/null | sed -n \"s/: OK$//p\" | tr \"\\n\" \"\\0\" | xargs -0 -r rm -f' EXIT; ")
+
+
+def chained(steps, program, copied=False):
+    """Run the earlier steps first, each side with its own program, quietly unless one fails.
+
+    What a step wrote is compared where that step is itself replayed, and not again under each tool
+    that comes after it: Concordance's answer is Concordance's files, not the dataset Mutect2 left
+    beside them. A file a later step changes, on one side or on both, is that step's. The same goes for
+    an input the test `copied` there.
+    """
+    if not steps and not copied:
+        return ""
+    ported, excluded = ported_tools(), exclusions()
+    compared_there = all(s["tool"] in ported and s["id"] not in excluded for s in steps)
     return "".join(
         f"{program} {s['tool']} {' '.join(run_array.as_cli([], s['args']))} >/dev/null 2>/work/tmp/step"
         + ("; " if s.get("expect") == "failure" else f" || {{ cat /work/tmp/step >&2; exit {STEP_FAILED}; }}; ")
-        for s in steps)
+        for s in steps) + (LEFT_ALONE if compared_there else "")
+
+
+# `Collections.shuffle(list)` draws from one generator the JVM makes without a seed. This agent gives
+# that generator the port's seed before GATK starts; no class of GATK's changes.
+SEEDED_SHUFFLE = """import java.util.*;
+public class SeededShuffle {
+    public static void premain(String args) throws Exception {
+        var generator = Collections.class.getDeclaredField("r");
+        generator.setAccessible(true);
+        generator.set(null, new Random(47382911L));
+    }
+}
+"""
+WITH_SEEDED_SHUFFLE = (
+    f"(mkdir -p /work/tmp/agent && cd /work/tmp/agent && printf %s {shlex.quote(SEEDED_SHUFFLE)} > SeededShuffle.java && "
+    "javac SeededShuffle.java && echo 'Premain-Class: SeededShuffle' > manifest && "
+    "jar cfm agent.jar manifest SeededShuffle.class) || exit 125; ")
+
+
+def named_by_limits(key, invocation):
+    """What the limits say under `key` of this test, each limit that names it."""
+    return [limit[key] for limit in json.loads(LIMITS.read_text())["limits"]
+            if invocation["id"] in limit.get(key, {}).get("tests", [])]
+
+
+def held_still(invocation):
+    """The shell that fixes, for GATK's side alone, what `limits.json` proves unstable in this test:
+    a limit's `held_still` names its `tests` and the `java_options` or the `seeded_shuffle` that do it.
+
+    Nothing of the answer is set aside: every byte GATK then writes is compared with the port's.
+    """
+    named = named_by_limits("held_still", invocation)
+    if not named or not run_array.note("reference-held-still"):
+        return ""
+    options = [held["java_options"] for held in named if "java_options" in held]
+    seeded = any(held.get("seeded_shuffle") for held in named)
+    options += ["-javaagent:/work/tmp/agent/agent.jar"] * seeded
+    return WITH_SEEDED_SHUFFLE * seeded + f"export JAVA_TOOL_OPTIONS={shlex.quote(' '.join(options))}; "
 
 
 def run_reference(invocation, workdir, steps):
     """What the test asks of GATK, run in its container: `run_array.run_oracle`'s answer."""
     oracle = f'java {run_array.JAVA_OPENS} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
-    setup = setup_command(invocation) + chained(earlier_steps(invocation, steps), oracle)
+    # Read by both sides, the port's after this one on the same thread.
+    run_array.ROW.ulp = next((one["rule"] for one in named_by_limits("last_digits", invocation)), None)
+    setup = setup_command(invocation) + held_still(invocation) + chained(earlier_steps(invocation, steps), oracle, "copy" in invocation)
     return run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"], setup=setup, image=invocation.get("image"))
 
 
@@ -2192,7 +2251,7 @@ def replayed(invocation, port, gatk, steps):
             lengths.add(printed_date())
             ours_program = run_array.port_program(port, invocation["tool"], image)
             port_code, port_text, port_error = run_array.run_port(port, invocation["tool"], [], workdir, invocation["args"],
-                                                                  setup=setup + chained(before, ours_program), image=image)
+                                                                  setup=setup + chained(before, ours_program, "copy" in invocation), image=image)
             lengths.add(printed_date())
             ours = run_array.outcome(port_code, port_text, port_error)
         finally:
@@ -2441,6 +2500,9 @@ def check(options):
     invocations = json.loads(INVOCATIONS.read_text())["invocations"]
     ids = {i["id"] for i in invocations}
     problems = [f"exclusions.json: {i} is not an invocation of gatk.json" for i in exclusions() if i not in ids]
+    problems += [f"limits.json: {limit['id']} names {i} under {key}, which is not an invocation of gatk.json"
+                 for limit in json.loads(LIMITS.read_text())["limits"] for key in ("held_still", "last_digits")
+                 for i in limit.get(key, {}).get("tests", []) if i not in ids]
     problems += [f"{i['id']}: no image named {i['image']}" for i in invocations if "image" in i and i["image"] not in run_array.NAMED_IMAGES]
     problems += [f"{i['id']}: no `why` for its image or for the test it follows" for i in invocations if ("image" in i or "after" in i) and not i.get("why")]
     missed = {m["id"] for m in json.loads(INVOCATIONS.read_text())["unextracted"]}
@@ -2526,6 +2588,7 @@ def self_check():
              {"id": "T#t.1", "args": ["-L", f"{OUT}/parts/0.list", "-O", f"{OUT}/0.tsv"], "reads": [f"{OUT}/parts/0.list"]}]
     assert earlier_steps({"id": "T#t.2", "args": [], "reads": [f"{OUT}/0.tsv"]}, {"T#t": split}) == split
     clock_check()
+    assert chained([], "gatk") == "" and chained([], "gatk", copied=True) == LEFT_ALONE
     assert chained([{"tool": "A", "args": []}], "gatk").startswith("gatk A  >/dev/null 2>/work/tmp/step || {")
     assert setup_command({"mkdir": ["/d"], "touch": []}) == \
         "(ln -sfn /work/fixtures/src /work/src && mkdir -p /d) || exit 125; "

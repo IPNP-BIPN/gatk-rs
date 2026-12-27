@@ -196,18 +196,23 @@ insertion is written one base too far left, as GATK writes it: `show-snps` gives
 and GATK takes one more off. Two indels that meet by position on two contigs are one record on the
 first, as in GATK, which looks at the position alone.
 
-**All are replayed and counted**, a refusal of the port as a divergence. The ones that
-stay, and why:
+**All are replayed and counted**, a refusal of the port as a divergence. A step of a test is compared on
+the files it wrote or changed; what the steps before it left is compared where those are replayed.
 
-| invocations | why |
-|---|---|
-| Mutect2 `testPermutectDataset`, and `testDreamTumorNormal[0]` to `[7]` from their Mutect2 step on: the dataset | a read set above `--permutect-ref-downsample` or `--permutect-alt-downsample` is cut by a shuffle without a seed: the reference differs from itself, and the port draws with a seed of its own (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)). With GATK's shuffle on the port's seed the datasets are the port's (measured 2026-12-24, arm64) |
-| The steps after Mutect2 of `testDreamTumorNormal[2]`, `[3]`, `[5]`, `[6]`, `[7]` and `testTwoDreamTumorSamples[1]`: LearnReadOrientationModel's `orientation*.tar.gz` and FilterMutectCalls' `filteringStats.tsv` | the last digits of the learned priors, which depend on the machine's `exp` and `log`: built with fdlibm's functions the port writes the files of GATK without HotSpot's (`host-libm` in [VALIDATION.md](VALIDATION.md)). The calls are the same |
-| RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score: the port writes what GATK writes on arm64, and each line where it differs is, on x86-64, what GATK writes there without HotSpot's `log10` stub (`calls-log10-cpu`) |
-| DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
-| PileupSpark over a FASTA without a `.fai` | both sides refuse it, GATK in a worker with exit 3 and the name of a folder it draws, the port at the start with exit 2 |
+In a few tests GATK's own bytes change with the run or the CPU. Nothing is left out of them: GATK is run
+with the one unstable thing held still and every byte compared, or, where that is not possible, only the
+last digits it moves are rounded. `held_still` and `last_digits` in `tools/reports/limits.json` name these
+tests one by one, and `prove_limits.py` re-measures that GATK moves there:
 
-**Refusals in other words**, with GATK's exit status (measured on the native 4.7.0.0 jar, 2026-12-23):
+| invocations | what moves in GATK | how it is compared |
+|---|---|---|
+| Mutect2 `testPermutectDataset`, and the Mutect2 step of `testDreamTumorNormal[0]` to `[7]` | the reads kept of a set above `--permutect-ref-downsample` or `--permutect-alt-downsample`, cut by a shuffle without a seed (`permutect-shuffle` in [VALIDATION.md](VALIDATION.md)) | every byte, GATK's shuffle starting from the port's seed |
+| DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts, an identity hash's (section 3) | every byte, GATK run with one identity hash for every object |
+| RampedHaplotypeCaller `testOfframp[2]` | the last digit of the haplotypes' `XS` score, HotSpot's `log10` stub on x86-64 (`calls-log10-cpu`) | every byte, GATK run without that stub, as on arm64 |
+| RampedHaplotypeCaller `testOfframp[0]` | the last digit of the haplotypes' scores, the same stub | those scores at 10 decimals, the rest as written |
+| FilterMutectCalls and LearnReadOrientationModel in `testDreamTumorNormal` and `testTwoDreamTumorSamples[1]` | the last digits of the learned priors, from the machine's `exp` and `log` (`host-libm`) | those priors at 9 significant digits, the rest as written. The calls are the same |
+
+**Refusals in other words**, with GATK's exit status but in the last row (measured on the native 4.7.0.0 jar, 2026-12-23):
 
 | input | GATK says | the port says |
 |---|---|---|
@@ -215,6 +220,7 @@ stay, and why:
 | `-L` on a contig a VCF 3.x does not declare | "Contig 1 given as location, but this contig isn't present in the Fasta sequence dictionary" | "Query interval ... is not valid for this input" |
 | a malformed record a query of a `.vcf.gz` reaches | a line number that counts the header and the decoded lines | the file's line number |
 | a record with two filters its header lacks | the first in a `HashSet`'s order | the first as written |
+| PileupSpark over a FASTA without a `.fai` | a worker's failure that names a folder it draws, exit 3 | the missing index at the start, exit 2 |
 
 ## 3. Instabilities of the reference
 

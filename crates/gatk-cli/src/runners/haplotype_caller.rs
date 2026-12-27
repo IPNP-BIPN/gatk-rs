@@ -1646,12 +1646,14 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         let mut reads = load()?;
         let first = reads.next().transpose()?;
         let found = (first.as_ref()).map(|read| spark::place_of(read, &places, &header));
-        // The pipeline's sort leaves one partition of no read.
-        let splits = match pipeline {
-            true => 1,
-            false => spark::input_splits(parser),
+        // The pipeline's sort leaves one partition of no read, after the duplicates' and the
+        // recalibration's jobs and, where it is asked for, the one that writes the reads.
+        let (splits, before) = match pipeline {
+            true if argument(parser, "output-bam").is_some() => (1, (18, 9)),
+            true => (1, (12, 7)),
+            false => (spark::input_splits(parser), (1, 1)),
         };
-        spark::first_refusal(parser, found, &traversal, shard_size, splits)?;
+        spark::first_refusal(parser, found, &traversal, shard_size, splits, before)?;
         if strict {
             if !shuffle {
                 refuse_unknown_contigs()?;

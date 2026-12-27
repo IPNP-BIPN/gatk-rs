@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -105,7 +106,7 @@ NORMALISATIONS = {
                                    "their hash codes say"),
     "identity-hashes": ("mask", "JVM identity hashes in HaplotypeCaller's debug files, and their line order"),
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
-    "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
+    "error-spark-task": ("mask", "which task of a failed Spark stage logged first, as the stage's first task"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
     "md5-of-compressed": ("mask", "a block-compressed file's .md5 checked against that file's own bytes "
                                   "rather than compared, the file itself compared inflated"),
@@ -116,10 +117,18 @@ NORMALISATIONS = {
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
     "as-mq-missing-element": ("mask", "an empty element of INFO `AS_MQ` read as the `.` the port writes for it, "
                                       "and the .md5 of that VCF taken over the text so read"),
+    "learned-priors-ulp": ("mask", "FilterMutectCalls' and LearnReadOrientationModel's learned priors rounded to 9 "
+                                   "significant digits: they are iterated from the host's Math.exp and Math.log"),
+    "offramp-log10-ulp": ("mask", "the haplotype scores of RampedHaplotypeCaller's off-ramp rounded to 10 decimals: "
+                                  "x86-64 Java's Math.log10 and the port's differ by an ulp"),
+    "reference-held-still": ("mask", "a replayed test compared, byte for byte, with the reference run with the "
+                                     "one thing held still that its limit proves unstable (`held_still` in limits.json)"),
 }
 FIRED = set()
 OFF = None  # a rule left out: `tools/reports/prove_limits.py` reads GATK's runs without it to prove it
-ROW = threading.local()  # `fired`: the same for the one replayed row this thread is on, when a replay sets it
+# Per thread, what a replay sets for its one row: `fired`, the same as FIRED for that row, and `ulp`, the
+# last-digit rule limits.json names the test under. An array's rows never go through such a rule.
+ROW = threading.local()
 
 
 def note(rule):
@@ -130,6 +139,11 @@ def note(rule):
     if hasattr(ROW, "fired"):
         ROW.fired.add(rule)
     return rule != OFF
+
+
+def ulp(rule):
+    """Whether the test on this thread is one whose limit rounds these digits."""
+    return rule == getattr(ROW, "ulp", None)
 
 
 def masks():
@@ -449,11 +463,21 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
     container_ran(result)
     return (
         result.returncode,
-        with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
+        answer_of(tool, result, out_dir, row_args),
         # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
         # accepted row's log would report a rewrite of a line nothing compares.
-        first_error(result.stderr or result.stdout) if result.returncode else "",
+        first_error(result.stderr or result.stdout, tool) if result.returncode else "",
     )
+
+
+def answer_of(tool, result, out_dir, row_args):
+    """What a run wrote and printed, or nothing for a refusal whose files `outcome` leaves out: reading
+    them would note the masks of files nothing compares. The fuzzer compares those of a run that only
+    lacked R."""
+    lacked_r = "Unable to execute Rscript command" in result.stderr
+    if result.returncode and not lacked_r and not output_on_failure(tool):
+        return ""
+    return with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr))
 
 
 def container_ran(result):
@@ -563,6 +587,8 @@ def read_output(out_dir, row_args=()):
             raw = as_mq_filled(raw)
         try:
             text = without_start_time(raw.decode("utf-8"))
+            if name.endswith(".filteringStats.tsv") and ulp("learned-priors-ulp") and note("learned-priors-ulp"):
+                text = learned_priors_rounded(text)
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
         except UnicodeDecodeError:
             masked = bcf_without_date(raw)
@@ -973,17 +999,35 @@ def likelihood_matrix(row_args):
     return None
 
 
-def log10_ulp_rounded(text):
+def log10_ulp_rounded(text, places=12):
     """Every decimal in the likelihood matrix rounded to 12 places.
 
     Each likelihood is `Math.log10(sum) - Math.log10(2^1020)` (LoglessPairHMM), so one ulp of the
     first log10, near 300, is 5.7e-14 in the result. x86-64 HotSpot's `Math.log10` is a correctly
     rounded stub; arm64 HotSpot's is fdlibm, which the port takes on every target (82cd2c09) so that
     its output does not depend on the CPU. The two differ by that ulp on a few sums.
+
+    An off-ramp's haplotype scores are sums of such logarithms, 8.9e-16 apart at most over the 227 that
+    differ in `testOfframp[0]`; 10 places, since at 12 one of them falls on either side of a half.
     """
     import re
 
-    return re.sub(r"-?\d+\.\d+(?:E-?\d+)?", lambda m: f"{float(m.group()):.12f}", text)
+    return re.sub(r"-?\d+\.\d+(?:E-?\d+)?", lambda m: f"{float(m.group()):.{places}f}", text)
+
+
+def learned_priors_rounded(text):
+    """Every printed double of 10 significant digits or more, at 9.
+
+    FilterMutectCalls' `.filteringStats.tsv` and LearnReadOrientationModel's `.orientation_priors` hold
+    what an EM loop converged to, so an ulp of `Math.exp` or `Math.log`, which HotSpot computes with a
+    stub on x86-64 and with fdlibm on arm64, comes out in their last digits (`host-libm` in limits.json).
+    A count or a value printed short is compared as written.
+    """
+    def rounded(match):
+        digits = re.sub(r"E.*|[-.]", "", match.group()).lstrip("0")
+        return f"{float(match.group()):.9g}" if len(digits) >= 10 else match.group()
+
+    return re.sub(r"-?\d+\.\d+(?:E-?\d+)?", rounded, text)
 
 
 def unordered_traversals(name, row_args):
@@ -1044,8 +1088,11 @@ def traversals_unordered(raw):
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
 # `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries, and
-# every MAF, with a space after the `##`.
-COMMAND_LINE_DATE = re.compile(r'^(## ?GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
+# every MAF, with a space after the `##`. A date of an earlier year is not this run's: the tool copied
+# it from its input's header, and it is compared as written.
+THIS_YEAR = (datetime.now(timezone.utc) - timedelta(days=1)).year
+COMMAND_LINE_DATE = re.compile(r'^(## ?GATKCommandLine=<.*?Date=")(?![^"]*\b(?:%s)\b)[^"]*(")'
+                               % "|".join(map(str, range(2009, THIS_YEAR))), re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern
 # `yyyymmdd'T'hhmmss`, which is the wall clock again (the `mm` is minutes, not the month).
 MAF_DATE = re.compile(r"^(##  Funcotator \S+ \| Date )\d{8}T\d{6}( \| )", re.MULTILINE)
@@ -1085,6 +1132,8 @@ def tar_gz_members(raw):
             sorted_text = histogram_columns_sorted(text)
             if sorted_text != text and note("histogram-columns"):
                 text = sorted_text
+        if member.name.endswith(".orientation_priors") and ulp("learned-priors-ulp") and note("learned-priors-ulp"):
+            text = learned_priors_rounded(text)
         rendered.append(f"[{member.name}: {text}]")
     return "TAR.GZ " + " ".join(rendered)
 
@@ -1115,6 +1164,8 @@ def zip_members(raw):
                 archive.extractall(folder)
                 text = bgzf_content(Path(folder) / name, content)
             text = text or f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
+        if name.endswith(".haplotypes") and ulp("offramp-log10-ulp") and note("offramp-log10-ulp"):
+            text = log10_ulp_rounded(text, 10)
         rendered.append(f"[{name}: {text}]")
     return "ZIP " + " ".join(rendered)
 
@@ -1495,14 +1546,23 @@ def without_start_time(text):
 LOG_TIME = re.compile(r"^\d\d:\d\d:\d\d\.\d\d\d ")
 # htsjdk's `Log`: level, then `yyyy-MM-dd HH:mm:ss`, tab separated.
 PICARD_LOG_TIME = re.compile(r"^(ERROR|WARNING|INFO|DEBUG)\t\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\t")
-# Which stage and task a Spark job had reached counts the jobs before it, not the tool's behaviour.
-SPARK_TASK = re.compile(r"Exception in task \d+\.\d+ in stage \d+\.\d+ \(TID \d+\)")
+# Where several tasks of a stage fail at once, the log starts with whichever failed first. The stage and
+# the number its first task had, which the tool's own jobs decide, are compared. Only for the tools the
+# limit `spark-first-task` proves it on: elsewhere the task is GATK's answer like the rest of the line.
+FIRST_TASK_TOOLS = {"ReadsPipelineSpark"}
+SPARK_TASK = re.compile(r"Exception in task (\d+)(\.\d+ in stage \d+\.\d+ \(TID )(\d+)\)")
+
+
+def first_task(match):
+    return f"Exception in task 0{match[2]}{int(match[3]) - int(match[1])})"
+
+
 # `File.createTempFile`'s random digits: ScoreVariantAnnotations under PYTHON_SCRIPT names the
 # scores file its script was to write, and a script that wrote none is refused under that name.
 TEMP_FILE = re.compile(r"/temp\d+\.")
 
 
-def first_error(text):
+def first_error(text, tool=None):
     """The refusal's own line.
 
     A rejected row is not a failed run: the reference refuses a block-compressed input whose
@@ -1524,20 +1584,20 @@ def first_error(text):
     lines = text.split("\n")
     for line in lines:
         if "A USER ERROR" in line:
-            return error_line_masked(line)
+            return error_line_masked(line, tool=tool)
     for line in lines:
         if "Exception" in line or line.startswith("ERROR"):
-            return error_line_masked(line, picard=True)
+            return error_line_masked(line, True, tool)
     return text.strip().split("\n")[-1][:200] if text.strip() else ""
 
 
-def error_line_masked(line, picard=False):
+def error_line_masked(line, picard=False, tool=None):
     """A refusal's line with the masks `first_error` explains applied, each noted when it changes it."""
     line = line.strip()
     for rule, pattern, replacement, applies in (
         ("error-log-time", LOG_TIME, "", True),
         ("error-log-time", PICARD_LOG_TIME, r"\1\t<time>\t", picard),
-        ("error-spark-task", SPARK_TASK, "Exception in a task", picard),
+        ("error-spark-task", SPARK_TASK, first_task, picard and tool in FIRST_TASK_TOOLS),
         ("error-temp-file", TEMP_FILE, "/temp<n>.", picard),
     ):
         if applies:
@@ -1611,10 +1671,10 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     container_ran(result)
     return (
         result.returncode,
-        with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
+        answer_of(tool, result, out_dir, row_args),
         # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
         # accepted row's log would report a rewrite of a line nothing compares.
-        first_error(result.stderr or result.stdout) if result.returncode else "",
+        first_error(result.stderr or result.stdout, tool) if result.returncode else "",
     )
 
 
