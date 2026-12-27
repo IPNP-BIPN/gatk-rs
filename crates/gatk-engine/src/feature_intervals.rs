@@ -309,6 +309,12 @@ impl FeatureIntervals for RegisteredCodecs {
         };
         // `FeatureDataSource` refuses a block compressed file with no tabix index beside it.
         if has_block_compressed_extension(&name) && !Path::new(&format!("{name}.tbi")).exists() {
+            let text = !matches!(claimed, Claimed::Vcf);
+            if text && crate::damaged_input::ends_as_it_opens(path) {
+                return Some(Err(IntervalArgumentError::FeatureSourceFailed(format!(
+                    "Error initializing feature reader for path {name}"
+                ))));
+            }
             return Some(Err(IntervalArgumentError::MissingIndex(format!(
                 "An index is required but was not found for file {name}:{}. Support for unindexed \
                  block-compressed files has been temporarily disabled. Try running \

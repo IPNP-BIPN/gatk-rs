@@ -43,10 +43,7 @@ use htsjdk_bam::record::BamRecord;
 /// so a contig name may itself contain colons. A name with no colon at all is the whole contig,
 /// `1` to `Integer.MAX_VALUE`.
 ///
-/// Two parts of the constructor are not ported here. `parsePosition` wraps a bad number in a
-/// `UserException` ("Problem parsing start/end value in interval string. Value was: ..."), where
-/// this returns the bare `NumberFormatException` text; and `validatePositions` (start at least 1,
-/// end at least start) is not applied.
+/// The error is the exception's class and its message, a colon between them.
 pub fn parse_simple_interval(text: Option<&str>) -> Result<(String, i32, i32), String> {
     // `Utils.nonNull(str)` and `Utils.validateArg(!str.isEmpty(), "str should not be empty")`.
     // `ok_or_else` turns `None` into the error, and `?` returns it.
@@ -56,32 +53,36 @@ pub fn parse_simple_interval(text: Option<&str>) -> Result<(String, i32, i32), S
     if text.is_empty() {
         return Err("java.lang.IllegalArgumentException: str should not be empty".to_string());
     }
-    // `parsePositionThrowOnFailure`: `Integer.parseInt(pos.replaceAll(",", ""))`. A closure,
-    // so the three call sites below share it.
+    // `parsePosition`: `Integer.parseInt(pos.replaceAll(",", ""))`, wrapped where it fails. A
+    // closure, so the call sites below share it.
     let position = |p: &str| -> Result<i32, String> {
-        p.replace(',', "")
-            .parse::<i32>()
-            .map_err(|_| format!("java.lang.NumberFormatException: For input string: \"{p}\""))
+        p.replace(',', "").parse::<i32>().map_err(|_| {
+            format!(
+                "org.broadinstitute.hellbender.exceptions.UserException: Problem parsing \
+                     start/end value in interval string. Value was: {p}"
+            )
+        })
     };
-    let Some(colon) = text.rfind(':') else {
+    let Some((contig, rest)) = text.rsplit_once(':') else {
         return Ok((text.to_string(), 1, i32::MAX));
     };
-    let contig = text[..colon].to_string();
-    let rest = &text[colon + 1..];
-    // `match` must cover every case. The first arm has a guard (`if ..`): no dash and a trailing
-    // `+` is `start` to the end of the contig. `&rest[..rest.len() - 1]` drops that `+`.
-    match rest.find('-') {
-        None if rest.ends_with('+') => Ok((contig, position(&rest[..rest.len() - 1])?, i32::MAX)),
-        None => {
-            let start = position(rest)?;
-            Ok((contig, start, start))
-        }
-        Some(dash) => Ok((
-            contig,
-            position(&rest[..dash])?,
-            position(&rest[dash + 1..])?,
-        )),
+    // `indexOf('-', colonIndex)`: the first dash after the colon, so `1-2-3` ends at `2-3`, which
+    // is no number. `strip_suffix` gives the text before a trailing `+`, or `None`; that `+` counts
+    // only where there is no dash, and is `start` to the end of the contig.
+    let (start, end) = match (rest.split_once('-'), rest.strip_suffix('+')) {
+        (Some((start, end)), _) => (position(start)?, position(end)?),
+        (None, Some(start)) => (position(start)?, i32::MAX),
+        (None, None) => (position(rest)?, position(rest)?),
+    };
+    // `validatePositions`: the interval is closed, so one of a single base ends where it starts,
+    // and anything shorter is refused.
+    if start < 1 || end < start {
+        return Err(format!(
+            "java.lang.IllegalArgumentException: Invalid interval. Contig:{contig} start:{start} \
+             end:{end}"
+        ));
     }
+    Ok((contig.to_string(), start, end))
 }
 
 /// `AlleleLikelihoodWriter`: its interval and what it has written.

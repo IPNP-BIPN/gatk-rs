@@ -1232,28 +1232,13 @@ fn table_locus(line: &str) -> Result<Option<Place>, Unread> {
     let text = line.split(blank).next();
     let (contig, start, end) = gatk_tools::allele_likelihood_writer::parse_simple_interval(text)
         .map_err(|error| {
-            let value = error
-                .strip_prefix("java.lang.NumberFormatException: For input string: \"")
-                .and_then(|value| value.strip_suffix('"'));
-            match value {
-                Some(value) => Unread(
-                    gatk_tools::main_entry::USER_EXCEPTION,
-                    format!(
-                        "Problem parsing start/end value in interval string. Value was: {value}"
-                    ),
-                    String::new(),
-                ),
-                None => Unread(
-                    ILLEGAL_ARGUMENT,
-                    "str should not be empty".to_string(),
-                    String::new(),
-                ),
-            }
+            let (class, message) = error.split_once(": ").expect("class: message");
+            let class = [gatk_tools::main_entry::USER_EXCEPTION, ILLEGAL_ARGUMENT]
+                .into_iter()
+                .find(|known| *known == class)
+                .expect("one of its two classes");
+            Unread(class, message.to_string(), String::new())
         })?;
-    if start < 1 || end < start {
-        let message = format!("Invalid interval. Contig:{contig} start:{start} end:{end}");
-        return Err(Unread(ILLEGAL_ARGUMENT, message, String::new()));
-    }
     Ok(Some((contig, start, end, None)))
 }
 

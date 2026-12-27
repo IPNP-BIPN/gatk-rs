@@ -2698,10 +2698,14 @@ pub(crate) fn damaged_blocks(path: &str, error: htsjdk_bgzf::read::BgzfError) ->
     }
 }
 
-/// What `FeatureDataSource` says of a block compressed VCF whose codec or header it cannot read;
-/// `None` for another file.
+/// What `FeatureDataSource` says of a block compressed file whose codec or header it cannot read;
+/// `None` for one it opens.
 fn unopened_feature(input: &str) -> Option<Thrown> {
-    if !input.contains(".vcf") || std::fs::metadata(input).is_ok_and(|file| file.len() == 0) {
+    if !input.contains(".vcf") {
+        return gatk_tools::damaged_input::ends_as_it_opens(input.as_ref())
+            .then(|| unread_feature_header(input));
+    }
+    if std::fs::metadata(input).is_ok_and(|file| file.len() == 0) {
         return None;
     }
     let read = crate::picard::inflating(input)

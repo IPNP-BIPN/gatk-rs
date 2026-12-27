@@ -73,7 +73,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CollectBaseDistributionByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | 374 probes (+13), 0/7 diverge | 3/3 | 0 | 0 | none; limit [picard-clock](#picard-clock), [picard-charts](#picard-charts) | yes, same calls |
 | CollectBaseDistributionByCycleSpark | gatk-rs | oracle-backed | 6 | 2 | 22/22 (100.0%) | 2 | 2141 probes (+5), 0/9 diverge | 10/10 | 4 | 0 | none; limit [array-wall-clock](#array-wall-clock) | yes |
 | CollectDuplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | 359 probes (+7), 0/6 diverge | 50/50 (11 excluded, 41 inapplicable) | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
-| CollectF1R2Counts | gatk-rs | oracle-backed | 5366 suite | 12 suite | 27/27 (100.0%) | 2 | 3174 probes (+27), 0/12 diverge | 19/19 | 6 | 0 | none; limit [array-identity-hash-order](#array-identity-hash-order) | yes |
+| CollectF1R2Counts | gatk-rs | oracle-backed | 5593 suite | 12 suite | 27/27 (100.0%) | 2 | 3174 probes (+27), 0/12 diverge | 19/19 | 6 | 0 | none; limit [array-identity-hash-order](#array-identity-hash-order) | yes |
 | CollectGcBiasMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | 587 probes (+9), 0/10 diverge | 7/7 | 0 | 0 | none; limit [picard-clock](#picard-clock), [picard-hash-order](#picard-hash-order), [picard-charts](#picard-charts) | yes, same calls |
 | CollectHiSeqXPfFailMetrics | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | 1078 probes (+19), 0/5 diverge | no invocation | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
 | CollectHsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | 963 probes (+8), 0/8 diverge | 17/17 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
@@ -123,9 +123,9 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountBasesInReference | gatk-rs | oracle-backed | 5533 suite | 0 suite | 19/19 (100.0%) | 2 | 2047 probes (+0), 0/6 diverge | 3/3 | 4 | 0 | none | yes |
 | CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 20/20 (100.0%) | 2 | 2096 probes (+16), 0/12 diverge | 7/7 | 5 | 0 | none | yes |
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 23/23 (100.0%) | 2 | 2431 probes (+4), 0/10 diverge | 2/2 | 4 | 0 | none | yes |
-| CountReads | gatk-rs | oracle-backed | 45716 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | none | yes |
+| CountReads | gatk-rs | oracle-backed | 45943 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | none | yes |
 | CountReadsSpark | gatk-rs | oracle-backed | 1688 suite | 1 suite | 20/20 (100.0%) | 2 | 2036 probes (+16), 0/10 diverge | 19/19 | 5 | 0 | none | yes |
-| CountVariants | gatk-rs | oracle-backed | 44785 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
+| CountVariants | gatk-rs | oracle-backed | 45012 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 10/10 | 9 | 0 | none | yes |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 21/21 (100.0%) | 2 | 1680 probes (+19), 0/13 diverge | 28/28 | 7 | 0 | none | yes |
 | CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 19/19 (100.0%) | 2 | 3835 probes (+3), 0/9 diverge | 1/1 (1 inapplicable) | 10 | 0 | run_array:error-spark-task; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | 247 probes (+5), 0/5 diverge | 2/2 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
@@ -138,7 +138,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | 1253 probes (+1), 0/14 diverge | 285/285 | 0 | 0 | none; limit [picard-clock](#picard-clock), [picard-log-exp-cpu](#picard-log-exp-cpu) | yes, same calls |
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | 919 probes (+0), 0/7 diverge | 32/32 | 0 | 0 | none; limit [picard-clock](#picard-clock), [picard-log-exp-cpu](#picard-log-exp-cpu) | yes, same calls |
 | DenoiseReadCounts | gatk-rs | oracle-backed | 18 suite | 0 suite | 20/20 (100.0%) | 2 | 1915 probes (+133), 0/9 diverge | 48/48 | 8 | 0 | none | yes |
-| DepthOfCoverage | gatk-rs | oracle-backed | 5424 suite | 0 suite | 20/20 (100.0%) | 2 | 3024 probes (+74), 0/14 diverge | 6/7 | 3 | 0 | none; limit [gene-coverage-order](#gene-coverage-order) | tests |
+| DepthOfCoverage | gatk-rs | oracle-backed | 5651 suite | 0 suite | 20/20 (100.0%) | 2 | 3024 probes (+74), 0/14 diverge | 6/7 | 3 | 0 | none; limit [gene-coverage-order](#gene-coverage-order) | tests |
 | DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 521 suite | 317 suite | 18/18 (100.0%) | 2 | 1048 probes (+0), 0/2 diverge | 7/7 | 4 | 0 | none | yes |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 20/20 (100.0%) | 2 | 3993 probes (+0), 0/7 diverge | 1/1 (1 inapplicable) | 7 | 0 | run_array:error-spark-task; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | DownsampleByDuplicateSet | gatk-rs | oracle-backed | 76 suite | 22 suite | 28/28 (100.0%) | 2 | 2413 probes (+69), 0/20 diverge | 6/6 | 4 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
@@ -183,11 +183,11 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GatherPileupSummaries | gatk-rs | oracle-backed | 17 suite | 0 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 2/2 | 5 | 0 | none | yes |
 | GatherTranches | gatk-rs | oracle-backed | 11 suite | 0 suite | 8/8 (100.0%) | 2 | 1113 probes (+2), 0/7 diverge | 4/4 | 4 | 0 | none | yes |
 | GatherVcfs | gatk-rs | oracle-backed | 1373 suite | 0 suite | 34/34 (100.0%) | 2 | 1012 probes (+7), 0/12 diverge | 10/10 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | yes |
-| GatherVcfsCloud | gatk-rs | oracle-backed | 37654 suite | 0 suite | 11/11 (100.0%) | 2 | 1047 probes (+2), 0/5 diverge | 12/12 (2 inapplicable) | 2 | 0 | run_array:start-time | quarantine |
+| GatherVcfsCloud | gatk-rs | oracle-backed | 37881 suite | 0 suite | 11/11 (100.0%) | 2 | 1047 probes (+2), 0/5 diverge | 12/12 (2 inapplicable) | 2 | 0 | run_array:start-time | quarantine |
 | GeneExpressionEvaluation | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2925 probes (+10), 0/14 diverge | 72/72 | 6 | 0 | none | yes |
 | GenomicsDBImport | gatk-rs | oracle-backed | 13439 | 12489 | 32/32 (100.0%) | 2 | 2202 probes (+38), 0/9 diverge | 190/190 (10 inapplicable) | 11 | 0 | run_array:tribble-mtime; limit [genomicsdb-names-and-clock](#genomicsdb-names-and-clock) | quarantine |
 | GenotypeConcordance | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | 903 probes (+22), 0/10 diverge | 30/30 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
-| GenotypeGVCFs | gatk-rs | oracle-backed | 5389 suite | 0 suite | 60/60 (100.0%); t=3: 279/279 (100.0%) | 3 | 5650 probes (+0), 0/21 diverge | 115/115 (1 inapplicable) | 11 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
+| GenotypeGVCFs | gatk-rs | oracle-backed | 5616 suite | 0 suite | 60/60 (100.0%); t=3: 279/279 (100.0%) | 3 | 5650 probes (+0), 0/21 diverge | 115/115 (1 inapplicable) | 11 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | GermlineCNVCaller | gatk-rs | oracle-backed | 297 suite | 150 suite | 19/19 (100.0%) | 2 | 1066 probes (+0), 0/4 diverge | 9/9 | 5 | 0 | none | yes |
 | GetNormalArtifactData | gatk-rs | oracle-backed | 7 suite | 0 suite | 19/19 (100.0%) | 2 | 2730 probes (+0), 0/6 diverge | 1/1 | 2 | 0 | none | yes |
 | GetPileupSummaries | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 3054 probes (+2), 0/10 diverge | 22/22 | 6 | 0 | none | yes |
@@ -199,13 +199,13 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | 1120 probes (+5), 0/7 diverge | no invocation | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
 | GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 19/19 (100.0%) | 2 | 2362 probes (+23), 0/9 diverge | 9/9 | 5 | 0 | none | yes |
 | HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 46/46 (100.0%) | 2 | 4145 probes (+0), 0/16 diverge | 1/1 | 9 | 0 | none; limit [pairhmm-log10-cpu](#pairhmm-log10-cpu) | yes |
-| HaplotypeCaller | gatk-rs | oracle-backed | 8112 suite | 58 suite | 54/54 (100.0%); t=3: 318/318 (100.0%) | 3 | 15597 probes (+2), 0/36 diverge | 104/104 (5 inapplicable) | 14 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | yes, same calls |
+| HaplotypeCaller | gatk-rs | oracle-backed | 8339 suite | 58 suite | 54/54 (100.0%); t=3: 318/318 (100.0%) | 3 | 15597 probes (+2), 0/36 diverge | 104/104 (5 inapplicable) | 14 | 0 | none; limit [identity-hashes](#identity-hashes), [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate), [calls-log10-cpu](#calls-log10-cpu) | yes, same calls |
 | HaplotypeCallerSpark | gatk-rs | oracle-backed | 268173 suite | 15 suite | 56/56 (100.0%) | 2 | 13135 probes (+1), 0/27 diverge | 6/6 (2 inapplicable) | 14 | 0 | run_array:error-spark-task; limit [array-wall-clock](#array-wall-clock), [spark-qd-draw](#spark-qd-draw) | quarantine |
 | HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1090 probes (+5), 0/8 diverge | 3/3 (2 inapplicable) | 0 | 0 | none | yes |
 | IdentifyContaminant | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | 716 probes (+10), 0/6 diverge | no invocation | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
 | IlluminaBasecallsToFastq | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | 1633 probes (+2), 0/9 diverge | 34/34 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
 | IlluminaBasecallsToSam | picard-rs | oracle-backed | not vendored | not vendored | 31/31 (100.0%) | 2 | 2100 probes (+12), 0/20 diverge | 125/125 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
-| IndexFeatureFile | gatk-rs | oracle-backed | 37900 suite | 0 suite | 10/10 (100.0%) | 2 | 1216 probes (+7), 0/8 diverge | 27/27 (1 inapplicable) | 5 | 0 | run_array:tribble-mtime | quarantine |
+| IndexFeatureFile | gatk-rs | oracle-backed | 38127 suite | 0 suite | 10/10 (100.0%) | 2 | 1216 probes (+7), 0/8 diverge | 27/27 (1 inapplicable) | 5 | 0 | run_array:tribble-mtime | quarantine |
 | IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | 231 probes (+5), 0/4 diverge | 3/3 | 0 | 0 | none | yes |
 | IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | 434 probes (+22), 0/12 diverge | 128/128 (3 inapplicable) | 0 | 0 | none | yes |
 | JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 258 suite | 0 suite | 29/29 (100.0%) | 2 | 4420 probes (+2), 0/13 diverge | 5/5 | 9 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | yes, same calls |
@@ -288,7 +288,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SamToFastqWithTags | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | 461 probes (+30), 0/11 diverge | 13/13 | 0 | 0 | none; limit [picard-clock](#picard-clock) | yes |
 | ScatterIntervalsByNs | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | 263 probes (+5), 0/4 diverge | no invocation | 0 | 0 | none | yes |
 | ScoreVariantAnnotations | gatk-rs | oracle-backed | 210 suite | 51 suite | 32/32 (100.0%) | 2 | 2821 probes (+31), 0/22 diverge | 14/14 | 10 | 0 | none; limit [hdf5-clock](#hdf5-clock), [array-wall-clock](#array-wall-clock) | yes |
-| SelectVariants | gatk-rs | oracle-backed | 47145 suite | 0 suite | 53/53 (100.0%); t=3: 271/271 (100.0%) | 3 | 3100 probes (+1), 0/14 diverge | 99/99 (1 inapplicable) | 8 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
+| SelectVariants | gatk-rs | oracle-backed | 47372 suite | 0 suite | 53/53 (100.0%); t=3: 271/271 (100.0%) | 3 | 3100 probes (+1), 0/14 diverge | 99/99 (1 inapplicable) | 8 | 0 | run_array:genomicsdb-names; limit [array-wall-clock](#array-wall-clock) | quarantine |
 | SetNmAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 889 probes (+13), 0/6 diverge | no invocation | 7 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | SetNmMdAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 888 probes (+13), 0/6 diverge | 7/7 | 7 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | ShiftFasta | gatk-rs | oracle-backed | 5379 suite | 0 suite | 20/20 (100.0%) | 2 | 1948 probes (+3), 0/10 diverge | 3/3 | 2 | 0 | none | yes |
@@ -321,7 +321,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ValidateVariants | gatk-rs | oracle-backed | 6712 suite | 0 suite | 35/35 (100.0%) | 2 | 2608 probes (+29), 0/16 diverge | 41/41 | 6 | 0 | run_array:start-time, run_array:tribble-mtime | quarantine |
 | VariantAnnotator | gatk-rs | oracle-backed | 5355 suite | 0 suite | 135/135 (100.0%) | 2 | 5682 probes (+3), 0/37 diverge | 11/11 | 13 | 0 | run_array:start-time, run_array:tribble-mtime; limit [bgzf-deflate](#bgzf-deflate) | quarantine |
 | VariantEval | gatk-rs | oracle-backed | 5600 suite | 0 suite | 82/82 (100.0%) | 2 | 4303 probes (+4), 0/35 diverge | 46/46 | 15 | 0 | none | yes |
-| VariantFiltration | gatk-rs | oracle-backed | 2254 suite | 0 suite | 24/24 (100.0%); t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | yes, same calls |
+| VariantFiltration | gatk-rs | oracle-backed | 2481 suite | 0 suite | 24/24 (100.0%); t=3: 71/71 (100.0%) | 3 | 2450 probes (+0), 0/11 diverge | 31/31 | 5 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | VariantRecalibrator | gatk-rs | oracle-backed | 287 suite | 0 suite | 31/31 (100.0%); t=3: 90/90 (100.0%) | 3 | 4323 probes (+0), 0/16 diverge | 19/19 | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock), [bgzf-deflate](#bgzf-deflate) | yes, same calls |
 | VariantsToTable | gatk-rs | oracle-backed | 1422 suite | 0 suite | 25/25 (100.0%) | 2 | 2513 probes (+11), 0/13 diverge | 23/23 | 4 | 0 | none | yes |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 31/31 (100.0%) | 2 | 884 probes (+13), 0/7 diverge | 7/7 (1 excluded) | 8 | 0 | none; limit [array-wall-clock](#array-wall-clock) | yes |
@@ -940,7 +940,7 @@ The Spark values every record walker here has. Returned to the array (#1454 crit
 
 ### CollectF1R2Counts
 
-Suites: `collect-f1r2-counts`, `reference-files`, `argument-limits`.
+Suites: `collect-f1r2-counts`, `reference-files`, `edges`, `argument-limits`.
 
 Inputs: `f1r2.bai`, `f1r2.bam`, `reference.dict`, `reference.fasta`, `tumor_normal.bai`, `tumor_normal.bam`.
 
@@ -1140,7 +1140,7 @@ indexed.vcf and duo.vcf, whose records are all unfiltered SNPs, so what the two 
 
 ### CountReads
 
-Suites: `count-reads-and-bases`, `counting-walkers`, `interval-arguments`, `filter-resolution`, `tool-argument-declarations`, `tool-argument-enums`, `count-reads-plumbing`, `read-walker-refusals`, `read-filter-arguments`, `multi-input-reads`, `read-inputs`, `reference-files`, `argument-limits`, `tag-types`, `damaged-files`, `side-files`.
+Suites: `count-reads-and-bases`, `counting-walkers`, `interval-arguments`, `filter-resolution`, `tool-argument-declarations`, `tool-argument-enums`, `count-reads-plumbing`, `read-walker-refusals`, `read-filter-arguments`, `multi-input-reads`, `read-inputs`, `reference-files`, `edges`, `argument-limits`, `tag-types`, `damaged-files`, `side-files`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
@@ -1156,7 +1156,7 @@ Held out: none.
 
 ### CountVariants
 
-Suites: `count-variants`, `sequence-dictionary-validation`, `interval-arguments`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`, `reference-files`, `argument-limits`, `damaged-files`, `side-files`.
+Suites: `count-variants`, `sequence-dictionary-validation`, `interval-arguments`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`, `reference-files`, `edges`, `argument-limits`, `damaged-files`, `side-files`.
 
 Inputs: `indexed.bcf`, `indexed.vcf`, `reads.bai`, `reads.bam`, `reads.cram`, `reads.sam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
@@ -1222,7 +1222,7 @@ counts.tsv, written by the REFERENCE's own CollectReadCounts: this tool is the n
 
 ### DepthOfCoverage
 
-Suites: `depth-of-coverage`, `reference-files`, `argument-limits`.
+Suites: `depth-of-coverage`, `reference-files`, `edges`, `argument-limits`.
 
 Inputs: `doc_genes.refseq`, `reads.bai`, `reads.bam`.
 
@@ -1564,7 +1564,7 @@ picard-rs's fixtures for this tool, under the corpus's picard/ directory (MakeFi
 
 ### GatherVcfsCloud
 
-Suites: `gather-vcfs`, `tool-argument-declarations`, `tool-argument-enums`, `damaged-files`.
+Suites: `gather-vcfs`, `tool-argument-declarations`, `tool-argument-enums`, `edges`, `damaged-files`.
 
 Inputs: `indexed.vcf`, `reads.vcf`.
 
@@ -1592,7 +1592,7 @@ gdb_a.g.vcf is a gVCF with blocks, sites, a deletion with its spanning allele an
 
 ### GenotypeGVCFs
 
-Suites: `genotype-gvcfs`, `genomicsdb-query`, `reference-files`, `argument-limits`.
+Suites: `genotype-gvcfs`, `genomicsdb-query`, `reference-files`, `edges`, `argument-limits`.
 
 Inputs: `cg_a.g.vcf`, `cg_c.g.vcf`, `cg_combined.g.vcf`, `cgv_ref.dict`, `cgv_ref.fasta`, `gg.ped`, `gg_dbsnp.vcf`, `gg_dbsnp_noidx.vcf`, `mutect_t.bai`, `mutect_t.bam`, `other.dict`.
 
@@ -1698,7 +1698,7 @@ hbvr_haps.bam holds four groups of HC_ haplotypes over mutect_ref.fasta (substit
 
 ### HaplotypeCaller
 
-Suites: `hc-end-to-end`, `hc-draw-order`, `hc-gvcf-end-to-end`, `hc-dragen-end-to-end`, `hc-disable-optimizations`, `callers-all-annotations`, `hc-pedigree`, `hc-linked-graph`, `hc-flow`, `hc-allele-filtering`, `hc-pileup`, `hc-pdhmm`, `gkl-pdhmm`, `hc-alleles`, `hc-bamout`, `hc-debug-outputs`, `hc-error-correction`, `hc-resources`, `hc-ploidy`, `hc-contamination`, `hc-allele-graphs`, `read-inputs`, `reference-files`, `argument-limits`, `side-files`.
+Suites: `hc-end-to-end`, `hc-draw-order`, `hc-gvcf-end-to-end`, `hc-dragen-end-to-end`, `hc-disable-optimizations`, `callers-all-annotations`, `hc-pedigree`, `hc-linked-graph`, `hc-flow`, `hc-allele-filtering`, `hc-pileup`, `hc-pdhmm`, `gkl-pdhmm`, `hc-alleles`, `hc-bamout`, `hc-debug-outputs`, `hc-error-correction`, `hc-resources`, `hc-ploidy`, `hc-contamination`, `hc-allele-graphs`, `read-inputs`, `reference-files`, `edges`, `argument-limits`, `side-files`.
 
 Inputs: `callers.ped`, `contamination.txt`, `dragstr.txt`, `flow_calls.bam`, `given_alleles.vcf`, `mutect_ref.dict`, `mutect_ref.fasta`, `mutect_t.bai`, `mutect_t.bam`, `mutect_tn.bam`, `other.dict`, `ploidy_haploid.bed`, `ploidy_mixed.bed`, `resources.vcf`.
 
@@ -1728,7 +1728,7 @@ Every row reaches the pinned htsget-rs server run_array.py starts beside it, ser
 
 ### IndexFeatureFile
 
-Suites: `index-feature-file`, `tool-argument-declarations`, `tool-argument-enums`, `evidence-files`, `damaged-files`.
+Suites: `index-feature-file`, `tool-argument-declarations`, `tool-argument-enums`, `evidence-files`, `edges`, `damaged-files`.
 
 Inputs: `indexed.bcf`, `reads.bam`, `reads.vcf`, `reads.vcf.gz`, `regions.bed`.
 
@@ -2290,7 +2290,7 @@ The variants, resources, annotations and modes are ExtractVariantAnnotations': t
 
 ### SelectVariants
 
-Suites: `select-variants-samples`, `select-variants-subset`, `select-variants-filters`, `select-variants-output`, `select-variants-header`, `select-variants-concordance`, `tool-argument-declarations`, `tool-argument-enums`, `genomicsdb-query`, `reference-files`, `argument-limits`, `damaged-files`, `side-files`, `jexl-variants`.
+Suites: `select-variants-samples`, `select-variants-subset`, `select-variants-filters`, `select-variants-output`, `select-variants-header`, `select-variants-concordance`, `tool-argument-declarations`, `tool-argument-enums`, `genomicsdb-query`, `reference-files`, `edges`, `argument-limits`, `damaged-files`, `side-files`, `jexl-variants`.
 
 Inputs: `indexed.vcf`, `population.bcf`, `population.vcf`, `reads.bai`, `reads.bam`, `sv_trio.ped`, `sv_trio.vcf`, `sv_trio_comp.vcf`.
 
@@ -2546,7 +2546,7 @@ ve_eval2.vcf is two diploid samples written by hand over cgv_ref.fasta: a SNP sh
 
 ### VariantFiltration
 
-Suites: `variant-filtration`, `jexl-variants`.
+Suites: `variant-filtration`, `edges`, `jexl-variants`.
 
 Inputs: `indexed.vcf`, `known.bed`, `population.vcf`, `reads.bai`, `reads.bam`.
 

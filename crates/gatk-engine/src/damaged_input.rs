@@ -8,6 +8,7 @@
 //! The port reads both with readers of its own, whose errors do not say all of that, so a file they
 //! refuse is walked again here, on the way to a refusal only.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use crate::java_exception::PORT_LIMITATION;
@@ -252,6 +253,18 @@ pub fn crcs_match(bytes: &[u8], inflated: &[u8]) -> bool {
 /// whether the file is theirs.
 pub fn probed(bytes: &[u8]) -> Vec<u8> {
     gunzip(bytes).0
+}
+
+/// Whether the reader of a text codec ends on the file at `path` as it opens it: it reads the first
+/// 8,192 characters before it looks for a header.
+// shortcut: a longer header damaged past them is not seen here, and the file is refused for its
+// missing index instead; upgrade if a golden holds one.
+pub fn ends_as_it_opens(path: &Path) -> bool {
+    let mut start = Vec::new();
+    let read =
+        std::fs::File::open(path).and_then(|file| file.take(1 << 16).read_to_end(&mut start));
+    let (text, stopped) = gunzip(&start);
+    read.is_err() || stopped.is_some() && text.len() < 8192
 }
 
 /// The text of the feature file at `path`, whose bytes are blocks: refused where its own reader in

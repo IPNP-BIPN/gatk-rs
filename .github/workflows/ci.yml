@@ -716,16 +716,16 @@ jobs:
             suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/77"
-            slug: "evidence-files-port-limitations-gcnv-ploidy-paths-reference-files-argument-limits"
-            suites: "evidence-files port-limitations gcnv-ploidy-paths reference-files argument-limits"
+            slug: "evidence-files-port-limitations-gcnv-ploidy-paths-reference-files-edges"
+            suites: "evidence-files port-limitations gcnv-ploidy-paths reference-files edges"
           - group: oracle-backed
             index: "76/77"
-            slug: "tag-types-damaged-files-side-files-commons-math-messages-jexl-variants"
-            suites: "tag-types damaged-files side-files commons-math-messages jexl-variants"
+            slug: "argument-limits-tag-types-damaged-files-side-files-commons-math-messages"
+            suites: "argument-limits tag-types damaged-files side-files commons-math-messages"
           - group: oracle-backed
             index: "77/77"
-            slug: "spark-caller-partitions-mark-duplicates-partitions-spark-output-partitions"
-            suites: "spark-caller-partitions mark-duplicates-partitions spark-output-partitions"
+            slug: "jexl-variants-spark-caller-partitions-mark-duplicates-partitions-spark-output-partitions"
+            suites: "jexl-variants spark-caller-partitions mark-duplicates-partitions spark-output-partitions"
     steps:
       - uses: actions/checkout@v7
 

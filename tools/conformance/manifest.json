@@ -9268,6 +9268,35 @@
       ]
     },
     {
+      "id": "edges",
+      "title": "Runs where one side of a bound, a cut file or a header's filter decides the answer",
+      "status": "oracle-backed",
+      "harness": "tools/readfilter-conformance",
+      "tools": [
+        "GenotypeGVCFs",
+        "CountReads",
+        "CountVariants",
+        "SelectVariants",
+        "IndexFeatureFile",
+        "VariantFiltration",
+        "GatherVcfsCloud",
+        "DepthOfCoverage",
+        "CollectF1R2Counts",
+        "HaplotypeCaller"
+      ],
+      "why": "The covering arrays and the replayed tests read whole files and leave the bounds alone, so a change of the port's code there went by unseen (docs/mutants.md). Each case is one such change: a record a base past what the reference holds, a reference that ends before its index says, a shard whose name alone says it is block-compressed, each read filter that asks the header, a bound an argument may just reach.",
+      "compare": {
+        "mode": "lines"
+      },
+      "cases": [
+        {
+          "dump": "EdgesDump",
+          "golden": "crates/gatk-cli/tests/data/edges.txt.gz",
+          "why": "Written on a local run of the pinned image, which CI's x86-64 run regenerates and compares."
+        }
+      ]
+    },
+    {
       "id": "argument-limits",
       "title": "What each tool answers with a numeric argument at the edge of what it takes",
       "status": "oracle-backed",
