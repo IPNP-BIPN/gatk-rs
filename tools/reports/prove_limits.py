@@ -132,14 +132,15 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
         seen = {}
 
         def spy(command, **kwargs):
+            asked = tuple(command)
             if cpus is not None and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["--cpus", str(cpus)] + command[2:]
             if options and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["-e", f"JAVA_TOOL_OPTIONS={options}"] + command[2:]
             if env and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["-e", env] + command[2:]
-            seen["result"] = real_run(command, **kwargs)
-            return seen["result"]
+            seen[asked] = real_run(command, **kwargs)
+            return seen[asked]
 
         run_array.subprocess.run = spy
         run_array.FIRED.clear()
@@ -149,7 +150,7 @@ def witness_twice(witness, rules, fixtures, workdir, gatk):
             compared = read(answer)
             fired = set(run_array.FIRED)
             # The same run read again, not run again, with one rule left out.
-            run_array.subprocess.run, run_array.clear = lambda *_, **__: seen["result"], lambda _: None
+            run_array.subprocess.run, run_array.clear = lambda command, **_: seen[tuple(command)], lambda _: None
             without = {}
             for rule in rules:
                 run_array.OFF = rule

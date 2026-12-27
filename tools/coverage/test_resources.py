@@ -2149,7 +2149,7 @@ STEP_FAILED = 97
 # On leaving the container, whatever way: the files that were there before this step, copied or
 # written by an earlier one, and that it left as they were are taken out of its answer. `sha1sum -c`
 # names each one unchanged `<path>: OK`; one that is gone is said, so that a deletion still differs.
-LEFT_ALONE = ("find /work/out -type f -exec sha1sum {} + > /work/tmp/earlier; "
+LEFT_ALONE = ("find /work/out -type f ! -name __tiledb_workspace.tdb -exec sha1sum {} + > /work/tmp/earlier; "
               "trap 'cut -c43- /work/tmp/earlier | while read -r f; do [ -e \"$f\" ] || { mkdir -p \"${f%/*}\"; echo > \"$f.deleted\"; }; done; "
               "sha1sum -c /work/tmp/earlier 2>/dev/null | sed -n \"s/: OK$//p\" | tr \"\\n\" \"\\0\" | xargs -0 -r rm -f' EXIT; ")
 
