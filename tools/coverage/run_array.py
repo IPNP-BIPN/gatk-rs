@@ -123,6 +123,8 @@ NORMALISATIONS = {
                                   "x86-64 Java's Math.log10 and the port's differ by an ulp"),
     "reference-held-still": ("mask", "a replayed test compared, byte for byte, with the reference run with the "
                                      "one thing held still that its limit proves unstable (`held_still` in limits.json)"),
+    "nvscore-boundary": ("mask", "NVScoreVariants' score at two records of GATK's test2DModel, read as either of "
+                                 "the two values that GATK prints there"),
 }
 FIRED = set()
 OFF = None  # a rule left out: `tools/reports/prove_limits.py` reads GATK's runs without it to prove it
@@ -589,6 +591,8 @@ def read_output(out_dir, row_args=()):
             text = without_start_time(raw.decode("utf-8"))
             if name.endswith(".filteringStats.tsv") and ulp("learned-priors-ulp") and note("learned-priors-ulp"):
                 text = learned_priors_rounded(text)
+            if ulp("nvscore-boundary") and NVSCORE_BOUNDARY.search(text) and note("nvscore-boundary"):
+                text = NVSCORE_BOUNDARY.sub(r"\1<either>", text)
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
         except UnicodeDecodeError:
             masked = bcf_without_date(raw)
@@ -1084,6 +1088,11 @@ def traversals_unordered(raw):
         chosen = min(forward, backward)
         records.append(f"{prefix} {chosen[0]}\n{chosen[1]}")
     return "UNORDERED " + "\n".join(sorted(records))
+
+
+# GATK's `test2DModel` has two scores within MKL's own variation of a rounding boundary. MKL picks its
+# kernels by the CPU, so GATK prints one value or the other there (`nvscorevariants-bits` in limits.json).
+NVSCORE_BOUNDARY = re.compile(r"^(20\t(?:(110980)|287637)\t.*;CNN_2D=)(?(2)1\.75[56]|8\.95[67])(?=\t)", re.MULTILINE)
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)

@@ -70,11 +70,11 @@
 //!
 //! # Header lines
 //!
-//! See [`Header::parse`] and [`Header::add_info`]: a `##fileformat=VCFv4.2` line is supplied when
-//! the first line is not a `##fileformat`; `##FILTER=<ID=PASS,...>` with htslib's own description
-//! is put after the input's first line, and a PASS line later in the input is dropped; any line
-//! whose key and ID (or whole value) repeat an earlier one is dropped; the score's `##INFO` line
-//! goes last, unless the input already defines that ID. The `#CHROM` line is rebuilt, not copied.
+//! See [`Header::parse`] and [`Header::add_info`]: `##FILTER=<ID=PASS,...>` with htslib's own
+//! description is put after the input's first line, and a PASS line later in the input is dropped;
+//! any line whose key and ID (or whole value) repeat an earlier one is dropped, and so is one that
+//! [`Line::parse`] cannot read; the score's `##INFO` line goes last, unless the input already
+//! defines that ID. Every line is printed from its parts, and the `#CHROM` line is rebuilt.
 //!
 //! The `HashMap`s in [`Header`] are lookups only. Output order comes from `Header::lines` and
 //! from each record's `info` list, which keep the input's order and append what is new.
@@ -112,8 +112,9 @@ pub enum Kind {
     Text,
 }
 
-/// A header line's `Number`: a count, `A`, `R`, `G`, or `.`. A missing or unreadable `Number` is
-/// [`Number::Variable`]. Only `encode.rs` reads it; nothing in this file's output depends on it.
+/// A header line's `Number`: a count, `A`, `R`, `G`, or `.`. A missing one is [`Number::Variable`],
+/// and one that is no number is a count that nothing has. Only `encode.rs` reads it; nothing in this
+/// file's output depends on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Number {
     Fixed(i64),
@@ -137,7 +138,7 @@ pub struct Definition {
 #[derive(Clone, Debug, Default)]
 pub struct Header {
     /// The `##` lines in the order `bcf_hdr_format` prints them.
-    pub lines: Vec<String>,
+    pub lines: Vec<Line>,
     /// The `#CHROM` line's columns after the ninth (`FORMAT`), in order.
     pub samples: Vec<String>,
     /// The `##INFO` IDs and their definitions, the first line for each ID winning.
@@ -154,44 +155,167 @@ pub struct Header {
     pub ids: HashMap<String, i32>,
 }
 
-/// The value of `key` in a structured line `##X=<A=1,B="two, three",...>`, with its quotes taken
-/// off, or `None` when the line has no `=<` or no such key.
+/// `bcf_hrec_t`: one `##` line, as `##key=value` or as `##key=<name=value,...>`.
 ///
-/// A quoted value runs to its closing quote, so a comma inside `Description="..."` does not end
-/// it; a backslash skips the character after it. `'a` says the text returned is a slice of `line`
-/// and lives as long as it does, which is how Rust returns part of a string without copying it.
-fn structured_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let open = line.find("=<")?;
-    let body = line[open + 2..]
-        .strip_suffix('>')
-        .unwrap_or(&line[open + 2..]);
-    let bytes = body.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let name_end = at + body[at..].find('=')?;
-        let name = body[at..name_end].trim();
-        let mut value_end = name_end + 1;
-        let value_start = value_end;
-        if bytes.get(value_end) == Some(&b'"') {
-            value_end += 1;
-            while value_end < bytes.len() && bytes[value_end] != b'"' {
-                if bytes[value_end] == b'\\' {
-                    value_end += 1;
+/// htslib keeps the parts of a line and not its text, and prints it again from them. That is why
+/// `##INFO=<ID=DP , Number=1>` comes out without its spaces: they belong to no part.
+#[derive(Clone, Debug)]
+pub struct Line {
+    /// What stands between `##` and the first `=`.
+    key: String,
+    /// The text after `=`, for a line that is not a `<...>` list; `fields` is empty then.
+    value: Option<String>,
+    /// The names and values of a `<...>` list in the order read, a quoted value with its quotes,
+    /// so that printing needs no memory of which ones had them.
+    fields: Vec<(String, String)>,
+}
+
+impl Line {
+    /// `bcf_hdr_parse_line`: `None` for a line it cannot read, which the header goes on without.
+    ///
+    /// **How**: a name is letters, digits, `_` and `.`; a value runs to its closing quote, with
+    /// the quotes kept, to the `]` of a list, or to the next comma or `>` outside inner `<...>`.
+    /// The line ends at the `>` that closes it, whatever comes after, or where the text does.
+    fn parse(line: &str) -> Result<Option<Line>, Stop> {
+        let Some((key, text)) = (line.strip_prefix("##")).and_then(|text| text.split_once('='))
+        else {
+            return Ok(None);
+        };
+        let mut read = Line {
+            key: key.to_string(),
+            value: None,
+            fields: Vec::new(),
+        };
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let Some(mut rest) = text.strip_prefix('<') else {
+            read.value = Some(text.to_string());
+            return Ok(Some(read));
+        };
+        // How many `<` are not closed yet: the one just taken off, and any inside a value.
+        let mut open = 1;
+        // One turn for each `name=value`, `rest` being what is still to be read.
+        loop {
+            rest = rest.trim_start_matches(' ');
+            // A name starts with a letter or `_`; anything else leaves it empty, refused below.
+            let named = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+            let after = match rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                true => rest.trim_start_matches(named),
+                false => rest,
+            };
+            let name = &rest[..rest.len() - after.len()];
+            let Some(value) = after.trim_start_matches(' ').strip_prefix('=') else {
+                return Ok(None);
+            };
+            if name.is_empty() {
+                return Ok(None);
+            }
+            rest = value.trim_start_matches(' ');
+            let bytes = rest.as_bytes();
+            let mut end = 0;
+            let value = if bytes.first() == Some(&b'"') {
+                end = 1;
+                // `is_escaped`: an odd number of backslashes just before.
+                let escaped = |at: usize| {
+                    let before = bytes[1..at].iter().rev();
+                    before.take_while(|byte| **byte == b'\\').count() % 2 == 1
+                };
+                while end < bytes.len() && (bytes[end] != b'"' || escaped(end)) {
+                    end += 1;
                 }
-                value_end += 1;
+                // A quote that never closes is closed at the end of the line.
+                let value = format!("\"{}\"", rest[1..end].trim_end_matches(' '));
+                end = (end + 1).min(bytes.len());
+                value
+            } else if bytes.first() == Some(&b'[') {
+                // The one fault htslib does not pass over: pysam makes an exception of it.
+                let close = rest.find(']').ok_or_else(|| {
+                    Stop::Python(format!("ValueError: Missing ']' in header line {line}"))
+                })?;
+                end = close + 1;
+                rest[..end].to_string()
+            } else {
+                // A bare value may hold a list of its own, `Values=<a,b>`, whose commas are its own.
+                while end < bytes.len() {
+                    match bytes[end] {
+                        b'<' => open += 1,
+                        b'>' => open -= 1,
+                        _ => {}
+                    }
+                    if open == 0 || (bytes[end] == b',' && open == 1) {
+                        break;
+                    }
+                    end += 1;
+                }
+                rest[..end].trim_end_matches(' ').to_string()
+            };
+            read.fields.push((name.to_string(), value));
+            // The `>` the bare value stopped at is counted by now, so `open` stays at zero there; one
+            // that comes after a closing quote or `]` is counted here.
+            if bytes.get(end) == Some(&b'>') {
+                open = 0.max(open - 1);
+                end += 1;
             }
-            value_end = (value_end + 1).min(bytes.len());
-        } else {
-            while value_end < bytes.len() && bytes[value_end] != b',' {
-                value_end += 1;
+            if open == 0 || end >= bytes.len() {
+                return Ok(Some(read));
             }
+            // The byte after a value is a comma, or is taken for one.
+            let Some(after) = rest.get(end + 1..) else {
+                return Ok(None);
+            };
+            rest = after;
         }
-        if name == key {
-            return Some(body[value_start..value_end].trim_matches('"'));
-        }
-        at = value_end + 1;
     }
-    None
+
+    /// `bcf_hrec_find_key`: the first field of that name, in capitals or not.
+    fn find(&self, name: &str) -> Option<&str> {
+        let field = (self.fields.iter()).find(|(field, _)| field.eq_ignore_ascii_case(name));
+        field.map(|(_, value)| value.as_str())
+    }
+
+    /// The last field of exactly that name, as `bcf_hdr_register_hrec` reads INFO and its like.
+    fn last(&self, name: &str) -> Option<&str> {
+        let field = self.fields.iter().rev().find(|(field, _)| field == name);
+        field.map(|(_, value)| value.as_str())
+    }
+
+    /// `_bcf_hrec_format`, whose VCF leaves the `IDX` out.
+    ///
+    /// `IDX` is the ID's place in the dictionary BCF records refer to by number. A text VCF names
+    /// its IDs, so `places` is true for the header of a BCF only.
+    fn format(&self, places: bool) -> String {
+        let Line { key, value, fields } = self;
+        if let Some(value) = value {
+            return format!("##{key}={value}");
+        }
+        let shown = (fields.iter()).filter(|(name, _)| places || name != "IDX");
+        let shown: Vec<String> = shown
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        format!("##{key}=<{}>", shown.join(","))
+    }
+}
+
+/// `strtol`: the number a text starts with and what comes after it, or `None` with no digit.
+///
+/// Java's `Long.parseLong` refuses `12abc`; C's `strtol` reads 12 and says where it stopped, and
+/// each caller decides whether what is left matters. A number too large for 64 bits is the largest
+/// there is, or the smallest, as in C.
+fn strtol(text: &str) -> Option<(i64, &str)> {
+    let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == digits.len() {
+        return None;
+    }
+    let number = &text[..text.len() - rest.len()];
+    let bound = if number.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    };
+    Some((number.parse().unwrap_or(bound), rest))
 }
 
 /// `bcf_hdr_set_idx`: the place asked for, unless another ID has it, or the one after the last.
@@ -212,48 +336,67 @@ fn free_place<'a>(
 impl Header {
     /// `bcf_hdr_parse`: the `##` lines in file order, and the `#CHROM` line.
     ///
-    /// **What comes out that did not go in**: a `##fileformat=VCFv4.2` line when the first line is
-    /// not a `##fileformat`, and htslib's own PASS line,
+    /// **What comes out that did not go in**: htslib's own PASS line,
     /// `##FILTER=<ID=PASS,Description="All filters passed">`, straight after the first line.
     /// Because it is added before the rest of the input and `Header::add_line` keeps the first of
     /// two lines with one ID, a PASS line anywhere but first in the input is dropped, whatever its
-    /// description says. A file with no `##` lines at all gets the same two lines.
+    /// description says.
     pub fn parse(meta: &[&str], columns: &str) -> Result<Header, Stop> {
-        // `..Header::default()` fills every field not named with its empty value.
-        let mut header = Header {
-            samples: columns.split('\t').skip(9).map(str::to_string).collect(),
-            ..Header::default()
+        let invalid = || {
+            Stop::Python(format!(
+                "ValueError: Could not parse the \"#CHROM..\" line: {columns}"
+            ))
         };
-        // The (key, ID) pairs already taken, for the duplicate test in `add_line`.
-        let mut seen: Vec<(String, String)> = Vec::new();
-        let mut first = true;
-        for line in meta {
-            if first {
-                first = false;
-                if line.starts_with("##fileformat=") {
-                    header.lines.push((*line).to_string());
-                } else {
-                    header.lines.push("##fileformat=VCFv4.2".to_string());
-                    header.add_line(line, &mut seen)?;
-                }
-                // The filter every header has, whatever it says about it later.
-                header.add_line(
-                    "##FILTER=<ID=PASS,Description=\"All filters passed\">",
-                    &mut seen,
-                )?;
-                continue;
+        const MANDATORY: &str = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        // `..Header::default()` fills every field not named with its empty value.
+        let mut header = Header::default();
+        // What is taken already, for the duplicate test in `add_line`.
+        let mut seen: Vec<String> = Vec::new();
+        if let Some(first) = meta.first() {
+            header.add_line(first, &mut seen)?;
+            // pysam copies the header more than once, and a line nothing identifies is not known
+            // for a duplicate: at the head of the file, each copy adds it again.
+            if (header.lines.iter()).any(|line| line.value.is_none() && line.find("ID").is_none()) {
+                return Err(Stop::Limitation(format!(
+                    "the header starts with {first}, which htslib repeats at each copy"
+                )));
             }
+        }
+        // The filter every header has, whatever it says about it later.
+        header.add_line(
+            "##FILTER=<ID=PASS,Description=\"All filters passed\">",
+            &mut seen,
+        )?;
+        for line in meta.iter().skip(1) {
             header.add_line(line, &mut seen)?;
         }
-        // Still `first`: there were no `##` lines at all.
-        if first {
-            header.lines.push("##fileformat=VCFv4.2".to_string());
-            header.add_line(
-                "##FILTER=<ID=PASS,Description=\"All filters passed\">",
-                &mut seen,
-            )?;
+        // `bcf_hdr_parse_sample_line`. The eight columns are fixed, and so is `FORMAT` when a sample
+        // follows. A file without samples ends at `INFO`.
+        let columns = columns.strip_prefix(MANDATORY).ok_or_else(invalid)?;
+        if columns.is_empty() {
+            return Ok(header);
+        }
+        let samples = columns.strip_prefix("\tFORMAT\t").ok_or_else(invalid)?;
+        // shortcut: htslib lets one last tab go in a BCF whose text has no final newline; this
+        // refuses it, until such a file is met.
+        for sample in samples.split('\t') {
+            // An empty name, or one there already.
+            if sample.trim_ascii().is_empty() || header.samples.iter().any(|name| name == sample) {
+                return Err(invalid());
+            }
+            header.samples.push(sample.to_string());
         }
         Ok(header)
+    }
+
+    /// `vcf_hdr_read`'s last step: the contigs of the index beside the file that no line names.
+    pub fn add_contigs(&mut self, names: &[String]) -> Result<(), Stop> {
+        for name in names {
+            if !self.contigs.contains(name) {
+                self.add_line(&format!("##contig=<ID={name}>"), &mut Vec::new())?;
+            }
+        }
+        Ok(())
     }
 
     /// The ID at a place of BCF's dictionary.
@@ -262,98 +405,113 @@ impl Header {
         found.map(|(name, _)| name.clone())
     }
 
-    /// `bcf_hdr_register_hrec`: `id` gets `place`, or the next one, unless it has one.
-    fn register(&mut self, id: &str, place: Option<i32>) -> Result<(), Stop> {
-        if !self.ids.contains_key(id) {
-            let place = free_place(self.ids.values(), place)?;
-            self.ids.insert(id.to_string(), place);
+    /// `bcf_hdr_register_hrec`'s last step: `id` gets `place`, or the next one, unless it has one.
+    fn register(&mut self, id: &str, place: Option<i32>) -> Result<i32, Stop> {
+        if let Some(place) = self.ids.get(id) {
+            return Ok(*place);
         }
-        Ok(())
+        let place = free_place(self.ids.values(), place)?;
+        self.ids.insert(id.to_string(), place);
+        Ok(place)
     }
 
     /// `bcf_hdr_add_hrec`, which ignores what it already has.
     ///
     /// **What**: append one `##key=value` line, and record what it defines.
     ///
-    /// **How**: a structured `FILTER`, `INFO`, `FORMAT` or `contig` line is identified by its
-    /// `ID`; any other line by its whole value. A line whose key and identity were seen before is
-    /// dropped, so the **first** definition of an ID wins, both for what is printed and for the
-    /// `Type` the records are parsed with. A line with no `=` is dropped, and so is one of the
-    /// four without an `ID` or whose `IDX` is not a number.
-    fn add_line(&mut self, line: &str, seen: &mut Vec<(String, String)>) -> Result<(), Stop> {
-        let Some(equals) = line.find('=') else {
+    /// **How**: a structured line is identified by its key and its `ID`, one without an `ID` by
+    /// nothing, and any other by its whole value. A line identified as an earlier one is dropped,
+    /// so the **first** definition of an ID wins, both for what is printed and for the `Type` the
+    /// records are parsed with. So is a `FILTER`, `INFO`, `FORMAT` or `contig` line without an
+    /// `ID`, or whose `IDX` or `length` is no number.
+    fn add_line(&mut self, line: &str, seen: &mut Vec<String>) -> Result<(), Stop> {
+        let Some(mut line) = Line::parse(line)? else {
             return Ok(());
         };
-        // `line[2..equals]`: the text between the leading `##` and the first `=`.
-        let key = line[2..equals].to_string();
-        let of_dictionary = ["FILTER", "INFO", "FORMAT", "contig"].contains(&key.as_str());
-        // Where a BCF's header says the ID is in its dictionary, which a VCF's does not print.
-        let (line, place) = match structured_field(line, "IDX") {
-            None => (line, None),
-            Some(text) => {
-                let bare = line.strip_suffix(&*format!(",IDX={text}>"));
-                let Some(bare) = bare.filter(|_| of_dictionary) else {
-                    return Err(Stop::Limitation(format!(
-                        "the header line {line} has an IDX where htslib writes none"
-                    )));
-                };
-                // `strtol`, to which no digit at all is a zero.
-                let number = match text {
-                    "" => Some(0),
-                    text => text.trim_start().parse().ok(),
-                };
-                let Some(place) = number.filter(|place| (0..i32::MAX - 1).contains(place)) else {
-                    return Ok(());
-                };
-                (&*format!("{bare}>"), Some(place))
-            }
+        // `bcf_hdr_register_hrec` reads a contig line with `bcf_hrec_find_key`, the first field of a
+        // name in any case, and the other three with a loop of its own, the last field of that name.
+        let contig = line.key == "contig";
+        let of_dictionary = contig || ["FILTER", "INFO", "FORMAT"].contains(&line.key.as_str());
+        let field = |name| match contig {
+            true => line.find(name),
+            false => line.last(name),
         };
-        let identity = match structured_field(line, "ID") {
+        let identity = match field("ID") {
             Some(id) if of_dictionary => id.to_string(),
             None if of_dictionary => return Ok(()),
-            _ => line[equals + 1..].to_string(),
+            // The other keys define nothing a record uses; they are told apart to be printed once.
+            _ => match (&line.value, line.find("ID")) {
+                (Some(value), _) => value.clone(),
+                (None, Some(id)) => format!("<ID={id}>"),
+                (None, None) => {
+                    self.lines.push(line);
+                    return Ok(());
+                }
+            },
         };
-        // `|(k, i)| ...` is a closure, Java's `(k, i) -> ...`; `*k` reads through the reference.
-        if seen.iter().any(|(k, i)| *k == key && *i == identity) {
+        let known = format!("##{}={identity}", line.key);
+        if seen.contains(&known) {
             return Ok(());
         }
-        match key.as_str() {
+        // An input BCF says where each ID is, and its records count on it; a VCF says nothing, and
+        // the ID gets the next place.
+        let place = match field("IDX") {
+            Some(text) if of_dictionary => {
+                // No digit at all is a zero, where nothing else is there either.
+                let (place, rest) = strtol(text).unwrap_or((0, text));
+                if !rest.is_empty() || !(0..i64::from(i32::MAX) - 1).contains(&place) {
+                    return Ok(());
+                }
+                Some(place as i32)
+            }
+            _ => None,
+        };
+        let taken = match line.key.as_str() {
             "FILTER" => {
                 self.filters.push(identity.clone());
-                self.register(&identity, place)?;
+                self.register(&identity, place)?
             }
             "contig" => {
+                let length = line.find("length");
+                if length.is_some_and(|text| strtol(text).is_none_or(|(length, _)| length < 0)) {
+                    return Ok(());
+                }
                 self.contigs.push(identity.clone());
-                let place = free_place(self.contig_ids.iter(), place)?;
-                self.contig_ids.push(place);
+                let taken = free_place(self.contig_ids.iter(), place)?;
+                self.contig_ids.push(taken);
+                taken
             }
             "INFO" | "FORMAT" => {
-                let kind = match structured_field(line, "Type") {
+                let kind = match line.last("Type") {
                     Some("Integer") => Kind::Integer,
                     Some("Float") => Kind::Float,
                     Some("Flag") => Kind::Flag,
                     _ => Kind::Text,
                 };
-                let number = match structured_field(line, "Number") {
+                let number = match line.last("Number") {
                     Some("A") => Number::PerAlternate,
                     Some("R") => Number::PerAllele,
                     Some("G") => Number::PerGenotype,
                     Some(".") | None => Number::Variable,
-                    // A count that is not a number is `.`; `map_or(a, f)` is `a` on failure.
-                    Some(text) => text.parse().map_or(Number::Variable, Number::Fixed),
+                    Some(text) => Number::Fixed(strtol(text).map_or(-1, |(number, _)| number)),
                 };
                 let definition = Definition { kind, number };
-                self.register(&identity, place)?;
-                if key == "INFO" {
+                let taken = self.register(&identity, place)?;
+                if line.key == "INFO" {
                     self.info.insert(identity.clone(), definition);
                 } else {
                     self.format.insert(identity.clone(), definition);
                 }
+                taken
             }
-            _ => {}
+            _ => 0,
+        };
+        // The line keeps the place it was given, for the header of a BCF.
+        if of_dictionary && place.is_none() {
+            line.fields.push(("IDX".to_string(), taken.to_string()));
         }
-        seen.push((key, identity));
-        self.lines.push(line.to_string());
+        seen.push(known);
+        self.lines.push(line);
         Ok(())
     }
 
@@ -376,21 +534,9 @@ impl Header {
     ///
     /// `false` when the input already defines the ID, which `header.info.add` refuses.
     pub fn add_info(&mut self, id: &str, description: &str) -> bool {
+        let line = format!("##INFO=<ID={id},Number=1,Type=Float,Description=\"{description}\">");
         // The place after the last is always free.
-        if self.info.contains_key(id) || self.register(id, None).is_err() {
-            return false;
-        }
-        self.info.insert(
-            id.to_string(),
-            Definition {
-                kind: Kind::Float,
-                number: Number::Fixed(1),
-            },
-        );
-        self.lines.push(format!(
-            "##INFO=<ID={id},Number=1,Type=Float,Description=\"{description}\">"
-        ));
-        true
+        !self.info.contains_key(id) && self.add_line(&line, &mut Vec::new()).is_ok()
     }
 
     /// `bcf_hdr_format`: the `##` lines, then a `#CHROM` line built from the sample names.
@@ -403,29 +549,9 @@ impl Header {
 
     /// [`Header::format_text`], with each ID's `IDX` as a BCF has it.
     pub fn format_text_with(&self, places: bool) -> String {
-        let place = |line: &str| -> Option<i32> {
-            let (key, rest) = line.strip_prefix("##")?.split_once('=')?;
-            let id = rest
-                .starts_with('<')
-                .then(|| structured_field(line, "ID"))??;
-            match key {
-                "FILTER" | "INFO" | "FORMAT" => self.ids.get(id).copied(),
-                "contig" => {
-                    let at = self.contigs.iter().position(|name| name == id)?;
-                    Some(self.contig_ids[at])
-                }
-                _ => None,
-            }
-        };
         let mut text = String::new();
         for line in &self.lines {
-            match place(line).filter(|_| places) {
-                Some(place) => {
-                    text.push_str(line.strip_suffix('>').unwrap_or(line));
-                    text.push_str(&format!(",IDX={place}>"));
-                }
-                None => text.push_str(line),
-            }
+            text.push_str(&line.format(places));
             text.push('\n');
         }
         text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO");

@@ -541,6 +541,11 @@ public class GenomicsDBImportDump {
         input("info_short.g.vcf", vcf("S", HEADER, line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", "MLEAC=1", "GT", "0/1")));
         index("info_short.g.vcf");
         ownJvm("info-short", "-V", at("info_short.g.vcf"), "-L", "chr1");
+        // The one summed float, missing, of a single sample: its own bits, and no sum's.
+        input("info_raw_mq.g.vcf", vcf("S", HEADER + "##INFO=<ID=RAW_MQ,Number=1,Type=Float,Description=\"x\">\n",
+                line("chr1", 5, ".", "A", "C,<NON_REF>", ".", ".", "RAW_MQ=x", "GT", "0/1")));
+        index("info_raw_mq.g.vcf");
+        ownJvm("info-raw-mq", "-V", at("info_raw_mq.g.vcf"), "-L", "chr1");
     }
 
     /** One record with those INFO fields, in a JVM of its own. */

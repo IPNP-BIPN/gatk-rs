@@ -337,10 +337,10 @@ def write_edges(out, contigs):
         """Return the upper-case reference base at the 1-based `pos` of `contig`."""
         return contigs[contig][pos - 1].upper()
 
-    def write(name, records, extra=()):
-        """Write `<name>.vcf`: the header, `extra` after its first line, then `records`."""
+    def write(name, records, extra=(), columns=columns, first=True):
+        """Write `<name>.vcf`: the header, `extra` after its first line or in place of it, then `records`."""
         with open(f"{out}/{name}.vcf", "w") as vcf:
-            vcf.write("\n".join(meta[:1] + list(extra) + meta[1:] + [columns] + records) + "\n")
+            vcf.write("\n".join(meta[:1] * first + list(extra) + meta[1:] + [columns] + records) + "\n")
 
     def alt(pos):
         """Return a base that differs from the reference at `pos` of `c1`."""
@@ -402,9 +402,43 @@ def write_edges(out, contigs):
         '##FILTER=<ID=spaced,Description="A place",IDX= 41>', '##FILTER=<ID=tail,Description="A place",IDX=9z>',
         '##INFO=<Number=1,Type=Integer,Description="No ID">', "##contig=<length=5>",
         '##INFO=<ID=wide,Number=1,Type=Integer,Description="A place",IDX=300>',
+        '##FILTER=<ID=far,Description="A place",IDX=2147483646>', '##FILTER=<ID=text0,Description="x",IDX="33">',
+        '##INFO=<IDX=42,ID=first,Number=1,Type=Float,Description="x">', "##contig=<IDX=7,ID=z>", "##contig=<ID=y,idx=9>",
+        '##FILTER=<ID=low,idx=50,Description="x">', '##FILTER=<ID=plus,Description="x",IDX=+43>',
+        '##INFO=<ID=low,Number=1,Type=Float,Description="x",IDX=44>', "##ALT=<ID=A,IDX=3>", "##ALT=<IDX=3>",
+        "##ALT=<ID=B,IDX=3,D=1>",
+        # What htslib takes for the same line, or for none.
+        "##note=twice", "##note=twice", '##ALT=<ID=DUP,Description="Twice">', '##ALT=<ID=DUP,Description="Twice">',
+        '##ALT=<ID=DUP,Description="Twice, in other words">', '##ALT=<Description="Second",ID=DUP>',
+        '##GATKCommandLine=<ID=DUP,CommandLine="a, b">', '##GATKCommandLine=<ID=DUP,CommandLine="c">',
+        '##ALT=<ID="DUP",D="Quoted">', "##ALT=<id=DEL>", "##ALT=<ID=DEL>", "##META=<A=1>", "##META=<A=1>",
+        '##FILTER=<ID=placed,Description="Again">', '##FILTER=<ID="placed",Description="Quoted">',
+        '##FILTER=<ID=one,ID=two,Description="x">', '##FILTER=<ID=one,Description="y">', "##contig=<ID=v,ID=w>",
+        '##FILTER=<id=under,Description="x">', "##contig=<id=lower>", "##fileformat=VCFv4.1",
+        # How it reads one, and prints it.
+        "##META=<ID=list,Values=[a, b, c],D=1>", "##META=<ID=inner,V=<a,b>,D=1>", '##META=<ID = spaces , D = "x y" >',
+        '##META=<ID=gap,D="x y" ,E=3>', "##META=<ID=digit,1a=3>", "##META=<ID=dash,a-b=3>", '##META=<ID=lost,D="x"y,E=1>',
+        '##META=<ID=taken,D="x"yE=1>', '##META=<ID=accent,D="x"éE=1>', '##META=<ID=escape,D="x\\"y",E=1>',
+        '##META=<ID=slashes,D="x\\\\",E=1>', '##META=<ID=junk,D="x"> junk', '##META=<ID=cut,D="x', "##META=<ID=cut2,D=x",
+        "##META=<ID=comma,", "##META=<>", "##=x", "##none", "##contig=<ID=x1,length=x>", "##contig=<ID=x2,length=-1>",
+        "##contig=<ID=x3,length= 5x>", "##contig=<ID=x4,Length=x>", '##contig=<ID=x5,length="5">',
+        '##INFO=<ID=kinds,Number=1,Number=A,Type=Float,Type=Integer,Description="x">',
     ])
     write("taken_place", plain, ['##FILTER=<ID=bare,Description="At 0, which PASS has",IDX=>'])
     write("taken_contig", plain, ["##contig=<ID=k,IDX=4>", "##contig=<ID=l,IDX=4>"])
+    write("open_list", plain, ["##META=<ID=S,Values=[a, b>"])
+    for name, line in [("no_version", "##note=x"), ("lower_version", "##fileformat=vcfv4.2"), ("blank_first", "")]:
+        write(name, plain, [line], first=False)
+    write("text_first", plain[:1] + [columns] + plain[1:], columns="text")
+    write("hash_first", plain, columns="#text\n" + columns)
+    write("blank_header", plain, columns="\n" + columns)
+    write("same_names", plain, columns=columns.replace("S2", "S1"))
+    write("empty_name", plain, columns=columns.replace("S2", " "))
+    write("tab_last", plain, columns=columns + "\t")
+    # No sample at all, with and without the FORMAT column, whose record has columns past the header's.
+    for name, last in [("no_columns", 8), ("no_names", 9)]:
+        cut = lambda line, last: "\t".join(line.split("\t")[:last])
+        write(name, plain[:1] + [cut(plain[1], last)], columns=cut(columns, last))
     write_types(write, site, base, alt)
     # Not a single line of any of them is one of the 71, which stay where they are.
     assert body
@@ -481,6 +515,7 @@ def write_types(write, site, base, alt):
     write("gt_large", [site(300, base(300), alt(300), one="0/1073741823")])
     write("no_format", [one_line.rsplit("\t", 3)[0]])
     write("format_alone", [one_line.rsplit("\t", 2)[0]])
+    write("dot_format_alone", [site(300, base(300), alt(300), layout=".").rsplit("\t", 2)[0]])
     write("dot_format_short", [site(300, base(300), alt(300), layout=".", one=".").rsplit("\t", 1)[0]])
     write("empty_sample", [site(300, base(300), alt(300), two="")])
     write("too_few_samples", [one_line.rsplit("\t", 1)[0]])
@@ -526,6 +561,23 @@ def write_binary(out):
             bcf.write(data)
     with open(f"{out}/end_tag.vcf", "rb") as vcf, open(f"{out}/gzipped.vcf.gz", "wb") as copy:
         copy.write(gzip.compress(vcf.read()))
+    # The contigs of the index, which the header lacks.
+    with open(f"{out}/end_tag.vcf", "rb") as vcf:
+        bare = b"".join(line for line in vcf if not line.startswith(b"##contig"))
+    for name, csi in [("named_by_tbi", False), ("named_by_csi", True), ("named_by_none", None)]:
+        with pysam.BGZFile(f"{out}/{name}.vcf.gz", "wb") as copy:
+            copy.write(bare)
+        if csi is not None:
+            pysam.tabix_index(f"{out}/{name}.vcf.gz", preset="vcf", csi=csi)
+    # A BCF's text, which may start otherwise.
+    end = 9 + int.from_bytes(plain[5:9], "little")
+    text = plain[9 : end - 1]
+    for name, start in [
+        ("other_first", b"##note=x\n" + text), ("hash_line", b"#text\n##note=x\n" + text),
+        ("bad_first", b"##META=<>\n" + text), ("alt_first", b"##ALT=<ID=A>\n" + text), ("no_line", text.rsplit(b"#CHROM", 1)[0]),
+    ]:
+        with pysam.BGZFile(f"{out}/{name}.bcf", "wb") as bcf:
+            bcf.write(plain[:5] + (len(start) + 1).to_bytes(4, "little") + start + b"\0" + plain[end:])
     # One record, of no sample or of a contig that the header lacks.
     one = bytearray(gzip.decompress(open(f"{out}/gt_dropped.bcf", "rb").read()))
     at = 9 + int.from_bytes(one[5:9], "little")

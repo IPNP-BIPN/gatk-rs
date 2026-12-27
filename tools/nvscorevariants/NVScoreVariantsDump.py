@@ -59,7 +59,9 @@ CASES = [
 #: What one form is enough for: a sample column that ends the run, or should.
 COLUMNS = [
     "int_letters", "float_letters", "gt_tail", "gt_large", "no_format", "format_alone", "dot_format_short",
-    "empty_sample",
+    "empty_sample", "dot_format_alone", "no_columns", "no_names",
+    "open_list", "no_version", "lower_version", "blank_first", "text_first", "hash_first", "blank_header", "same_names",
+    "empty_name", "tab_last",
 ]
 
 #: Of the input and the output, by the end of their names, and the cases to run where the fixture has
@@ -74,6 +76,7 @@ FORMS = {
 #: The BCFs that are of one kind alone.
 KINDS = [
     "plain", "older", "cut", "cut_length", "no_header", "plain_empty", "gzipped", "no_samples", "bad_contig",
+    "other_first", "hash_line", "bad_first", "alt_first", "no_line",
 ]
 
 
@@ -159,7 +162,8 @@ def main():
         for name in COLUMNS:
             run(fixture, work, name, False)
         run(fixture, work, "variants", True, ("bcf", "bcf"))
-        run(fixture, work, "gzipped", False, ("vcf.gz", "vcf"))
+        for name in ["gzipped", "named_by_tbi", "named_by_csi", "named_by_none"]:
+            run(fixture, work, name, False, ("vcf.gz", "vcf"))
         for name in KINDS:
             run(fixture, work, name, False, ("bcf", "bcf"))
             run(fixture, work, name, False, ("bcf", "vcf"))

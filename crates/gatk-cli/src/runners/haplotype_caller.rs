@@ -2706,4 +2706,32 @@ mod dragstr_params_tests {
         );
         std::fs::remove_file(&path).unwrap();
     }
+
+    /// The level asked for is the kernel's, whatever this processor has.
+    #[test]
+    fn the_level_asked_for_is_the_kernels() {
+        use gatk_engine::pairhmm_gkl::Variant;
+        for (level, expected) in [
+            ("SCALAR", None),
+            ("AVX2", Some(Variant::Avx2)),
+            ("AVX512", Some(Variant::Avx512)),
+        ] {
+            let command = [
+                "-I",
+                "i",
+                "-O",
+                "o",
+                "-R",
+                "r",
+                "--use-pdhmm",
+                "--dragen-pd-pair-hmm-implementation",
+                "AVX_LOGLESS_CACHING",
+                "--native-dragen-pd-pair-avx-level",
+                level,
+            ];
+            let parser = crate::parse_for("HaplotypeCaller", &command.map(String::from)).unwrap();
+            let native = super::pdhmm_arguments(&parser).unwrap().unwrap().native;
+            assert_eq!(native.unwrap().vector, expected);
+        }
+    }
 }
