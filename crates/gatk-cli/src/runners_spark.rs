@@ -1242,9 +1242,12 @@ impl<'a> Parts<'a> {
             shard_size,
             shuffle,
         };
-        let input = arguments(parser, "input").into_iter().next();
-        if !input.is_some_and(|input| input.to_ascii_lowercase().ends_with(".bam")) {
-            return Ok(parts);
+        let input = (arguments(parser, "input").into_iter().next()).unwrap_or_default();
+        if !input.to_ascii_lowercase().ends_with(".bam") {
+            return match input_splits(parser) {
+                1 => Ok(parts),
+                _ => Err(split_text(&input)),
+            };
         }
         let reads = disq_reads(parser, source, intervals)?;
         parts.partitions = reads.chunks.len().max(1);
@@ -2659,17 +2662,8 @@ fn spark_logs_warnings(parser: &Parser) -> bool {
     !matches!(level.to_uppercase().as_str(), "ERROR" | "FATAL" | "OFF")
 }
 
-/// The partitions Disq reads a BAM in, which every shuffle after it keeps. Any other input counts
-/// as one.
-fn bam_partitions(parser: &Parser) -> usize {
-    let inputs = arguments(parser, "input");
-    match inputs.first() {
-        Some(input) if input.to_ascii_lowercase().ends_with(".bam") => input_splits(parser),
-        _ => 1,
-    }
-}
-
-/// The splits a file of the first input's length is read in, whatever it holds.
+/// The partitions the first input is read in, whatever its format, which every shuffle after it
+/// keeps.
 pub(super) fn input_splits(parser: &Parser) -> usize {
     let inputs = arguments(parser, "input");
     inputs.first().map_or(1, |input| splits_of(parser, input))
@@ -2751,7 +2745,7 @@ pub fn discover_variants_from_contig_alignments_sam_spark(parser: &Parser) -> Ou
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
     let mut reference = SparkReference::open(&reference_path)?;
-    let adjacencies = sv_discovery::adjacencies(&records, &header, bam_partitions(parser))
+    let adjacencies = sv_discovery::adjacencies(&records, &header, input_splits(parser))
         .map_err(|message| evidence_task_failure(&message))?;
 
     check_sv_truth(parser, &header, |padding| {
@@ -2927,7 +2921,7 @@ pub fn sv_discover_from_local_assembly_contig_alignments_spark(parser: &Parser) 
         cnv_calls.as_deref(),
         &mut reference,
         flag(parser, "write-sam"),
-        bam_partitions(parser),
+        input_splits(parser),
     )?;
     Ok(None)
 }
@@ -3186,7 +3180,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
     let mut reference = SparkReference::open(&reference_path)?;
-    let partitions = bam_partitions(parser);
+    let partitions = input_splits(parser);
     let in_task = |message: String| assembly_task_failure(parser, 32, partitions, &message);
 
     let complex = assembly::complex_calls_from_variants(variants).map_err(in_task)?;
@@ -3609,7 +3603,7 @@ fn pathseq_filter_arguments(
         host_kmer_threshold: number_or(parser, "host-kmer-thresh", 1),
         filter_duplicates: flag(parser, "filter-duplicates"),
         reads_per_partition: number_or(parser, "filter-reads-per-partition", 200000),
-        partitions: bam_partitions(parser),
+        partitions: input_splits(parser),
     })
 }
 
@@ -6893,6 +6887,18 @@ fn not_shuffled(read: &BamRecord) -> Option<String> {
     ))
 }
 
+/// The refusal of an input that is no BAM, where the reads each of its partitions has would show.
+fn split_text(input: &str) -> Thrown {
+    Thrown::non_user(
+        PORT_LIMITATION,
+        format!(
+            "Spark reads {input}, a SAM or CRAM, in several partitions, which show in what this \
+             run writes: convert it to BAM, or give a --bam-partition-size above its size. This \
+             message is the port's own and not GATK's."
+        ),
+    )
+}
+
 /// Where Disq cuts the reads of an input whose names are not grouped again, met as they pass.
 #[derive(Default)]
 struct Cuts {
@@ -6933,14 +6939,7 @@ impl Cuts {
         };
         if !input.to_ascii_lowercase().ends_with(".bam") {
             if !together && splits_of(parser, input) > 1 {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!(
-                        "Spark reads {input}, a SAM or CRAM, in several partitions, which show in \
-                         what this run writes: convert it to BAM, or give a --bam-partition-size \
-                         above its size. This message is the port's own and not GATK's."
-                    ),
-                ));
+                return Err(split_text(input));
             }
             return Ok(cuts);
         }

@@ -181,7 +181,8 @@ What stays refused, by name:
 - the debug files of the callers in several partitions, which GATK's tasks write over each other: three
   runs of GATK leave three files. In one partition the port writes them;
 - `ReadsPipelineSpark -ERC GVCF` or `--shuffle` over reads sorted into several partitions;
-- a SAM or a CRAM in several partitions, where they show in the output: the port knows the cuts of a BAM;
+- a SAM or a CRAM in several partitions, where they show in the output (`PileupSpark`'s part files
+  included): the port knows the cuts of a BAM. PathSeqFilterSpark needs their number alone, and has it;
 - a BAM where Disq takes bytes that are no read for the start of one.
 
 The refusals of all the Spark tools, with their reasons, are the `sites` of

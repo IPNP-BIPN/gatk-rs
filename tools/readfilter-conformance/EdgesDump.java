@@ -370,6 +370,28 @@ public class EdgesDump {
             add("cram-print-" + cram, "PrintReadsSpark -O {O}.bam" + rest);
         }
 
+        // Reads grouped by name over the partitions of a file, whatever its format: the ones without a mate
+        // come out in the order of the partitions' hashes.
+        final StringBuilder loose = new StringBuilder(header.replace("SO:coordinate", "SO:queryname"));
+        for (int at = 0; at < 400; at++) {
+            loose.append(String.format("u%03d\t4\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\tRG:Z:a%n", at,
+                    one.substring(at * 100, at * 100 + 100), "I".repeat(100)));
+        }
+        text("loose.sam", loose.toString());
+        sam("loose", loose.toString());
+        try (final var in = htsjdk.samtools.SamReaderFactory.makeDefault().open(DIR.resolve("in/loose.bam"));
+             final var out = new htsjdk.samtools.SAMFileWriterFactory()
+                     .makeCRAMWriter(in.getFileHeader(), true, DIR.resolve("in/loose.cram"), DIR.resolve("in/whole.fasta"))) {
+            in.forEach(out::addAlignment);
+        }
+        for (final String format : List.of("bam", "sam", "cram")) {
+            for (final int pieces : new int[] {1, 4}) {
+                add("loose-" + format + "-" + pieces, "PathSeqFilterSpark -R {I}/whole.fasta -I {I}/loose." + format
+                        + " --paired-output {O}.p.bam --unpaired-output {O}.u.bam --spark-master local[1] --bam-partition-size "
+                        + (Files.size(DIR.resolve("in/loose." + format)) / pieces + 1));
+            }
+        }
+
         // An interval on a contig that only the reference has.
         sam("narrow", header.replace("@SQ\tSN:chr2\tLN:500\n", "") + halves("chr1", one, variants, 1001, 1101));
         for (final String tool : List.of("CountReadsSpark", "PrintReadsSpark -O {O}.bam", "SortSamSpark -O {O}.bam",

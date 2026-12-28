@@ -261,10 +261,18 @@ fn the_blocks_end_where_the_partitions_do() {
         (
             "sam",
             "--graph-output {root}/g",
-            Some("--graph-output on a"),
+            Some("a SAM or CRAM, in several partitions"),
         ),
-        ("sam", "-ERC GVCF", Some("over a SAM or CRAM that")),
-        ("sam", "--shuffle", Some("over a SAM or CRAM that")),
+        (
+            "sam",
+            "-ERC GVCF",
+            Some("a SAM or CRAM, in several partitions"),
+        ),
+        (
+            "sam",
+            "--shuffle",
+            Some("a SAM or CRAM, in several partitions"),
+        ),
         ("sam", "", None),
     ] {
         let rest = rest.replace("{root}", &root.to_string());

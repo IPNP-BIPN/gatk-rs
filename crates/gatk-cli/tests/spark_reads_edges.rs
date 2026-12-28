@@ -678,6 +678,14 @@ fn a_pileup_is_written_in_the_parts_of_its_partitions() {
     };
     assert_eq!(sorted(&shuffled), sorted(&whole));
     assert_eq!(sorted(&two), sorted(&whole));
+    // The port knows the partitions of a BAM alone, and says so of another format.
+    let out = scratch("text-parts");
+    let output = out.to_string_lossy();
+    let args = [&["PileupSpark", "-I", "{in}", "-O", &output], &cut[..]].concat();
+    let (status, stderr, _) = run("text-parts", &sam, &args);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.contains("a SAM or CRAM, in several"), "{stderr}");
+    assert!(!out.exists());
 }
 
 /// A read whose CIGAR starts with a deletion, once no filter is there to drop it, is GATK's

@@ -2304,14 +2304,8 @@ fn call_parts<'a>(
         (shard_size, shuffled),
         filter,
     )?;
-    if let Some(name) = shared.filter(|_| parts.partitions > 1 || spark::input_splits(parser) > 1) {
+    if let Some(name) = shared.filter(|_| parts.partitions > 1) {
         return Err(shared_debug_refusal(name));
-    }
-    if parts.partitions == 1 && spark::input_splits(parser) > 1 {
-        return Err(limitation(
-            "HaplotypeCallerSpark -ERC GVCF or --shuffle over a SAM or CRAM that Spark reads in \
-             several partitions: convert it to BAM",
-        ));
     }
     Ok(Some(parts).filter(|parts| parts.partitions > 1))
 }
