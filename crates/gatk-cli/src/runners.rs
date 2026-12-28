@@ -657,6 +657,11 @@ fn walk_failure(refused: Option<Thrown>, class: &str, message: String) -> Thrown
             message: None,
             ..Thrown::non_user(java_class_name(class), "")
         },
+        _ if class == PORT_LIMITATION && !message.contains("the port's own") => {
+            let message = message.trim_end_matches('.');
+            let own = "This message is the port's own and not GATK's.";
+            Thrown::non_user(PORT_LIMITATION, format!("{message}. {own}"))
+        }
         _ => Thrown::non_user(java_class_name(class), message),
     }
 }

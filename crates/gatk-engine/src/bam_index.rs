@@ -951,6 +951,84 @@ mod tests {
         assert_eq!(opened(30, 9, 1).unwrap(), 1);
     }
 
+    /// Bins as `(bin, offset, declared chunks, chunks)`, over windows of 2^14 bases and six levels.
+    type CsiWritten<'a> = &'a [(i32, u64, i32, &'a [(u64, u64)])];
+
+    fn csi(contigs: &[CsiWritten], after: &[u8]) -> Vec<u8> {
+        let fields = |fields: &[i32]| -> Vec<u8> {
+            fields
+                .iter()
+                .flat_map(|field| field.to_le_bytes())
+                .collect()
+        };
+        let mut bytes = b"CSI\x01".to_vec();
+        bytes.extend(fields(&[14, 5, 0, contigs.len() as i32]));
+        for bins in contigs {
+            bytes.extend(fields(&[bins.len() as i32]));
+            for (bin, offset, held, chunks) in *bins {
+                bytes.extend(fields(&[*bin]));
+                bytes.extend(offset.to_le_bytes());
+                bytes.extend(fields(&[*held]));
+                bytes.extend(
+                    (chunks.iter()).flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()].concat()),
+                );
+            }
+        }
+        bytes.extend(after);
+        bytes
+    }
+
+    #[test]
+    fn a_csi_is_queried_and_refused_by_its_bins() {
+        let asked = |bins: CsiWritten, region| {
+            let index = Csi::new(&csi(&[&[], bins], &[]), Path::new("x.csi"));
+            let chunks = index.span(1, Some(100_000), region);
+            chunks.map(|chunks| (chunks.iter().map(|c| (c.start, c.end))).collect::<Vec<_>>())
+        };
+        let sound: CsiWritten = &[(0, 0, 0, &[]), (4681, 100, 1, &[(100, 200)])];
+        assert_eq!(asked(sound, (1, 50)).unwrap(), [(100, 200)]);
+        assert_eq!(
+            said(asked(&[(-1, 0, 0, &[])], (1, 50))),
+            "java.lang.IndexOutOfBoundsException: bitIndex < 0: -1"
+        );
+        assert_eq!(
+            said(asked(&[(4681, 0, -1, &[])], (1, 50))),
+            format!("{ILLEGAL_ARGUMENT}: Illegal Capacity: -1")
+        );
+        assert_eq!(
+            said(asked(&[(4688, 0, 0, &[])], (1, 50))),
+            format!("{OUT_OF_BOUNDS}: Index 4688 out of bounds for length 4688")
+        );
+        assert_eq!(
+            said(asked(sound, ((1 << 29) + 1, (1 << 29) + 50))),
+            "htsjdk.samtools.SAMException: Tried to get parent bin for invalid bin (37449)."
+        );
+    }
+
+    #[test]
+    fn a_csi_s_count_of_unplaced_reads_is_past_its_contigs() {
+        let bins: CsiWritten = &[(4681, 100, 1, &[(100, 200)])];
+        let count = |after: &[u8]| {
+            let index = Csi::new(&csi(&[bins, &[], bins], after), Path::new("x.csi"));
+            index.no_coordinate().unwrap()
+        };
+        assert_eq!(count(&9u64.to_le_bytes()), Some(9));
+        assert_eq!(count(&[]), None);
+    }
+
+    #[test]
+    fn a_stream_says_what_kind_of_index_it_is() {
+        let opened = |text: &[u8]| {
+            let packed = crate::bgzf::compress(text, 5).unwrap();
+            BamIndex::of_stream(packed, Path::new("/x.csi"))
+        };
+        assert!(matches!(opened(&csi(&[], &[])), Ok(BamIndex::Csi(_))));
+        assert_eq!(
+            said(opened(b"0\t1\t2\n")),
+            format!("{SAM_FORMAT}: Unknown BAM index file type: CRAI in /x.csi")
+        );
+    }
+
     #[test]
     fn a_skip_past_the_blocks_meets_their_damage() {
         let damage = thrown("damage", "here");
