@@ -9342,7 +9342,13 @@
         "DepthOfCoverage",
         "CollectF1R2Counts",
         "HaplotypeCaller",
-        "HaplotypeCallerSpark"
+        "HaplotypeCallerSpark",
+        "CountReadsSpark",
+        "PileupSpark",
+        "PrintReadsSpark",
+        "PrintSVEvidence",
+        "RevertSamSpark",
+        "SortSamSpark"
       ],
       "why": "The covering arrays and the replayed tests read whole files and leave the bounds alone, so a change of the port's code there went by unseen (docs/mutants.md). Each case is one such change: a record a base past what the reference holds, a reference that ends before its index says, a shard whose name alone says it is block-compressed, each read filter that asks the header, a bound an argument may just reach.",
       "compare": {

@@ -22,6 +22,16 @@ pub fn unescaped(text: &str) -> String {
 
 /// What the dump digests of the text outputs: their lines but for the headers'.
 pub fn written(out: &Path, root: &str) -> String {
+    // The part files of a folder are files beside it.
+    let folder = out.join("o");
+    if folder.is_dir() {
+        for part in std::fs::read_dir(&folder).expect("a folder") {
+            let part = part.expect("a part");
+            let name = part.file_name().into_string().expect("a name");
+            std::fs::rename(part.path(), out.join(format!("o-{name}"))).expect("a move");
+        }
+        std::fs::remove_dir(&folder).expect("an empty folder");
+    }
     let mut files: Vec<_> = (std::fs::read_dir(out).expect("a folder"))
         .map(|file| file.expect("a file").path())
         .collect();
@@ -38,7 +48,11 @@ pub fn written(out: &Path, root: &str) -> String {
         all.extend_from_slice(file.file_name().expect("a name").as_encoded_bytes());
         all.push(b'\n');
         let mut text = std::fs::read(&file).expect("an output");
-        let mut binary = matches!(extension.as_deref(), Some("bam" | "tbi" | "index"));
+        let mut binary = matches!(extension.as_deref(), Some("bam" | "tbi" | "sbi" | "index"));
+        if extension.as_deref() == Some("sbi") {
+            // Without the length of the compressed file and the offsets in it.
+            text = text[12..68].to_vec();
+        }
         if matches!(extension.as_deref(), Some("bam" | "gz" | "tbi")) {
             let rest;
             (text, rest) = inflated(&text);
@@ -191,7 +205,10 @@ pub fn differs(
             None => message,
         },
     };
-    let named = status != 3 || stderr.contains(class);
+    // The executor's own line, over what the run ends with.
+    let in_a_task = expected.contains(" executor driver): ");
+    let logged = !in_a_task || stderr.contains("ERROR Executor - Exception in task ");
+    let named = logged && (status != 3 || stderr.contains(class));
     (exit != status || !named || !stderr.contains(message.trim_end())).then(|| {
         format!("{label}: {exit} for {status}\n  GATK {class}: {message}\n  port {stderr}")
     })

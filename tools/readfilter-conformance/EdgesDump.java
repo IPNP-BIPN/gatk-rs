@@ -286,6 +286,124 @@ public class EdgesDump {
             }
         }
 
+        // A BAM that Spark reads in several partitions, whose first read is past its first shards, and what each
+        // part file has.
+        sam("parts", header.replace("SM:t", "SM:s") + halves("chr1", one, variants, 4001, 24_001)
+                + read("last", "chr2", 101, two, "a"));
+        final List<String> cuts = List.of("", " --read-shard-size 300",
+                " -L chr1:5000-9000 -L chr2", " -L chr1:1-100 -L chr1:20000-20500", " -L chr1:11000-11000",
+                " -L chr1:1-100");
+        for (final String size : List.of("10000", "30000")) {
+            for (final String shuffle : List.of("", " --shuffle")) {
+                for (final String cut : cuts) {
+                    add("spark-pileup-" + size + (shuffle + cut).replace(' ', '-'), "PileupSpark -R {I}/whole.fasta"
+                            + " -I {I}/parts.bam -O {O} --spark-master local[1] --bam-partition-size " + size + shuffle + cut);
+                }
+                for (final String reducers : List.of("1", "2", "3", "100")) {
+                    add("spark-pileup-" + size + shuffle.replace(' ', '-') + "-reducers-" + reducers,
+                            "PileupSpark -R {I}/whole.fasta -I {I}/parts.bam -O {O} --spark-master local[1]"
+                                    + " --bam-partition-size " + size + shuffle + " --num-reducers " + reducers);
+                }
+            }
+        }
+        // Some thirty partitions, which Spark deals out by a generator.
+        for (final int reducers : new int[] {1, 2, 3, 5, 7, 12, 20, 27, 28, 100}) {
+            add("spark-pileup-many-" + reducers, "PileupSpark -R {I}/whole.fasta -I {I}/parts.bam -O {O} --spark-master"
+                    + " local[1] --bam-partition-size 2000 --read-shard-size 300 --num-reducers " + reducers);
+        }
+        for (final String mode : List.of("", " --strict", " --shuffle")) {
+            for (final String cut : List.of(" -L chr1:4000-9000 --read-shard-size 300", " -L chr1:11000-11000",
+                    " -L chr1:1-100 -L chr1:20000-20500", " -L chr1:4000-4600 -L chr2")) {
+                add("spark-blocks" + (mode + cut).replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
+                        + " -I {I}/parts.bam -O {O}.g.vcf -ERC GVCF --create-output-variant-index false"
+                        + " --spark-master local[1] --bam-partition-size 10000" + mode + cut);
+            }
+        }
+
+        // A read of one base, one that is all inserted and one that is all clipped.
+        final StringBuilder odd = new StringBuilder(header.replace("SM:t", "SM:s"));
+        odd.append(read("whole", "chr1", 280, one, "a"));
+        for (final String cigar : List.of("1M", "5I", "5S")) {
+            for (final int at : new int[] {300, 301}) {
+                final int length = cigar.equals("1M") ? 1 : 5;
+                odd.append(cigar).append(at).append("\t0\tchr1\t").append(at).append("\t60\t").append(cigar)
+                        .append("\t*\t0\t0\t").append("ACGTA", 0, length).append('\t').append("IIIII", 0, length)
+                        .append("\tRG:Z:a\n");
+            }
+        }
+        // By place: the reads of one base and of none come after the whole one.
+        final List<String> byPlace = new ArrayList<>(List.of(odd.toString().split("(?<=\n)")));
+        byPlace.sort(java.util.Comparator.comparingInt(line -> line.startsWith("@") ? 0 : Integer.parseInt(line.split("\t")[3])));
+        sam("odd", String.join("", byPlace));
+        for (final String filters : List.of("", " --disable-tool-default-read-filters")) {
+            for (final String shuffle : List.of("", " --shuffle")) {
+                add("spark-odd" + (filters + shuffle).replace(' ', '-'), "PileupSpark -R {I}/whole.fasta -I {I}/odd.bam"
+                        + " -O {O} --read-shard-size 300 -L chr1:1-900 --spark-master local[1]"
+                        + filters + shuffle);
+            }
+        }
+
+        // A CRAM, whose index GATK reads as it does a BAM's.
+        try (final var in = htsjdk.samtools.SamReaderFactory.makeDefault().open(DIR.resolve("in/gaps.bam"));
+             final var out = new htsjdk.samtools.SAMFileWriterFactory().setCreateIndex(true)
+                     .makeCRAMWriter(in.getFileHeader(), true, DIR.resolve("in/gaps.cram"), DIR.resolve("in/whole.fasta"))) {
+            in.forEach(out::addAlignment);
+        }
+        Files.copy(DIR.resolve("in/gaps.cram"), DIR.resolve("in/crai.cram"));
+        try (final var out = Files.newOutputStream(DIR.resolve("in/crai.cram.crai"))) {
+            htsjdk.samtools.CRAMCRAIIndexer.writeIndex(
+                    new htsjdk.samtools.seekablestream.SeekablePathStream(DIR.resolve("in/crai.cram")), out);
+        }
+        for (final String cram : List.of("gaps", "crai")) {
+            final String rest = " -R {I}/whole.fasta -I {I}/" + cram + ".cram -L chr1:1500-1600 --spark-master local[1]";
+            add("cram-pileup-" + cram, "PileupSpark -O {O}" + rest);
+            add("cram-count-" + cram, "CountReadsSpark" + rest);
+            add("cram-print-" + cram, "PrintReadsSpark -O {O}.bam" + rest);
+        }
+
+        // Disq looks for `x.bam.bai`, then `x.bai`, and for no `.csi`: an index with no read tells which it took.
+        final byte[] good = Files.readAllBytes(DIR.resolve("in/gaps.bai"));
+        final byte[] empty = java.nio.ByteBuffer.allocate(8 + 2 * 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .put("BAI\u0001".getBytes(StandardCharsets.UTF_8)).putInt(2).array();
+        for (final String name : List.of("csi", "both", "swapped", "replaced")) {
+            Files.copy(DIR.resolve("in/gaps.bam"), DIR.resolve("in/index-" + name + ".bam"));
+        }
+        Files.write(DIR.resolve("in/index-csi.bam.csi"), DamagedFilesDump.blocks(SideFilesDump.csi(good)));
+        Files.write(DIR.resolve("in/index-both.bam.bai"), good);
+        Files.write(DIR.resolve("in/index-both.bai"), empty);
+        Files.write(DIR.resolve("in/index-swapped.bam.bai"), empty);
+        Files.write(DIR.resolve("in/index-swapped.bai"), good);
+        Files.write(DIR.resolve("in/index-replaced.bai"), good);
+        for (final String name : List.of("csi", "both", "swapped", "replaced")) {
+            final String rest = " -R {I}/whole.fasta -I {I}/index-" + name + ".bam -L chr1:1500-1600";
+            add("index-walker-" + name, "CountReads" + rest);
+            add("index-count-" + name, "CountReadsSpark --spark-master local[1]" + rest);
+            add("index-pileup-" + name, "PileupSpark --spark-master local[1] -O {O}" + rest);
+            add("index-print-" + name, "PrintReadsSpark --spark-master local[1] -O {O}.bam" + rest);
+            for (final String writer : List.of("SortSamSpark", "RevertSamSpark", "RevertSamSpark --sanitize true")) {
+                add("index-" + writer.replace(' ', '-') + "-" + name, writer + " --spark-master local[1] -O {O}.bam" + rest);
+            }
+            add("index-caller-" + name, "HaplotypeCallerSpark --spark-master local[1] -O {O}.vcf" + rest);
+        }
+
+        // A header that alone overfills the buffer an unclosed file goes through.
+        final StringBuilder manyFasta = new StringBuilder(ReferenceFilesDump.wrapped("chr1", busy));
+        final StringBuilder manyFai = new StringBuilder("chr1\t12000\t6\t60\t61\n");
+        final StringBuilder manyDict = new StringBuilder("@SQ\tSN:chr1\tLN:12000\n");
+        for (int contig = 100; contig < 330; contig++) {
+            manyFasta.append('>').append(wide).append(contig).append('\n');
+            manyFai.append(wide).append(contig).append("\t60\t").append(manyFasta.length()).append("\t60\t61\n");
+            manyFasta.append(busy, 0, 60).append('\n');
+            manyDict.append("@SQ\tSN:").append(wide).append(contig).append("\tLN:60\n");
+        }
+        text("header.fasta", manyFasta.toString());
+        text("header.fasta.fai", manyFai.toString());
+        text("header.dict", "@HD\tVN:1.6\n" + manyDict);
+        sam("header", "@HD\tVN:1.6\tSO:coordinate\n" + manyDict + "@RG\tID:a\tSM:s\tLB:one\tPL:ILLUMINA\n"
+                + halves("chr1", busy, at -> at % 40 == 20, 101, 1_101));
+        add("spark-variants-header", "HaplotypeCallerSpark -R {I}/header.fasta -I {I}/header.bam -L chr1 -O {O}.vcf"
+                + " --debug-assembly-variants-out {O}.debug.vcf --spark-master local[1]");
+
         for (final var file : Files.list(DIR.resolve("in")).sorted().toList()) {
             System.out.println("file " + file.getFileName() + "=" + Base64.getEncoder().encodeToString(Files.readAllBytes(file)));
         }
@@ -310,11 +428,23 @@ public class EdgesDump {
         Utils.resetRandomGenerator();
         try {
             final Object returned = new Main().instanceMain(line.toArray(new String[0]));
+            // The part files of a folder, without Hadoop's checksums, as files beside it.
+            final Path folder = out.resolve("o");
+            if (Files.isDirectory(folder)) {
+                for (final Path file : Files.list(folder).toList()) {
+                    if (!file.getFileName().toString().startsWith(".")) {
+                        Files.move(file, out.resolve("o-" + file.getFileName()));
+                    }
+                }
+                ReferenceFilesDump.remove(folder);
+            }
             answer = "ok " + ReferenceFilesDump.written(out, DIR) + " "
                     + ReferenceQueryDump.escape(String.valueOf(returned).replace(out.toString(), "<out>"));
         } catch (final Throwable e) {
             answer = e.getClass().getName() + ":"
-                    + ReferenceQueryDump.escape(String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>"));
+                    // What a failed task threw, without the host it ran on or the stack under it.
+                    + ReferenceQueryDump.escape(String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>")
+                            .replaceAll("(?s)\\([0-9a-f]+ (executor driver\\): [^\\n]*).*", "(host $1"));
             if (name.startsWith("caller-")) {
                 System.out.println("left " + name + "\t" + ReferenceFilesDump.written(out, DIR));
             }

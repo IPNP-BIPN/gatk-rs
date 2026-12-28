@@ -209,7 +209,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CountBasesSpark` | locus-walker | oracle-backed | spark-walkers | 1 | t=2, 20/20 rows (100%) | not measured |
 | `CountFalsePositives` | variant-walker | oracle-backed | count-false-positives | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.052 |
 | `CountReads` | locus-walker | oracle-backed | argument-limits, count-reads-and-bases, count-reads-plumbing, counting-walkers, damaged-files, edges, filter-resolution, interval-arguments, multi-input-reads, read-filter-arguments, read-inputs, read-walker-refusals, reference-files, side-files, tag-types, tool-argument-declarations, tool-argument-enums | 17 | t=2, 21/21 rows (100%) | 0.002 / 0.054 |
-| `CountReadsSpark` | locus-walker | oracle-backed | read-inputs, side-files, spark-walkers | 3 | t=2, 20/20 rows (100%) | not measured |
+| `CountReadsSpark` | locus-walker | oracle-backed | edges, read-inputs, side-files, spark-walkers | 4 | t=2, 20/20 rows (100%) | not measured |
 | `CountVariants` | variant-walker | oracle-backed | argument-limits, count-variants, damaged-files, edges, expanded-command-line, interval-arguments, reference-files, sequence-dictionary-validation, side-files, tool-argument-declarations, tool-argument-enums | 11 | t=2, 32/32 rows (100%) | 0.002 / 0.053 |
 | `CountVariantsSpark` | variant-walker | oracle-backed | spark-walkers | 1 | t=2, 21/21 rows (100%) | not measured |
 | `CpxVariantReInterpreterSpark` | sv-caller | oracle-backed | spark-walkers | 1 | t=2, 19/19 rows (100%) | not measured |
@@ -291,7 +291,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `PathSeqPipelineSpark` | metagenomics | oracle-backed | spark-walkers | 1 | t=2, 21/21 rows (100%) | not measured |
 | `PathSeqScoreSpark` | metagenomics | oracle-backed | spark-walkers | 1 | t=2, 18/18 rows (100%) | not measured |
 | `Pileup` | locus-walker | oracle-backed | argument-limits, pileup-tool, read-inputs, reference-files, tag-types | 5 | t=2, 18/18 rows (100%) | 0.004 / 0.099 |
-| `PileupSpark` | locus-walker | oracle-backed | spark-walkers | 1 | t=2, 25/25 rows (100%) | not measured |
+| `PileupSpark` | locus-walker | oracle-backed | edges, spark-walkers | 2 | t=2, 25/25 rows (100%) | not measured |
 | `PlotDenoisedCopyRatios` | cnv-segmentation | oracle-backed | interpreter-tools, r-plots | 2 | t=2, 11/11 rows (100%) | not measured |
 | `PlotModeledSegments` | cnv-segmentation | oracle-backed | interpreter-tools, r-plots | 2 | t=2, 11/11 rows (100%) | not measured |
 | `PostProcessReadsForRSEM` | record-transform | oracle-backed | post-process-reads-for-rsem, read-inputs | 2 | t=2, 19/19 rows (100%) | 0.002 / 0.029 |
@@ -303,8 +303,8 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `PrintReadCounts` | sv-caller | oracle-backed | evidence-files, print-read-counts | 2 | t=2, 18/18 rows (100%) | 0.002 / 0.055 |
 | `PrintReads` | record-transform | oracle-backed | cram-output, damaged-files, expanded-command-line, printreads, read-inputs, side-files, tag-types, tool-argument-declarations, tool-argument-enums | 9 | t=2, 21/21 rows (100%) | 0.003 / 0.044 |
 | `PrintReadsHeader` | record-transform | oracle-backed | print-reads-header, read-inputs | 2 | t=2, 19/19 rows (100%) | 0.003 / 0.063 |
-| `PrintReadsSpark` | record-transform | oracle-backed | read-inputs, spark-output-partitions, spark-walkers | 3 | t=2, 25/25 rows (100%) | not measured |
-| `PrintSVEvidence` | sv-caller | oracle-backed | evidence-files, print-sv-evidence | 2 | t=2, 21/21 rows (100%) | 0.002 / 0.051 |
+| `PrintReadsSpark` | record-transform | oracle-backed | edges, read-inputs, spark-output-partitions, spark-walkers | 4 | t=2, 25/25 rows (100%) | not measured |
+| `PrintSVEvidence` | sv-caller | oracle-backed | edges, evidence-files, print-sv-evidence | 3 | t=2, 21/21 rows (100%) | 0.002 / 0.051 |
 | `PrintVariantsSpark` | variant-transform | oracle-backed | spark-walkers | 1 | t=2, 27/27 rows (100%) | not measured |
 | `QualityScoreDistributionSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 26/26 rows (100%) | not measured |
 | `RampedHaplotypeCaller` | assembly-caller | oracle-backed | callers-all-annotations, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-error-correction, hc-flow, hc-linked-graph, hc-pdhmm, hc-pileup, hc-ploidy, hc-resources, ramped-haplotype-caller, ramps-end-to-end | 17 | t=2, 56/56 rows (100%) | 0.024 / 0.325 |
@@ -314,7 +314,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `ReferenceBlockConcordance` | unclassified | oracle-backed | reference-block-concordance | 1 | t=2, 28/28 rows (100%) | 0.002 / 0.056 |
 | `RemoveNearbyIndels` | variant-transform | oracle-backed | remove-nearby-indels | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.055 |
 | `RevertBaseQualityScores` | record-transform | oracle-backed | record-transform | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.043 |
-| `RevertSamSpark` | record-transform | oracle-backed | port-limitations, spark-walkers | 2 | t=2, 29/29 rows (100%) | not measured |
+| `RevertSamSpark` | record-transform | oracle-backed | edges, port-limitations, spark-walkers | 3 | t=2, 29/29 rows (100%) | not measured |
 | `SVAnnotate` | sv-caller | oracle-backed | sv-annotate | 1 | t=2, 20/20 rows (100%) | 0.003 / 0.067 |
 | `SVCluster` | sv-caller | oracle-backed | multi-variant-walker, port-limitations, sv-cluster | 3 | t=2, 28/28 rows (100%) | 0.002 / 0.048 |
 | `SVConcordance` | sv-caller | oracle-backed | sv-concordance | 1 | t=2, 24/24 rows (100%) | 0.003 / 0.064 |
@@ -323,7 +323,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `SelectVariants` | variant-transform | oracle-backed | argument-limits, damaged-files, edges, genomicsdb-query, jexl-variants, reference-files, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, side-files, tool-argument-declarations, tool-argument-enums | 15 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |
 | `ShiftFasta` | reference-utility | oracle-backed | argument-limits, reference-files, shift-fasta | 3 | t=2, 20/20 rows (100%) | 0.003 / 0.086 |
 | `SiteDepthtoBAF` | sv-caller | oracle-backed | evidence-files, site-depth-to-baf | 2 | t=2, 19/19 rows (100%) | 0.002 / 0.055 |
-| `SortSamSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 26/26 rows (100%) | not measured |
+| `SortSamSpark` | record-transform | oracle-backed | edges, spark-walkers | 2 | t=2, 26/26 rows (100%) | not measured |
 | `SplitCRAM` | unclassified | oracle-backed | read-inputs, split-cram | 2 | t=2, 11/11 rows (100%) | 0.005 / 0.160 |
 | `SplitIntervals` | interval-utility | oracle-backed | split-intervals | 1 | t=2, 25/25 rows (100%) | 0.003 / 0.064 |
 | `SplitNCigarReads` | record-transform | oracle-backed | argument-limits, read-inputs, reference-files, split-n-cigar-reads, tag-types | 5 | t=2, 21/21 rows (100%) | 0.003 / 0.061 |

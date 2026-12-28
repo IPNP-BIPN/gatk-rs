@@ -60,6 +60,19 @@ So for these 15 the master does not change the output on these small inputs. The
 reducers do change bytes, through the BGZF blocks of the merged parts, and they are arguments, so the
 arrays carry them as rows. This is a sample, not a proof for the other 24 tools.
 
+`PileupSpark --num-reducers` changes more than the blocks once the input has more than a few
+partitions. Its lines are gathered without a shuffle from partitions Spark holds in memory, which it
+deals out by a generator of a fixed seed (7919), so the part files joined are not in the order of the
+genome: with six partitions and `--num-reducers 5`, the second file has the last partition. The port
+deals them out the same way (`coalesced` in `runners_spark.rs`). It cut them in even ranges before,
+without a message. The `edges` suite compares both on 2, 6 and some 30 partitions, with up to 100
+reducers, with and without `--shuffle`.
+
+**The index a Spark tool reads.** Under `-L`, Disq looks for `x.bam.bai`, then `x.bai`, and for
+`x.cram.crai`, then `x.crai`: no `.csi`, no `.bai` beside a CRAM, and nothing beside what a link leads
+to. Without one the job fails. A walker takes `x.bai` first and knows the others. The port asked for
+the walker's until the `edges` suite had a file with each.
+
 The exception is the panel.
 
 ## `CreateReadCountPanelOfNormals`

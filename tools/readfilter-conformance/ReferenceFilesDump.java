@@ -316,7 +316,11 @@ public class ReferenceFilesDump {
                 }
                 all.append(name).append('\n');
                 byte[] bytes = Files.readAllBytes(file);
-                boolean binary = name.matches(".*\\.(bam|tbi|index)");
+                boolean binary = name.matches(".*\\.(bam|tbi|sbi|index)");
+                if (name.endsWith(".sbi")) {
+                    // Without the length of the compressed file and the offsets in it.
+                    bytes = java.util.Arrays.copyOfRange(bytes, 12, 68);
+                }
                 if (name.matches(".*\\.(bam|gz|tbi)")) {
                     final int read = readable(bytes);
                     // A file that is not read to its end is no text.
