@@ -8916,3 +8916,29 @@ fn apply_bqsr_thrown(error: gatk_tools::apply_bqsr::ApplyBqsrError) -> Thrown {
         _ => Thrown::non_user(error.java_class(), error.message()),
     }
 }
+
+#[cfg(test)]
+mod cuts_tests {
+    use super::{read_place, BamRecord, Cuts};
+
+    /// A partition opens at its own first read, not at another of that name or place, and one that
+    /// never comes is refused.
+    #[test]
+    fn a_partition_opens_at_its_first_read_alone() {
+        let read = |name: &str, start| BamRecord {
+            read_name: name.into(),
+            alignment_start: start,
+            ..BamRecord::default()
+        };
+        let mut cuts = Cuts {
+            partitions: 2,
+            firsts: vec![(1, read_place(&read("b", 20)))],
+            ..Cuts::default()
+        };
+        assert_eq!(cuts.partition(&read("b", 10)), 0);
+        assert_eq!(cuts.partition(&read("a", 20)), 0);
+        assert!(cuts.missed().is_some());
+        assert_eq!(cuts.partition(&read("b", 20)), 1);
+        assert!(cuts.missed().is_none());
+    }
+}

@@ -62,13 +62,14 @@ public class EdgesDump {
             text(name + ".dict", dictionary);
         }
         final String near = call("chr1", one, 200);
-        final String block = "chr1\t350000\t.\t" + one.charAt(349_999) + "\t<NON_REF>\t.\t.\tEND=350050\t"
-                + "GT:DP:GQ:MIN_DP:PL\t0/0:30:60:30:0,60,900\n";
         gvcf("far-call", near + call("chr1", one, 350_000));
         // Within 65,536 bases of each other, and the second past the end of the cut one.
         gvcf("near-calls", call("chr1", one, 230_000) + call("chr1", one, 264_000));
-        gvcf("far-block", near + block);
+        gvcf("far-block", near + block("chr1", one, 350_000));
         gvcf("other-contig", near + call("chr2", two, 200));
+        // The same of blocks, which no call reads the reference for.
+        gvcf("near-blocks", block("chr1", one, 230_000) + block("chr1", one, 264_000));
+        gvcf("other-block", block("chr1", one, 200) + block("chr2", two, 200));
         for (final int past : new int[] {0, 1, 10, 11}) {
             final int at = LONG + past;
             gvcf("past-" + past, near + "chr1\t" + at + "\t.\tA\tC,<NON_REF>\t90\t.\tDP=30;RAW_MQandDP=108000,30\t"
@@ -76,7 +77,7 @@ public class EdgesDump {
             gvcf("block-past-" + past, near + "chr1\t" + at + "\t.\tA\t<NON_REF>\t.\t.\tEND=" + at + "\t"
                     + "GT:DP:GQ:MIN_DP:PL\t0/0:30:60:30:0,60,900\n");
         }
-        for (final String input : List.of("far-call", "far-block", "near-calls", "other-contig")) {
+        for (final String input : List.of("far-call", "far-block", "near-calls", "other-contig", "near-blocks", "other-block")) {
             for (final String reference : List.of("whole", "cut")) {
                 add("genotype-" + input + "-" + reference,
                         "GenotypeGVCFs -R {I}/" + reference + ".fasta -V {I}/" + input + ".vcf -O {O}.vcf");
@@ -286,6 +287,14 @@ public class EdgesDump {
             }
         }
 
+        // Two intervals that touch, which stay two.
+        for (final String mode : List.of("", " --strict", " --shuffle", " --strict --shuffle")) {
+            add("spark-touching" + mode.replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta -I {I}/gaps.bam"
+                    + " -L chr1:1001-1500 -L chr1:1501-2100 --interval-merging-rule OVERLAPPING_ONLY -ERC GVCF"
+                    + " --read-shard-size 300 -O {O}.vcf --create-output-variant-index false"
+                    + " --debug-assembly-region-state {O}.state --spark-master local[1]" + mode);
+        }
+
         // A BAM that Spark reads in several partitions, whose first read is past its first shards, and what each
         // part file has.
         sam("parts", header.replace("SM:t", "SM:s") + halves("chr1", one, variants, 4001, 24_001)
@@ -359,6 +368,13 @@ public class EdgesDump {
             add("cram-pileup-" + cram, "PileupSpark -O {O}" + rest);
             add("cram-count-" + cram, "CountReadsSpark" + rest);
             add("cram-print-" + cram, "PrintReadsSpark -O {O}.bam" + rest);
+        }
+
+        // An interval on a contig that only the reference has.
+        sam("narrow", header.replace("@SQ\tSN:chr2\tLN:500\n", "") + halves("chr1", one, variants, 1001, 1101));
+        for (final String tool : List.of("CountReadsSpark", "PrintReadsSpark -O {O}.bam", "SortSamSpark -O {O}.bam",
+                "RevertSamSpark -O {O}.bam", "PileupSpark -O {O}")) {
+            add("narrow-" + tool.split(" ")[0], tool + " -R {I}/whole.fasta -I {I}/narrow.bam -L chr2 --spark-master local[1]");
         }
 
         // Disq looks for `x.bam.bai`, then `x.bai`, and for no `.csi`: an index with no read tells which it took.
@@ -455,6 +471,11 @@ public class EdgesDump {
 
     static String call(final String contig, final String bases, final int at) {
         return ReferenceFilesDump.record(contig, bases, at);
+    }
+
+    static String block(final String contig, final String bases, final int at) {
+        return contig + "\t" + at + "\t.\t" + bases.charAt(at - 1) + "\t<NON_REF>\t.\t.\tEND=" + (at + 50) + "\t"
+                + "GT:DP:GQ:MIN_DP:PL\t0/0:30:60:30:0,60,900\n";
     }
 
     static void gvcf(final String name, final String records) throws Exception {

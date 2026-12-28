@@ -33530,7 +33530,7 @@ mod walk_failure_tests {
     #[test]
     fn an_exception_without_a_message_is_its_class_alone() {
         let thrown = walk_failure(None, "java.lang.NullPointerException", "null".to_string());
-        assert_eq!(thrown.class, "java.lang.NullPointerException");
+        assert_eq!(thrown.exception, "java.lang.NullPointerException");
         assert_eq!(thrown.message, None);
     }
 }
