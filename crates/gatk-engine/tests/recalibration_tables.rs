@@ -78,8 +78,13 @@ fn outcome(
 ) -> String {
     match result {
         Ok(value) => text_of(&value),
-        Err(error) => format!("E:ArrayIndexOutOfBoundsException:{}", error.message()),
+        Err(error) => refusal(&error),
     }
+}
+
+fn refusal(error: &gatk_engine::recalibration_tables::NestedArrayError) -> String {
+    let class = error.java_class().rsplit('.').next().unwrap();
+    format!("E:{class}:{}", error.message())
 }
 
 #[test]
@@ -254,53 +259,35 @@ fn every_lookup_is_the_reference() {
 fn every_insertion_is_the_reference() {
     let text = golden();
     let expected = |label: &str| field(&text, "put", label);
-    let refused = |result: Result<(), gatk_engine::recalibration_tables::NestedArrayError>,
-                   exception: &str| match result {
-        Ok(()) => "null".to_string(),
-        Err(error) => format!("E:{exception}:{}", error.message()),
-    };
+    let refused =
+        |result: Result<(), gatk_engine::recalibration_tables::NestedArrayError>| match result {
+            Ok(()) => "null".to_string(),
+            Err(error) => refusal(&error),
+        };
 
     let mut table = NestedIntegerArray::new(&[3, 4, 5]).unwrap();
     assert_eq!(
-        refused(
-            table.put(datum(1, 0.0, 30), &[1, 2]),
-            "IllegalArgumentException"
-        ),
+        refused(table.put(datum(1, 0.0, 30), &[1, 2])),
         expected("wrong-key-count-too-few")
     );
     assert_eq!(
-        refused(
-            table.put(datum(1, 0.0, 30), &[1, 2, 3, 4]),
-            "IllegalArgumentException"
-        ),
+        refused(table.put(datum(1, 0.0, 30), &[1, 2, 3, 4])),
         expected("wrong-key-count-too-many")
     );
     assert_eq!(
-        refused(
-            table.put(datum(1, 0.0, 30), &[3, 0, 0]),
-            "IllegalArgumentException"
-        ),
+        refused(table.put(datum(1, 0.0, 30), &[3, 0, 0])),
         expected("first-key-too-big")
     );
     assert_eq!(
-        refused(
-            table.put(datum(1, 0.0, 30), &[0, 4, 0]),
-            "IllegalArgumentException"
-        ),
+        refused(table.put(datum(1, 0.0, 30), &[0, 4, 0])),
         expected("second-key-too-big")
     );
     assert_eq!(
-        refused(
-            table.put(datum(1, 0.0, 30), &[0, 0, 5]),
-            "ArrayIndexOutOfBoundsException"
-        ),
+        refused(table.put(datum(1, 0.0, 30), &[0, 0, 5])),
         expected("last-key-too-big")
     );
     assert_eq!(
-        refused(
-            table.put(datum(1, 0.0, 30), &[-1, 0, 0]),
-            "ArrayIndexOutOfBoundsException"
-        ),
+        refused(table.put(datum(1, 0.0, 30), &[-1, 0, 0])),
         expected("negative-first-key")
     );
 
@@ -311,10 +298,7 @@ fn every_insertion_is_the_reference() {
     assert_eq!(text_of(&small.get(&[0, 0]).unwrap()), expected("overwrite"));
 
     assert_eq!(
-        format!(
-            "E:IllegalArgumentException:{}",
-            NestedIntegerArray::new(&[]).unwrap_err().message()
-        ),
+        refusal(&NestedIntegerArray::new(&[]).unwrap_err()),
         expected("no-dimensions")
     );
     // A zero-length first dimension makes an array nothing fits in.

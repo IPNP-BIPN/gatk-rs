@@ -603,6 +603,36 @@ mod tests {
         .unwrap()
     }
 
+    /// What `getBasesCoveringRefInterval` refuses, which its one caller never asks of it.
+    #[test]
+    fn the_bases_of_an_interval_are_found_or_refused() {
+        let ask = |from, to, start, cigar: &str| {
+            let cigar = parse_cigar(cigar).unwrap();
+            bases_covering_ref_interval(from, to, b"ACGTAC", start, &cigar)
+                .map_err(|error| error.message())
+        };
+        let found = |bases: &[u8]| Ok(Some(bases.to_vec()));
+        assert_eq!(ask(0, 5, 0, "6M"), found(b"ACGTAC"));
+        assert_eq!(ask(3, 3, 0, "2M1I3M"), found(b"A"));
+        assert_eq!(ask(2, 4, 2, "6M"), found(b"ACG"));
+        assert_eq!(ask(1, 3, 0, "3M1D3M"), Ok(None));
+        let refused = |text: &str| Err(text.to_string());
+        assert_eq!(ask(-1, 2, 0, "6M"), refused("Bad start -1 and/or stop 2"));
+        assert_eq!(ask(2, 1, 0, "6M"), refused("Bad start 2 and/or stop 1"));
+        assert_eq!(
+            ask(0, 5, -1, "6M"),
+            refused("BasesStartOnRef must be >= 0 but got -1")
+        );
+        assert_eq!(
+            ask(0, 6, 0, "6M"),
+            refused("Never found start 0 or stop -1 given cigar 6M")
+        );
+        assert_eq!(
+            ask(1, 3, 2, "6M"),
+            refused("Never found start -1 or stop 1 given cigar 6M")
+        );
+    }
+
     #[test]
     fn a_cigar_with_no_indel_comes_back_untouched() {
         let result = aligned("6M", "AAAAAA", "AAAAAA", 0);
