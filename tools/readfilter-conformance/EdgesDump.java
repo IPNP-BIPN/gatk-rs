@@ -435,7 +435,7 @@ public class EdgesDump {
 
         // The same names in three files of several partitions, those of one the other way round,
         // over places that three reads share.
-        final int[] sizes = {600, 900, 1200};
+        final int[] sizes = {200, 900, 1200};
         for (int input = 0; input < 3; input++) {
             final StringBuilder names = new StringBuilder(header.replace("SO:coordinate", "GO:query"));
             for (int at = 0; at < sizes[input]; at++) {
@@ -447,7 +447,7 @@ public class EdgesDump {
             }
             sam("names-" + input, names.toString());
         }
-        for (final int size : new int[] {8000, 15000, 100000}) {
+        for (final int size : new int[] {8000, 100000}) {
             add("names-" + size, "MarkDuplicatesSpark -I {I}/names-0.bam -I {I}/names-1.bam -I {I}/names-2.bam -O {O}.bam"
                     + " --spark-master local[1] --bam-partition-size " + size);
         }

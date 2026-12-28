@@ -524,14 +524,18 @@ impl AsException for crate::dragen_genotypes::IndelPriorError {
     }
 }
 
-/// The JVM's order of a hash map is reproduced up to the bucket where it turns into a tree.
 /// A number as `MessageFormat` puts it in Commons Math's messages: grouped, to three decimals.
 fn message_number(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
     if value.is_infinite() {
-        return if value > 0.0 { "\u{221e}" } else { "-\u{221e}" }.to_string();
+        return if value.is_sign_positive() {
+            "\u{221e}"
+        } else {
+            "-\u{221e}"
+        }
+        .to_string();
     }
     let text = format!("{value:.3}");
     let (sign, text) = match text.strip_prefix('-') {
@@ -731,6 +735,7 @@ impl AsException for crate::slippage_filter::SlippageError {
     }
 }
 
+/// The JVM's order of a hash map is reproduced up to the bucket where it turns into a tree.
 impl AsException for crate::java_hash::HashOrderError {
     fn exception(&self) -> String {
         thrown(crate::java_exception::PORT_LIMITATION, self)
@@ -747,6 +752,28 @@ mod tests {
         let text = error.exception();
         let (class, message) = class_and_message(&text).unwrap_or_else(|| panic!("{text:?}"));
         (class.to_string(), message.to_string())
+    }
+
+    #[test]
+    fn a_number_is_grouped_to_three_decimals() {
+        let numbers = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1234567.5,
+            999.0,
+            0.0004,
+        ];
+        assert_eq!(
+            numbers.map(message_number),
+            ["NaN", "\u{221e}", "-\u{221e}", "-1,234,567.5", "999", "0"]
+        );
+    }
+
+    #[test]
+    fn a_refused_read_is_shown_by_its_message_alone() {
+        let refused = crate::reads::ReadsError::Malformed("found: here".to_string());
+        assert_eq!(refused.to_string(), "found: here");
     }
 
     #[test]
@@ -771,12 +798,12 @@ mod tests {
             assembly_region::RegionError, assembly_region_trimmer::TrimmerError,
             assembly_result_set::ResultSetError, beta_binomial::BetaBinomialError,
             cigar_builder::CigarError, clipping::ClipError, dragen_genotypes::IndelPriorError,
-            dragstr::DragstrError, event_map::EventError, fragment::FragmentError,
-            genotype_index::GenotypeIndexError, haplotype_alignment::HaplotypeCigarError,
-            haplotype_alignment::HaplotypeTrimError, java_hash::HashOrderError,
-            pair_hmm_likelihood_engine::LikelihoodEngineError, permutation::PermutationError,
-            read_realignment::RealignmentError, read_states::ReadStateError,
-            read_threading_assembler::AssemblerError,
+            dragstr::DragstrError, dragstr::StrLookupError, event_map::EventError,
+            fragment::FragmentError, genotype_index::GenotypeIndexError,
+            haplotype_alignment::HaplotypeCigarError, haplotype_alignment::HaplotypeTrimError,
+            java_hash::HashOrderError, pair_hmm_likelihood_engine::LikelihoodEngineError,
+            permutation::PermutationError, read_realignment::RealignmentError,
+            read_states::ReadStateError, read_threading_assembler::AssemblerError,
             read_threading_graph::junction_trees::JunctionTreeError,
             read_threading_graph::GraphError, reads::ReadsError,
             recalibration_report::RecalibrationReportError, seq_graph::SeqGraphError,
@@ -847,6 +874,10 @@ mod tests {
             said(ReadStateError::Malformed(text())),
             said(ShapeError::Alpha { alpha: 0.0 }),
             said(ReadsError::Malformed(text())),
+            said(IndelPriorError::Lookup(StrLookupError {
+                class: ILLEGAL_ARGUMENT,
+                message: text(),
+            })),
             said(IndelPriorError::Params(DragstrError::BadInput(text()))),
             said(ContinuedFractionError::NotConvergent {
                 max_iterations: 1,
