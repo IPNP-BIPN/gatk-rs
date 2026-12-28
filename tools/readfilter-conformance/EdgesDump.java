@@ -370,6 +370,46 @@ public class EdgesDump {
             add("cram-print-" + cram, "PrintReadsSpark -O {O}.bam" + rest);
         }
 
+        // Which of two refusals a run ends with: of a line, of a tag, and of a base that no BAM can hold.
+        final String sound = "q%d\t0\tchr1\t%d\t60\t10M\t*\t0\t0\t%s\tIIIIIIIIII\tRG:Z:a%s\n";
+        final String broken = "l%d\t0\tchr1\tx%d\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:a\n";
+        final Map<String, String> pairs = new LinkedHashMap<>();
+        pairs.put("tag-line", String.format(sound, 1, 101, "ACGTACGTAC", "\tOQ:i:5") + String.format(broken, 1, 2));
+        pairs.put("none-line", String.format(sound, 1, 101, "ACGTACGTAC", "") + String.format(broken, 1, 2));
+        pairs.put("line-line", String.format(broken, 1, 2) + String.format(broken, 2, 3));
+        pairs.put("base-line", String.format(sound, 1, 101, "ACGTACGTEC", "") + String.format(broken, 1, 2));
+        pairs.put("base-base", String.format(sound, 1, 101, "ACGTACGTEC", "") + String.format(sound, 2, 102, "ACGTACGFAC", ""));
+        pairs.put("base-tag", String.format(sound, 1, 101, "ACGTACGTEC", "") + String.format(sound, 2, 102, "ACGTACGTAC", "\tOQ:i:5"));
+        for (final String order : List.of("coordinate", "queryname")) {
+            for (final var pair : pairs.entrySet()) {
+                final String name = pair.getKey() + "-" + order;
+                text(name + ".sam", header.replace("SO:coordinate", "SO:" + order)
+                        + String.format(sound, 0, 1, "ACGTACGTAC", "") + pair.getValue());
+                for (final String writer : List.of("RevertSamSpark -O {O}.bam", "RevertSamSpark -O {O}.bam --sanitize true",
+                        "PrintReadsSpark -O {O}.bam", "SortSamSpark -O {O}.bam", "MarkDuplicatesSpark -O {O}.bam")) {
+                    add("two-" + name + "-" + writer.replace(" -O {O}.bam", "").replace(' ', '-'),
+                            writer + " -I {I}/" + name + ".sam --spark-master local[1]");
+                }
+            }
+        }
+
+        // What the driver refuses before a task meets the broken line.
+        for (final String order : List.of("coordinate", "queryname")) {
+            final String own = header.replace("SO:coordinate", "SO:" + order);
+            for (int before = 1; before < 4; before++) {
+                final StringBuilder few = new StringBuilder();
+                for (int at = 0; at < before; at++) {
+                    few.append(String.format(sound, at, 1 + at, "ACGTACGTAC", ""));
+                }
+                few.append(before < 3 ? String.format(broken, 1, 2) : "");
+                final String name = "driver-" + order + "-" + before;
+                text(name + ".sam", own + few);
+                text(name + "-ungrouped.sam", own.replaceAll("@RG.*\n", "") + few.toString().replace("\tRG:Z:a", ""));
+                add(name + "-regex", "MarkDuplicatesSpark -O {O}.bam --read-name-regex [ -I {I}/" + name + ".sam --spark-master local[1]");
+                add(name + "-ungrouped", "MarkDuplicatesSpark -O {O}.bam -I {I}/" + name + "-ungrouped.sam --spark-master local[1]");
+            }
+        }
+
         // Reads grouped by name over the partitions of a file, whatever its format: the ones without a mate
         // come out in the order of the partitions' hashes.
         final StringBuilder loose = new StringBuilder(header.replace("SO:coordinate", "SO:queryname"));

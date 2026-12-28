@@ -412,6 +412,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     // kind of Spark tool asks.
     source.set_traverse_unmapped(traverse_unmapped);
     source.read_by_disq(&input);
+    first_name(&source, &intervals)?;
     // None of these asks for a CIGAR, and htsjdk refuses one that its `CG` tag belies only when it
     // is asked for, as an interval or a filter may still do.
     let counts = matches!(
@@ -2189,6 +2190,27 @@ impl<'a> DisqReads<'a> {
         });
         Ok(mapped.into_iter().flatten().chain(tail))
     }
+}
+
+/// `putReadsWithTheSameNameInTheSamePartition`, which `getReads` runs over reads grouped by name: a
+/// job of its own, that reads up to the second name.
+// shortcut: of the first partition alone; look at the others' when one is known to be cut there.
+fn first_name(source: &ReadsDataSource, intervals: &[SimpleInterval]) -> Result<(), Thrown> {
+    let attributes = &source.header().attributes;
+    if attributes.get("SO") != Some("queryname") && attributes.get("GO") != Some("query") {
+        return Ok(());
+    }
+    let every = |_: &BamRecord| true;
+    let reads =
+        gatk_tools::read_walker::traverse_with_ordered_tags(source, intervals, true, &every);
+    let mut first = None;
+    for read in reads.map_err(reads_traversal_error)? {
+        let name = read.map_err(reads_traversal_error)?.read_name;
+        if first.get_or_insert_with(|| name.clone()) != &name {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// `--bam-partition-size`, a `long` until `ReadsSparkSource` narrows it, and `--use-nio`, cut by
@@ -5487,31 +5509,19 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// [`write_reverted`] of reads that come through a refusal of their own, each written as it is
-/// read and passed through `revert`.
-///
-/// The reference has every read reverted before writing one, so the refusals come in that order: a
-/// refusal of `records` anywhere, then the first read `revert` refuses, then the writer's. Past a
-/// refusal nothing more is written, the rest of `records` is read for an earlier-ranked one, and
-/// the writer's scratch file is never put in `output`'s place.
+/// [`write_reverted`] of reads each written as it is read and passed through `revert`. The first
+/// refusal ends the task that reads, reverts and writes them.
 fn write_reverted_streamed<T>(
     parser: &Parser,
     header: &SamHeader,
     sort_order: &str,
-    mut records: impl Iterator<Item = Result<T, Thrown>>,
+    records: impl Iterator<Item = Result<T, Thrown>>,
     revert: impl Fn(T) -> Part,
     output: &str,
 ) -> Result<(), Thrown> {
-    let read_failed = std::cell::Cell::new(false);
-    let parts = std::iter::once(Ok((0, None))).chain(records.by_ref().map(|record| {
-        record
-            .inspect_err(|_| read_failed.set(true))
-            .and_then(&revert)
-    }));
-    match write_spark_partitions(parser, header, Some(sort_order), parts, output) {
-        Err(thrown) if !read_failed.get() => Err(records.find_map(Result::err).unwrap_or(thrown)),
-        result => result,
-    }
+    let parts =
+        std::iter::once(Ok((0, None))).chain(records.map(|record| record.and_then(&revert)));
+    write_spark_partitions(parser, header, Some(sort_order), parts, output)
 }
 
 /// `writeReads(ctx, path, reads, header, false)` for an output whose directory Hadoop would make.
@@ -5975,6 +5985,7 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     let second_header = second_source.header().clone();
     let mut second_source = spark_traversal_source(parser, &input2, second_source, false)?;
     second_source.set_traverse_unmapped(source.traverses_unmapped());
+    first_name(&second_source, &intervals)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let keep_all: Filter = Box::new(|_| true);
@@ -6640,6 +6651,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         .map(|(input, source)| {
             let mut source = spark_traversal_source(parser, input, source, false)?;
             source.set_traverse_unmapped(traverse_unmapped);
+            first_name(&source, &intervals)?;
             Ok(source)
         })
         .collect::<Result<Vec<ReadsDataSource>, Thrown>>()?;
@@ -7009,13 +7021,25 @@ fn mark_verdicts<'a>(
     failure: impl Fn(gatk_tools::mark_duplicates_spark::TaskFailure) -> Thrown,
 ) -> Result<(gatk_tools::mark_duplicates_spark::Answers, MarkedOrder), Thrown> {
     use gatk_tools::mark_duplicates_spark as md;
-    // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
-    // comes before the refusals of the arguments, as when the reads were gathered first.
     let libraries = md::library_index(header);
+    // `getHeaderReadGroupIndexMap` and `constructLibraryIndex`, on the driver.
+    let on_the_driver = || {
+        if header.read_groups.is_empty() {
+            return Err(Thrown::user(
+                "Bad input: Sam file header missing Read Group fields. MarkDuplicatesSpark \
+                 currently requires reads to be labeled with read group tags, please add read \
+                 groups tags to your reads",
+            ));
+        }
+        library_index_refusal(libraries.len())
+    };
+    if grouped {
+        on_the_driver()?;
+    }
+    // The first pass: what the grouping reads off each mapped read.
     let mut summaries = md::Summaries::new(grouped, tmp_dir(parser));
     let mut hit_indices = false;
     let (mut place, mut in_place, mut count) = (0, true, 0);
-    let mut unshuffled = None;
     let fields = Fields {
         bases: settings.as_ref().is_ok_and(md::MarkArguments::reads_bases),
         tags: match &settings {
@@ -7023,12 +7047,21 @@ fn mark_verdicts<'a>(
             _ => MARKED_BY.tags,
         },
     };
+    // `querynameSortReadsIfNecessary` samples the reads it sorts in a job of its own, before the
+    // driver's checks; reads grouped already are met by the job that writes.
+    let ended = |refusal| match grouped {
+        true => write_job(refusal),
+        false => refusal,
+    };
     for at in 0..inputs {
-        for record in glance(at, fields)? {
-            let record = record?;
+        for record in glance(at, fields).map_err(ended)? {
+            let record = record.map_err(ended)?;
+            if let Some(message) = (!grouped).then(|| not_shuffled(&record)).flatten() {
+                let late = false;
+                return Err(failure(md::TaskFailure { message, late }));
+            }
             let partition = if grouped { partition(at, &record) } else { 0 };
             hit_indices |= md::hit_index(&record).is_some();
-            unshuffled = unshuffled.or_else(|| not_shuffled(&record));
             let before = std::mem::replace(
                 &mut place,
                 file_order(record.reference_index, record.alignment_start),
@@ -7042,23 +7075,8 @@ fn mark_verdicts<'a>(
             }
         }
     }
-    let settings = settings?;
-
-    // `getHeaderReadGroupIndexMap`, on the driver.
-    if header.read_groups.is_empty() {
-        return Err(Thrown::user(
-            "Bad input: Sam file header missing Read Group fields. MarkDuplicatesSpark currently \
-             requires reads to be labeled with read group tags, please add read groups tags to \
-             your reads",
-        ));
-    }
-    // `constructLibraryIndex`, there too.
-    library_index_refusal(libraries.len())?;
-    // `querynameSortReadsIfNecessary`, the first of the tasks.
-    if let Some(message) = unshuffled.filter(|_| !grouped) {
-        let late = false;
-        return Err(failure(md::TaskFailure { message, late }));
-    }
+    on_the_driver()?;
+    let settings = settings.map_err(write_job)?;
     // A refusal that prints the reads of a name finds them by a third traversal.
     let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
         let mut found: Vec<Option<String>> = vec![None; ordinals.len()];
@@ -7152,8 +7170,20 @@ fn mark_arguments(
     if remove_sequencing && tagging == md::Tagging::DontTag {
         tagging = md::Tagging::OpticalOnly;
     }
-    let regex = md::ReadNameRegex::from_arg(read_name_regex)
-        .map_err(|error| Thrown::non_user("java.util.regex.PatternSyntaxException", error))?;
+    let regex = md::ReadNameRegex::from_arg(read_name_regex).map_err(|error| {
+        // `ReadNameParser` compiles it at the first name, in the job that writes.
+        let given = read_name_regex.unwrap_or_default();
+        match gatk_engine::java_regex::Pattern::compile(given) {
+            Err(refused) => task_failed(Thrown::non_user(refused.java_class(), refused.message())),
+            Ok(_) => Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "--read-name-regex {given} is one this port does not read: {error}. This \
+                         message is the port's own and not GATK's."
+                ),
+            ),
+        }
+    })?;
     Ok(md::MarkArguments {
         scoring: match scalar(parser, "duplicate-scoring-strategy").as_deref() {
             Some("TOTAL_MAPPED_REFERENCE_LENGTH") => md::Scoring::TotalMappedReferenceLength,
@@ -7391,33 +7421,30 @@ fn write_spark_streamed(
         }
         Ok(record)
     });
-    written_as_read(records, |records| {
-        let parts: Reads<_> = if streams_spark_output(parser) {
-            Box::new(records.map(|record| Ok((0, Some(record?.into())))))
-        } else {
-            let taken = take_reads(parser, None, records, output).map_err(write_job)?;
-            partition_reads(taken, 1, None, output)?
-        };
-        let (mut ordinal, mut partition) = (0, 0);
-        let parts = parts.filter_map(|part| match part {
-            Ok((_, record)) => {
-                let record = record?;
-                if let Some((_, next)) = starts.borrow_mut().pop_front_if(|(at, _)| *at == ordinal)
-                {
-                    partition = next;
-                }
-                ordinal += 1;
-                Some(Ok((partition, Some(record))))
+    let parts: Reads<_> = if streams_spark_output(parser) {
+        Box::new(records.map(|record| Ok((0, Some(record?.into())))))
+    } else {
+        let taken = take_reads(parser, None, records, output).map_err(write_job)?;
+        partition_reads(taken, 1, None, output)?
+    };
+    let (mut ordinal, mut partition) = (0, 0);
+    let parts = parts.filter_map(|part| match part {
+        Ok((_, record)) => {
+            let record = record?;
+            if let Some((_, next)) = starts.borrow_mut().pop_front_if(|(at, _)| *at == ordinal) {
+                partition = next;
             }
-            Err(refusal) => Some(Err(refusal)),
-        });
-        let missed = std::iter::once_with(|| cuts.borrow().missed().map(Err)).flatten();
-        let parts = std::iter::once(Ok((0, None)))
-            .chain(parts)
-            .chain(missed)
-            .chain((last > 0).then_some(Ok((last, None))));
-        write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
-    })
+            ordinal += 1;
+            Some(Ok((partition, Some(record))))
+        }
+        Err(refusal) => Some(Err(refusal)),
+    });
+    let missed = std::iter::once_with(|| cuts.borrow().missed().map(Err)).flatten();
+    let parts = std::iter::once(Ok((0, None)))
+        .chain(parts)
+        .chain(missed)
+        .chain((last > 0).then_some(Ok((last, None))));
+    write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
 }
 
 /// [`write_spark_streamed`] of reads no one changes, whose filter looks at [`NO_BASES`].

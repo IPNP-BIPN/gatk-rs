@@ -208,7 +208,10 @@ pub fn differs(
     // The executor's own line, over what the run ends with.
     let in_a_task = expected.contains(" executor driver): ");
     let logged = !in_a_task || stderr.contains("ERROR Executor - Exception in task ");
-    let named = logged && (status != 3 || stderr.contains(class));
+    // The job that writes ends with no word of its cause, which only the log has.
+    let last = |start| stderr.lines().rfind(|line: &&str| line.contains(start));
+    let aborted = last("SparkException: ").is_some_and(|line| line.ends_with("Job aborted."));
+    let named = logged && !(in_a_task && aborted) && (status != 3 || stderr.contains(class));
     (exit != status || !named || !stderr.contains(message.trim_end())).then(|| {
         format!("{label}: {exit} for {status}\n  GATK {class}: {message}\n  port {stderr}")
     })
