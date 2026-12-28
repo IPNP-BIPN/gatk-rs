@@ -192,6 +192,32 @@ public class EdgesDump {
                     "HaplotypeCaller -R {I}/whole.fasta -I {I}/reads.bam -L chr1:150-300 -O {O}.vcf " + bound);
         }
 
+        // More of --debug-assembly-variants-out than the 128 KiB its writer, never closed on Spark, holds
+        // back: the name of the contig makes each record a long one.
+        final String wide = "c".repeat(600);
+        final String busy = one.substring(0, 12_000);
+        text("busy.fasta", ReferenceFilesDump.wrapped(wide, busy));
+        text("busy.fasta.fai", wide + "\t12000\t602\t60\t61\n");
+        text("busy.dict", "@HD\tVN:1.6\n@SQ\tSN:" + wide + "\tLN:12000\n");
+        sam("busy", "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:" + wide + "\tLN:12000\n"
+                + "@RG\tID:a\tSM:s\tLB:one\tPL:ILLUMINA\n" + halves(wide, busy, at -> at % 40 == 20, 101, 11_801));
+        add("spark-variants", "HaplotypeCallerSpark -R {I}/busy.fasta -I {I}/busy.bam -O {O}.vcf"
+                + " --debug-assembly-variants-out {O}.debug.vcf --spark-master local[1]");
+
+        add("caller-spark-interval", "HaplotypeCallerSpark -R {I}/whole.fasta -I {I}/reads.bam -L chr1:150-300"
+                + " -O {O}.vcf --alm-path {O}.alm --alm-interval chr1:nowhere --spark-master local[1]");
+
+        // Regions over the shards of 300 bases, some of which no read is in.
+        final java.util.function.IntPredicate variants = at -> at > 1000 && (at % 300 == 3 || at % 300 == 297);
+        sam("gaps", header.replace("SM:t", "SM:s") + halves("chr1", one, variants, 1001, 2101) + halves("chr1", one, variants, 4001, 5101));
+        for (final String mode : List.of("", " --strict", " --shuffle", " --strict --shuffle")) {
+            for (final String more : List.of("", " -ERC GVCF")) {
+                add("spark-shards" + (mode + more).replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
+                        + " -I {I}/gaps.bam -L chr1:1-6000 --read-shard-size 300 -O {O}.vcf --create-output-variant-index"
+                        + " false --debug-assembly-region-state {O}.state --spark-master local[1]" + mode + more);
+            }
+        }
+
         for (final var file : Files.list(DIR.resolve("in")).sorted().toList()) {
             System.out.println("file " + file.getFileName() + "=" + Base64.getEncoder().encodeToString(Files.readAllBytes(file)));
         }
@@ -221,6 +247,9 @@ public class EdgesDump {
         } catch (final Throwable e) {
             answer = e.getClass().getName() + ":"
                     + ReferenceQueryDump.escape(String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>"));
+            if (name.startsWith("caller-")) {
+                System.out.println("left " + name + "\t" + ReferenceFilesDump.written(out, DIR));
+            }
         }
         System.out.println("run " + name + "\t" + answer);
         ReferenceFilesDump.remove(out);
@@ -238,6 +267,22 @@ public class EdgesDump {
     static String read(final String name, final String contig, final int start, final String bases, final String group) {
         return name + "\t0\t" + contig + "\t" + start + "\t60\t50M\t*\t0\t0\t" + bases.substring(start - 1, start + 49)
                 + "\t" + "I".repeat(50) + "\tRG:Z:" + group + "\n";
+    }
+
+    /** Reads of 50 bases every five, each second one with another base where `varies` says so. */
+    static String halves(final String contig, final String bases, final java.util.function.IntPredicate varies,
+            final int from, final int to) {
+        final StringBuilder other = new StringBuilder(bases);
+        for (int at = from; at < to + 50; at++) {
+            if (varies.test(at)) {
+                other.setCharAt(at - 1, "CGTA".charAt("ACGT".indexOf(bases.charAt(at - 1))));
+            }
+        }
+        final StringBuilder reads = new StringBuilder();
+        for (int at = from; at < to; at += 5) {
+            reads.append(read("h" + at, contig, at, at % 10 == 1 ? bases : other.toString(), "a"));
+        }
+        return reads.toString();
     }
 
     /** A BAM and its index from the text of a SAM. */

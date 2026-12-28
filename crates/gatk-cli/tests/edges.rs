@@ -14,7 +14,11 @@ fn each_edge_is_answered_as_gatk_does() {
     let root = dir.path().canonicalize().expect("a folder");
     let input = root.join("in");
     let (cases, runs) = dumped::read(&golden, &input);
-    assert!(runs.len() >= 68, "{} runs", runs.len());
+    assert!(runs.len() >= 92, "{} runs", runs.len());
+    let left: std::collections::HashMap<_, _> = (golden.lines())
+        .filter_map(|row| row.strip_prefix("left ")?.split_once('\t'))
+        .collect();
+    assert!(left.len() >= 6, "{left:?}");
 
     let wrong: Vec<String> = (runs.par_iter().enumerate())
         .filter_map(|(at, (case, expected))| {
@@ -25,7 +29,11 @@ fn each_edge_is_answered_as_gatk_does() {
                     .replace("{O}", out.join("o").to_str().expect("a path"))
             });
             let arguments: Vec<String> = words.collect();
-            dumped::differs(case, &arguments, expected, &out, root.to_str()?)
+            let root = root.to_str()?;
+            dumped::differs(case, &arguments, expected, &out, root).or_else(|| {
+                let (ours, theirs) = (dumped::written(&out, root), left.get(case)?);
+                (ours != *theirs).then(|| format!("{case}: left {ours} for {theirs}"))
+            })
         })
         .collect();
     assert!(

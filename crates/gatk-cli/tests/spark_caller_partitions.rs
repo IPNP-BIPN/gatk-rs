@@ -135,6 +135,8 @@ fn expected<'a>(label: &str, message: &'a str) -> &'a str {
         "pipeline-reducers-3" => {
             "ReadsPipelineSpark -ERC GVCF or --shuffle over reads that Spark sorts"
         }
+        // The dump has the message of the cause, and GATK prints the one around it: `edges` has it.
+        "debug-bad-interval" => "Problem parsing start/end value in interval string. Value was: x",
         // GATK refuses these too, in the index it writes along with a file it never closes.
         _ if own_refusal(label) => "GATK never closes it, and",
         _ => message,
@@ -202,8 +204,10 @@ fn the_blocks_end_where_the_partitions_do() {
         if let Some(message) =
             (errors.get(label).copied()).or_else(|| (*label == "pipeline-reducers-3").then_some(""))
         {
-            return (status != 3 || !stderr.contains(expected(label, message)))
-                .then(|| format!("{label}: {} {}", status, stderr));
+            let user = *label == "debug-bad-interval";
+            return (status != if user { 2 } else { 3 }
+                || !stderr.contains(expected(label, message)))
+            .then(|| format!("{label}: {} {}", status, stderr));
         }
         if status != 0 {
             return Some(format!("{label}: {} {}", status, stderr));
@@ -242,6 +246,40 @@ fn the_blocks_end_where_the_partitions_do() {
              -ERC GVCF --known-sites {root}/in/known.vcf --bam-partition-size {size}"
         ))
     };
+    // What the port refuses of several partitions, by the message each refusal has, and what those
+    // cost nothing.
+    let text = run(format!(
+        "PrintReads -I {root}/in/reads.bam -O {root}/in/reads.sam"
+    ));
+    assert_eq!(text.status, 0, "{}", text.stderr);
+    for (reads, rest, refused) in [
+        (
+            "bam",
+            "--graph-output {root}/g",
+            Some("--graph-output on a"),
+        ),
+        (
+            "sam",
+            "--graph-output {root}/g",
+            Some("--graph-output on a"),
+        ),
+        ("sam", "-ERC GVCF", Some("over a SAM or CRAM that")),
+        ("sam", "--shuffle", Some("over a SAM or CRAM that")),
+        ("sam", "", None),
+    ] {
+        let rest = rest.replace("{root}", &root.to_string());
+        let line = format!(
+            "HaplotypeCallerSpark -I {root}/in/reads.{reads} -R {root}/in/ref.fasta \
+             -O {root}/refused.g.vcf --bam-partition-size 35000 {rest}"
+        );
+        let ended = run(line.trim_end().to_string());
+        let said = refused.is_none_or(|text| ended.stderr.contains(text));
+        assert!(
+            said && ended.status == if refused.is_some() { 3 } else { 0 },
+            "{line}: {}",
+            ended.stderr
+        );
+    }
     let (cut, whole) = (piped(35000), piped(0));
     assert!(
         cut.status == 3 && cut.stderr.contains("PortLimitation"),

@@ -263,7 +263,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `GtfToBed` | assembly-caller | oracle-backed | gtf-to-bed | 1 | t=2, 19/19 rows (100%) | 0.002 / 0.054 |
 | `HaplotypeBasedVariantRecaller` | assembly-caller | oracle-backed | haplotype-based-variant-recaller | 1 | t=2, 46/46 rows (100%) | 0.054 / 0.968 |
 | `HaplotypeCaller` | assembly-caller | oracle-backed | argument-limits, callers-all-annotations, edges, gkl-pdhmm, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-dragen-end-to-end, hc-draw-order, hc-end-to-end, hc-error-correction, hc-flow, hc-gvcf-end-to-end, hc-linked-graph, hc-pdhmm, hc-pedigree, hc-pileup, hc-ploidy, hc-resources, read-inputs, reference-files, side-files | 26 | t=2, 54/54 rows (100%) | 0.025 / 0.315 |
-| `HaplotypeCallerSpark` | assembly-caller | oracle-backed | spark-caller-partitions, spark-walkers | 2 | t=2, 56/56 rows (100%) | not measured |
+| `HaplotypeCallerSpark` | assembly-caller | oracle-backed | edges, spark-caller-partitions, spark-walkers | 3 | t=2, 56/56 rows (100%) | not measured |
 | `HtsgetReader` | unclassified | oracle-backed | htsget-reader | 1 | t=2, 12/12 rows (100%) | not measured |
 | `IndexFeatureFile` | unclassified | oracle-backed | damaged-files, edges, evidence-files, index-feature-file, tool-argument-declarations, tool-argument-enums | 6 | t=2, 10/10 rows (100%) | 0.002 / 0.063 |
 | `JointGermlineCNVSegmentation` | sv-caller | oracle-backed | joint-germline-cnv-segmentation, multi-variant-walker, port-limitations | 3 | t=2, 29/29 rows (100%) | 0.003 / 0.065 |
