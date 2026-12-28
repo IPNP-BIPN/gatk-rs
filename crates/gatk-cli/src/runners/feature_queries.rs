@@ -218,12 +218,9 @@ fn walk(
             }
             Index::BlockCompressed(reader) => {
                 for line in reader.query_name(contig, start - 1, end) {
-                    let line = line.map_err(|error| match error {
-                        TabixReadError::Io(error) => broken_input(path, error),
-                        TabixReadError::NumberFormat(_) => {
-                            Thrown::non_user("java.lang.NumberFormatException", error.message())
-                        }
-                        _ => Thrown::non_user(PORT_FAILURE, error.message()),
+                    let line = line.map_err(|error| {
+                        unread_query(path, &error)
+                            .unwrap_or_else(|| Thrown::non_user(PORT_FAILURE, error.message()))
                     })?;
                     match read(&String::from_utf8_lossy(&line))? {
                         (_, false) => return Ok(()),
@@ -253,6 +250,43 @@ pub(super) fn unqueried(source: &str, (contig, start, end): (&str, i32, i32)) ->
 /// [`unqueried`] of `FeatureDataSource`, for the interval it was asked for and not for what it reads.
 fn unprefetched(path: &str, asked: (&str, i32, i32)) -> Thrown {
     unqueried(&format!("file {}", absolute_path(path)), asked)
+}
+
+/// What the reader of a tabix index throws by itself, before the codec has the line: nothing catches
+/// it. `None` for what htsjdk has no exception of its own for.
+fn unread_query(path: &str, error: &TabixReadError) -> Option<Thrown> {
+    use htsjdk_bgzf::read::BgzfError;
+    let error = match error {
+        TabixReadError::NumberFormat(_) => {
+            let class = "java.lang.NumberFormatException";
+            return Some(Thrown::non_user(class, error.message()));
+        }
+        TabixReadError::Io(error) => error.get_ref()?.downcast_ref::<BgzfError>()?,
+        _ => return None,
+    };
+    let file = java_absolute_path(path);
+    let what = match error {
+        BgzfError::InvalidFilePointer(_) | BgzfError::UnexpectedBlockLength(_) => {
+            format!("java.io.IOException: {error} for {file}")
+        }
+        BgzfError::IncorrectHeaderSize => format!("java.io.IOException: {error}: {file}"),
+        BgzfError::PrematureEnd => {
+            let class = "htsjdk.samtools.FileTruncatedException";
+            return Some(Thrown::non_user(class, format!("{error}: {file}")));
+        }
+        // The words are the inflater's.
+        // shortcut: those of the file's first damaged block, whichever the query met; upgrade if a
+        // file with two is ever measured.
+        _ => {
+            let bytes = std::fs::read(path).ok()?;
+            let damage = gatk_tools::damaged_input::of_blocks(&bytes, &file).1?;
+            return Some(Thrown::non_user(damage.class, damage.message));
+        }
+    };
+    Some(Thrown::non_user(
+        "htsjdk.samtools.util.RuntimeIOException",
+        what,
+    ))
 }
 
 /// The lines of `block`: none in one that ends before it starts.
@@ -290,22 +324,8 @@ impl Index {
             }
             Index::BlockCompressed(reader) => {
                 for line in reader.query_name(contig, start - 1, end) {
-                    let line = line.map_err(|error| match error {
-                        // Of the reader itself, before the codec has the line: nothing catches it.
-                        TabixReadError::NumberFormat(_) => {
-                            Thrown::non_user("java.lang.NumberFormatException", error.message())
-                        }
-                        // The index sends the reader to where no block is.
-                        _ if error.message().contains("Invalid file pointer") => Thrown::non_user(
-                            "htsjdk.samtools.util.RuntimeIOException",
-                            format!(
-                                "java.io.IOException: {} for {}",
-                                error.message(),
-                                java_absolute_path(path)
-                            ),
-                        ),
-                        _ => unread(),
-                    })?;
+                    let line =
+                        line.map_err(|error| unread_query(path, &error).unwrap_or_else(unread))?;
                     if !take(0, &gatk_engine::vcf_text::latin1(&line))? {
                         break;
                     }

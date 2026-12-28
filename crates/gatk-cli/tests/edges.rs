@@ -14,7 +14,7 @@ fn each_edge_is_answered_as_gatk_does() {
     let root = dir.path().canonicalize().expect("a folder");
     let input = root.join("in");
     let (cases, runs) = dumped::read(&golden, &input);
-    assert!(runs.len() >= 92, "{} runs", runs.len());
+    assert!(runs.len() >= 110, "{} runs", runs.len());
     let left: std::collections::HashMap<_, _> = (golden.lines())
         .filter_map(|row| row.strip_prefix("left ")?.split_once('\t'))
         .collect();

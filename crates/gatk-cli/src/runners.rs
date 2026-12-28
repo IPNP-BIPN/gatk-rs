@@ -33523,6 +33523,19 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
 }
 
 #[cfg(test)]
+mod walk_failure_tests {
+    use super::walk_failure;
+
+    /// `Throwable.toString` of an exception without a message is its class, with no colon.
+    #[test]
+    fn an_exception_without_a_message_is_its_class_alone() {
+        let thrown = walk_failure(None, "java.lang.NullPointerException", "null".to_string());
+        assert_eq!(thrown.class, "java.lang.NullPointerException");
+        assert_eq!(thrown.message, None);
+    }
+}
+
+#[cfg(test)]
 mod on_the_fly_index_tests {
     use super::OnTheFlyIndex;
 

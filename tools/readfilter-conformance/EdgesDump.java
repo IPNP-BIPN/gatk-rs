@@ -25,7 +25,7 @@ import org.broadinstitute.hellbender.utils.Utils;
 
 public class EdgesDump {
 
-    static final int LONG = 140_000;
+    static final int LONG = 400_000;
     static final Path DIR = Path.of("edges-dump").toAbsolutePath();
     static final Map<String, String> CASES = new LinkedHashMap<>();
 
@@ -46,24 +46,27 @@ public class EdgesDump {
     public static void main(final String[] args) throws Exception {
         ReferenceFilesDump.remove(DIR);
         Files.createDirectories(DIR.resolve("in"));
-        final String one = bases(LONG, 3);
+        // The same 6,000 bases over and over, which a compressed golden holds once.
+        final String one = bases(6000, 3).repeat(LONG / 6000 + 1).substring(0, LONG);
         final String two = bases(500, 5);
 
-        // The reference ends in the middle of chr1, past the first 65,536 bases a reader may hold.
+        // The reference ends in the middle of chr1, past the first 262,144 bases a reader may hold.
         final String fasta = ReferenceFilesDump.wrapped("chr1", one) + ReferenceFilesDump.wrapped("chr2", two);
         final int lines = (LONG + 59) / 60;
         final String index = "chr1\t" + LONG + "\t6\t60\t61\n"
                 + "chr2\t500\t" + (6 + LONG + lines + 6) + "\t60\t61\n";
         final String dictionary = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:" + LONG + "\n@SQ\tSN:chr2\tLN:500\n";
         for (final String name : List.of("whole", "cut")) {
-            text(name + ".fasta", name.equals("cut") ? fasta.substring(0, 100_000) : fasta);
+            text(name + ".fasta", name.equals("cut") ? fasta.substring(0, 267_389) : fasta);
             text(name + ".fasta.fai", index);
             text(name + ".dict", dictionary);
         }
         final String near = call("chr1", one, 200);
-        final String block = "chr1\t110000\t.\t" + one.charAt(109_999) + "\t<NON_REF>\t.\t.\tEND=110050\t"
+        final String block = "chr1\t350000\t.\t" + one.charAt(349_999) + "\t<NON_REF>\t.\t.\tEND=350050\t"
                 + "GT:DP:GQ:MIN_DP:PL\t0/0:30:60:30:0,60,900\n";
-        gvcf("far-call", near + call("chr1", one, 110_000));
+        gvcf("far-call", near + call("chr1", one, 350_000));
+        // Within 65,536 bases of each other, and the second past the end of the cut one.
+        gvcf("near-calls", call("chr1", one, 230_000) + call("chr1", one, 264_000));
         gvcf("far-block", near + block);
         gvcf("other-contig", near + call("chr2", two, 200));
         for (final int past : new int[] {0, 1, 10, 11}) {
@@ -73,7 +76,7 @@ public class EdgesDump {
             gvcf("block-past-" + past, near + "chr1\t" + at + "\t.\tA\t<NON_REF>\t.\t.\tEND=" + at + "\t"
                     + "GT:DP:GQ:MIN_DP:PL\t0/0:30:60:30:0,60,900\n");
         }
-        for (final String input : List.of("far-call", "far-block", "other-contig")) {
+        for (final String input : List.of("far-call", "far-block", "near-calls", "other-contig")) {
             for (final String reference : List.of("whole", "cut")) {
                 add("genotype-" + input + "-" + reference,
                         "GenotypeGVCFs -R {I}/" + reference + ".fasta -V {I}/" + input + ".vcf -O {O}.vcf");
@@ -138,13 +141,78 @@ public class EdgesDump {
             add("intervals-" + name, "CountReads -I {I}/reads.bam -L {I}/" + name);
         }
 
+        // A mask and an evidence file whose index is good, and one line or one block of them is not.
+        for (final String kind : List.of("bed", "baf.txt")) {
+            final StringBuilder many = new StringBuilder();
+            for (int at = 0; at < 5700; at++) {
+                many.append("chr1\t").append(100_000 + at * 47).append('\t')
+                        .append(kind.equals("bed") ? 100_010 + at * 47 : "0.5").append('\t').append("m".repeat(96)).append('\n');
+            }
+            final String text = many.toString();
+            final byte[] good = blocks(text);
+            // Past the 512,000 characters its reader takes as it opens it: the tenth block, where the line is.
+            int tenth = 0;
+            for (int passed = 0; passed < 9; passed++) {
+                tenth += (good[tenth + 16] & 0xff) + ((good[tenth + 17] & 0xff) << 8) + 1;
+            }
+            final byte[] torn = good.clone();
+            torn[tenth + 60] ^= 0x55;
+            final byte[] magic = good.clone();
+            magic[tenth] ^= 0x55;
+            final byte[] small = good.clone();
+            small[tenth + 16] = 3;
+            small[tenth + 17] = 0;
+            final Map<String, byte[]> files = new LinkedHashMap<>();
+            files.put("good", good);
+            files.put("word", blocks(text.replace("\t349993\t", "\t3499x3\t")));
+            files.put("torn", torn);
+            files.put("magic", magic);
+            files.put("small", small);
+            files.put("cut", java.util.Arrays.copyOf(good, tenth + 60));
+            files.put("stub", java.util.Arrays.copyOf(good, tenth + 7));
+            files.put("ended", java.util.Arrays.copyOf(good, tenth));
+            for (final var file : files.entrySet()) {
+                final String path = "index-" + file.getKey() + "." + kind + ".gz";
+                Files.write(DIR.resolve("in/" + path), file.getValue());
+                new Main().instanceMain(new String[] {"IndexFeatureFile", "-I", DIR.resolve("in/index-good." + kind + ".gz").toString(),
+                        "-O", DIR.resolve("in/" + path + ".tbi").toString()});
+                add("features-" + path, kind.equals("bed")
+                        ? "VariantFiltration -V {I}/far-call.vcf --mask {I}/" + path + " -O {O}.vcf"
+                        : "PrintSVEvidence -F {I}/" + path + " -L chr1:349000-351000 --sequence-dictionary {I}/whole.dict"
+                                + " -O {O}.baf.txt");
+            }
+        }
+
+        // An index of a reference that does not read, or is another's.
+        final Map<String, String> indexes = new LinkedHashMap<>();
+        indexes.put("good", "chr1\t300\t6\t60\t61\n");
+        indexes.put("huge", "chr1\t99999999999999999999\t6\t60\t61\n");
+        indexes.put("wide", "chr1\t300\t6\t99999999999\t61\n");
+        indexes.put("four", "chr1\t300\t6\t60\n");
+        indexes.put("twice", "chr1\t300\t6\t60\t61\nchr1\t300\t6\t60\t61\n");
+        indexes.put("unended", "chr1\t300\t6\t60\t61");
+        indexes.put("other", "chr2\t300\t6\t60\t61\n");
+        indexes.put("longer", "chr1\t301\t6\t60\t61\n");
+        indexes.put("more", "chr1\t300\t6\t60\t61\nchr2\t300\t317\t60\t61\n");
+        for (final var of : indexes.entrySet()) {
+            text("fai-" + of.getKey() + ".fasta", ReferenceFilesDump.wrapped("chr1", one.substring(0, 300)));
+            text("fai-" + of.getKey() + ".fasta.fai", of.getValue());
+            text("fai-" + of.getKey() + ".dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:300\n");
+            add("fai-" + of.getKey(), "CountReads -I {I}/past0.bam -R {I}/fai-" + of.getKey() + ".fasta");
+        }
+
         // Shards whose name says they are block-compressed, and a record the conventional way cannot read.
         text("plain.vcf.gz", GVCF + near);
         Files.write(DIR.resolve("in/shard1.vcf.gz"), blocks(GVCF + near));
         Files.write(DIR.resolve("in/shard2.vcf.gz"), blocks(GVCF + call("chr2", two, 200)));
         Files.write(DIR.resolve("in/bad.vcf.gz"), blocks(GVCF + "chr2\tnowhere\t.\tA\tC\t.\t.\t.\tGT\t0/1\n"));
+        final ByteArrayOutputStream zipped = new ByteArrayOutputStream();
+        try (final var out = new java.util.zip.GZIPOutputStream(zipped)) {
+            out.write((GVCF + call("chr2", two, 200)).getBytes(StandardCharsets.UTF_8));
+        }
+        Files.write(DIR.resolve("in/gzipped.vcf.gz"), zipped.toByteArray());
         for (final String type : List.of("BLOCK", "CONVENTIONAL", "AUTOMATIC")) {
-            for (final String second : List.of("shard2", "plain", "bad")) {
+            for (final String second : List.of("shard2", "plain", "bad", "gzipped")) {
                 add("gather-" + type + "-" + second, "GatherVcfsCloud -I {I}/shard1.vcf.gz -I {I}/" + second
                         + ".vcf.gz -O {O}.vcf.gz --gather-type " + type
                         // Its places depend on the deflater.
