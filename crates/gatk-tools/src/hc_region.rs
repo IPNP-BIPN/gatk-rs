@@ -1397,7 +1397,7 @@ fn engine_failure(error: crate::genotyping_engine::EngineError) -> RegionAssembl
 pub fn qualified_class(class: &str) -> String {
     match class {
         "GATKException" => "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
-        short if !short.contains('.') => format!("java.lang.{short}"),
+        short if !short.contains(['.', ':']) => format!("java.lang.{short}"),
         full => full.to_string(),
     }
 }

@@ -662,7 +662,8 @@ fn a_pileup_is_written_in_the_parts_of_its_partitions() {
     assert_eq!(parts.concat(), whole[0]);
     let two = pile(&[&cut[..], &["--num-reducers", "2"]].concat());
     assert_eq!(two.len(), 2);
-    assert_eq!(two[0], parts[..parts.len() / 2].concat());
+    // Which partitions go to which file is Spark's to deal out: the `edges` suite has GATK's.
+    assert!(two[0].starts_with(&parts[0]));
     // A shuffle gives the shards out by their hash.
     let shuffled = pile(&[&cut[..], &["--shuffle", "true"]].concat());
     assert_eq!(shuffled.len(), parts.len());
@@ -676,6 +677,15 @@ fn a_pileup_is_written_in_the_parts_of_its_partitions() {
         lines
     };
     assert_eq!(sorted(&shuffled), sorted(&whole));
+    assert_eq!(sorted(&two), sorted(&whole));
+    // The port knows the partitions of a BAM alone, and says so of another format.
+    let out = scratch("text-parts");
+    let output = out.to_string_lossy();
+    let args = [&["PileupSpark", "-I", "{in}", "-O", &output], &cut[..]].concat();
+    let (status, stderr, _) = run("text-parts", &sam, &args);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.contains("a SAM or CRAM, in several"), "{stderr}");
+    assert!(!out.exists());
 }
 
 /// A read whose CIGAR starts with a deletion, once no filter is there to drop it, is GATK's
@@ -995,7 +1005,7 @@ fn a_contig_one_side_lacks_is_refused_where_it_is_looked_up() {
             &narrow,
             true,
             3,
-            unread,
+            WRITING.trim_end(),
         ),
         (
             "PrintReadsSpark -O {bam}",

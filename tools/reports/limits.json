@@ -1254,12 +1254,12 @@
       "why": "A reference block ends where a partition of the calls ends, and the pipeline's come from Spark's RangePartitioner, which samples them."
     },
     {
-      "file": "crates/gatk-cli/src/runners/haplotype_caller.rs",
-      "match": "HaplotypeCallerSpark -ERC GVCF or --shuffle over a SAM or CRAM",
-      "tools": "HaplotypeCallerSpark",
-      "arguments": "-ERC GVCF or --shuffle over a SAM or CRAM above --bam-partition-size",
+      "file": "crates/gatk-cli/src/runners_spark.rs",
+      "match": "a SAM or CRAM, in several partitions, which show in what this",
+      "tools": "the Spark tools whose output shows the partitions: HaplotypeCallerSpark -ERC GVCF or --shuffle, PileupSpark, PrintReadsSpark, SortSamSpark and MarkDuplicatesSpark",
+      "arguments": "a SAM or CRAM above --bam-partition-size",
       "reason": "not-reproduced",
-      "why": "The blocks end where the input's splits end; the port knows those of a BAM."
+      "why": "The output is cut where the input's splits end; the port knows those of a BAM."
     },
     {
       "file": "crates/gatk-cli/src/runners_spark.rs",

@@ -910,7 +910,6 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             f1r2_files = output.f1r2_files;
             (output.callable_sites, None)
         }
-        Err(error) if error.class == PORT_LIMITATION => return Err(limitation(&error.message)),
         Err(error) => (
             0,
             Some(super::walk_failure(

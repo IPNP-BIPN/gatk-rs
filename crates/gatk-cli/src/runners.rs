@@ -657,6 +657,11 @@ fn walk_failure(refused: Option<Thrown>, class: &str, message: String) -> Thrown
             message: None,
             ..Thrown::non_user(java_class_name(class), "")
         },
+        _ if class == PORT_LIMITATION && !message.contains("the port's own") => {
+            let message = message.trim_end_matches('.');
+            let own = "This message is the port's own and not GATK's.";
+            Thrown::non_user(PORT_LIMITATION, format!("{message}. {own}"))
+        }
         _ => Thrown::non_user(java_class_name(class), message),
     }
 }
@@ -2698,10 +2703,14 @@ pub(crate) fn damaged_blocks(path: &str, error: htsjdk_bgzf::read::BgzfError) ->
     }
 }
 
-/// What `FeatureDataSource` says of a block compressed VCF whose codec or header it cannot read;
-/// `None` for another file.
+/// What `FeatureDataSource` says of a block compressed file whose codec or header it cannot read;
+/// `None` for one it opens.
 fn unopened_feature(input: &str) -> Option<Thrown> {
-    if !input.contains(".vcf") || std::fs::metadata(input).is_ok_and(|file| file.len() == 0) {
+    if !input.contains(".vcf") {
+        return gatk_tools::damaged_input::ends_as_it_opens(input.as_ref())
+            .then(|| unread_feature_header(input));
+    }
+    if std::fs::metadata(input).is_ok_and(|file| file.len() == 0) {
         return None;
     }
     let read = crate::picard::inflating(input)
@@ -33516,6 +33525,19 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         )
     })?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod walk_failure_tests {
+    use super::walk_failure;
+
+    /// `Throwable.toString` of an exception without a message is its class, with no colon.
+    #[test]
+    fn an_exception_without_a_message_is_its_class_alone() {
+        let thrown = walk_failure(None, "java.lang.NullPointerException", "null".to_string());
+        assert_eq!(thrown.exception, "java.lang.NullPointerException");
+        assert_eq!(thrown.message, None);
+    }
 }
 
 #[cfg(test)]
