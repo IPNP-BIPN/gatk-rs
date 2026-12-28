@@ -764,3 +764,187 @@ impl BamIndex {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A contig as `(bin, declared chunks, chunks)` and its linear index.
+    type Written<'a> = (&'a [(i32, i32, &'a [(u64, u64)])], &'a [u64]);
+
+    fn bai(contigs: &[Written]) -> Vec<u8> {
+        let mut bytes = b"BAI\x01".to_vec();
+        bytes.extend((contigs.len() as i32).to_le_bytes());
+        for (bins, linear) in contigs {
+            bytes.extend((bins.len() as i32).to_le_bytes());
+            for (bin, held, chunks) in *bins {
+                bytes.extend([bin.to_le_bytes(), held.to_le_bytes()].concat());
+                bytes.extend(
+                    (chunks.iter()).flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()].concat()),
+                );
+            }
+            bytes.extend((linear.len() as i32).to_le_bytes());
+            bytes.extend(linear.iter().flat_map(|at| at.to_le_bytes()));
+        }
+        bytes
+    }
+
+    const TWO: &[Written] = &[
+        (
+            &[
+                (0, 0, &[]),
+                (4681, 1, &[(100, 200)]),
+                (4682, 1, &[(200, 300)]),
+                (4683, 1, &[(300, 400)]),
+                (MAX_BINS, 2, &[(1, 2), (7, 3)]),
+            ],
+            &[100, 200, 300],
+        ),
+        (&[(4681, 1, &[(400, 500)])], &[400, 450]),
+    ];
+
+    fn said<T>(result: Result<T, ReadsError>) -> String {
+        match result.err().expect("a refusal") {
+            ReadsError::Thrown { class, message } => format!("{class}: {message}"),
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_contig_is_read_as_the_whole_is() {
+        let index = Bai::new(bai(TWO), "x.bai", Through::Memory);
+        for contig in 0..2 {
+            let whole = index.contig(contig, Some(60_000)).unwrap().unwrap();
+            for start in [-1, 0, 1, 16_384, 16_385, 32_768, 32_769, 49_152, 49_153] {
+                for end in [-1, 0, 1, 16_384, 16_385, 32_769, 49_152, 60_000] {
+                    if region_to_bins(start, end).is_none() {
+                        continue;
+                    }
+                    let part = index.read_contig(contig, Some(60_000), Some((start, end)));
+                    let part = part.unwrap();
+                    let chunks = part.overlapping(start, end);
+                    assert_eq!(chunks, whole.overlapping(start, end), "{start}-{end}");
+                    // Only the windows of the region are read, all of them to the end without one.
+                    let windows = whole.linear.len() as i32;
+                    let last = match end > 0 {
+                        true => ((end - 1) / 16_384).min(windows - 1),
+                        false => windows - 1,
+                    };
+                    let first = (start - 1).max(0) / 16_384;
+                    if first < windows {
+                        assert_eq!(part.linear.len() as i32, last + 1, "{start}-{end}");
+                        assert_eq!(
+                            part.linear[first as usize..],
+                            whole.linear[first as usize..=last as usize]
+                        );
+                    }
+                }
+            }
+        }
+        let first = index.span(0, Some(60_000), (1, 100)).unwrap();
+        assert_eq!((first[0].start, first[0].end, first.len()), (100, 200, 1));
+    }
+
+    #[test]
+    fn a_window_past_the_linear_index_is_not_looked_for() {
+        // The linear index declares three windows and holds two.
+        let mut bytes = bai(&TWO[..1]);
+        bytes.truncate(bytes.len() - 8);
+        let index = Bai::new(bytes, "x.bai", Through::Memory);
+        let read = |start, end| index.read_contig(0, None, Some((start, end)));
+        assert!(read(16_385, 16_385).is_ok());
+        assert!(said(read(32_769, 32_769)).starts_with(UNDERFLOW));
+        assert!(read(49_153, 49_153).is_ok());
+        assert!(said(read(1, 0)).starts_with(UNDERFLOW));
+    }
+
+    #[test]
+    fn the_bins_past_the_last_are_not_read() {
+        // Nothing asks for bin 37449, so what it declares is not looked at.
+        let last = MAX_BINS - 1;
+        let read = |bin: i32, held: i32| {
+            Bai::new(bai(&[(&[(bin, held, &[])], &[])]), "", Through::Stream)
+                .read_contig(0, None, None)
+                .map(|index| index.bins.len())
+        };
+        assert_eq!(read(last, -1).unwrap(), 1);
+        assert!(said(read(last - 1, -1)).contains("Illegal Capacity: -1"));
+        assert_eq!(read(0, 0).unwrap(), 1);
+        assert!(said(read(-1, 0)).contains("bitIndex < 0: -1"));
+    }
+
+    #[test]
+    fn a_skip_ends_within_the_file() {
+        let skipped = |at, through, count| {
+            let mut file = Mapped {
+                bytes: &[0; 32],
+                at,
+                through,
+            };
+            file.skip(16, count).map(|()| file.at)
+        };
+        assert_eq!(skipped(0, Through::Memory, 0).unwrap(), 0);
+        assert_eq!(skipped(16, Through::Memory, -1).unwrap(), 0);
+        assert_eq!(skipped(0, Through::Memory, 2).unwrap(), 32);
+        assert!(said(skipped(15, Through::Memory, -1)).contains("newPosition < 0: (-1 < 0)"));
+        assert!(said(skipped(1, Through::Memory, 2)).contains("newPosition > limit: (33 > 32)"));
+        assert_eq!(skipped(1, Through::Stream, 2).unwrap(), 33);
+        assert_eq!(skipped(16, Through::Stream, -1).unwrap(), 16);
+    }
+
+    #[test]
+    fn the_counts_are_those_of_the_last_bin() {
+        let index = Bai::new(bai(TWO), "x.bai", Through::Memory);
+        let counted = Counts {
+            aligned: 7,
+            unaligned: 3,
+        };
+        assert_eq!(index.counts(0).unwrap(), Some(counted));
+        assert_eq!(index.counts(1).unwrap(), Some(Counts::default()));
+        assert_eq!(index.counts(2).unwrap(), None);
+        let odd = bai(&[(&[(MAX_BINS, 1, &[(1, 2)])], &[])]);
+        let odd = Bai::new(odd, "x.bai", Through::Memory);
+        assert!(said(odd.counts(0)).contains("Unexpected number of metadata chunks 1"));
+        assert!(said(odd.contig(0, None).map(|_| ())).contains("metadata chunks 1"));
+    }
+
+    #[test]
+    fn the_last_window_is_the_last_contig_s_that_has_one() {
+        let last = |contigs: &[Written]| {
+            let index = Bai::new(bai(contigs), "x.bai", Through::Memory);
+            index.start_of_last_linear_bin().unwrap()
+        };
+        assert_eq!(last(TWO), Some(450));
+        assert_eq!(last(&[TWO[0], (&[], &[])]), Some(300));
+        assert_eq!(last(&[(&[], &[u64::MAX])]), None);
+        assert_eq!(last(&[(&[], &[])]), None);
+    }
+
+    #[test]
+    fn a_count_of_contigs_below_none_is_the_size_of_an_array() {
+        let opened = |contigs: i32| {
+            let bytes = [&b"BAI\x01"[..], &contigs.to_le_bytes()].concat();
+            Bai::opened(&bytes, "x.bai", Through::Memory)
+        };
+        assert_eq!(opened(-1).unwrap(), -1);
+        assert_eq!(said(opened(-3)), "java.lang.NegativeArraySizeException: -2");
+    }
+
+    #[test]
+    fn a_skip_past_the_blocks_meets_their_damage() {
+        let damage = thrown("damage", "here");
+        let skipped = |damage, chunks| {
+            let mut file = Blocks {
+                text: &[0; 32],
+                bare: false,
+                damage,
+                at: 0,
+            };
+            file.skip(chunks).map(|()| file.at)
+        };
+        assert_eq!(skipped(Some(&damage), 1).unwrap(), 16);
+        assert_eq!(skipped(Some(&damage), 2).unwrap(), 32);
+        assert_eq!(said(skipped(Some(&damage), 3)), "damage: here");
+        assert_eq!(skipped(None, 3).unwrap(), 32);
+    }
+}
