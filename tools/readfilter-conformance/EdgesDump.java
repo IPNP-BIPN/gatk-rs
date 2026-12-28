@@ -143,6 +143,26 @@ public class EdgesDump {
             add("intervals-" + name, "CountReads -I {I}/reads.bam -L {I}/" + name);
         }
 
+        // The parts a gzip header may have, one member after another, and one that ends or lies in them.
+        final byte[] first = "chr1\t190\t210\tm\n".getBytes(StandardCharsets.UTF_8);
+        final byte[] later = "chr1\t349000\t351000\tm\n".getBytes(StandardCharsets.UTF_8);
+        final Map<String, byte[]> members = new LinkedHashMap<>();
+        for (final String parts : List.of("", "x", "X", "n", "c", "nc", "h", "Xnch", "H", "XncH")) {
+            members.put("of-" + (parts.isEmpty() ? "none" : parts.replace("X", "long").replace("H", "bad")), member(parts, first));
+            members.put("then-" + (parts.isEmpty() ? "none" : parts.replace("X", "long").replace("H", "bad")),
+                    joined(member("", first), member(parts, later)));
+        }
+        final byte[] parts = member("Xnch", later);
+        for (final int cut : new int[] {9, 10, 11, 12, 100, 312, 314, 317, 318, 320, 322, 323, 324, 325, 330}) {
+            members.put("cut-" + cut, java.util.Arrays.copyOf(parts, cut));
+            members.put("then-cut-" + cut, joined(member("", first), java.util.Arrays.copyOf(parts, cut)));
+        }
+        for (final var member : members.entrySet()) {
+            Files.write(DIR.resolve("in/gz-" + member.getKey() + ".bed.gz"), member.getValue());
+            add("features-gz-" + member.getKey(), "VariantFiltration -V {I}/far-call.vcf --mask {I}/gz-" + member.getKey()
+                    + ".bed.gz -O {O}.vcf");
+        }
+
         // A mask and an evidence file whose index is good, and one line or one block of them is not.
         for (final String kind : List.of("bed", "baf.txt")) {
             final StringBuilder many = new StringBuilder();
@@ -173,6 +193,25 @@ public class EdgesDump {
             files.put("cut", java.util.Arrays.copyOf(good, tenth + 60));
             files.put("stub", java.util.Arrays.copyOf(good, tenth + 7));
             files.put("ended", java.util.Arrays.copyOf(good, tenth));
+            // The sizes a block tells: its own, at each bound of what a header and a footer need, and its text's.
+            files.put("head", java.util.Arrays.copyOf(good, tenth + 18));
+            for (final int size : new int[] {17, 18, 25, 26}) {
+                final byte[] sized = good.clone();
+                sized[tenth + 16] = (byte) (size - 1);
+                sized[tenth + 17] = 0;
+                // What it then takes for the size of its text.
+                java.util.Arrays.fill(sized, tenth + 18, tenth + 26, (byte) 0);
+                files.put("size" + size, sized);
+            }
+            final int last = tenth + (good[tenth + 16] & 0xff) + ((good[tenth + 17] & 0xff) << 8) - 3;
+            for (final int more : new int[] {-1, 1}) {
+                final byte[] told = good.clone();
+                told[last] += (byte) more;
+                files.put(more < 0 ? "fewer" : "more", told);
+            }
+            final byte[] negative = good.clone();
+            negative[last + 3] = (byte) 0x80;
+            files.put("negative", negative);
             for (final var file : files.entrySet()) {
                 final String path = "index-" + file.getKey() + "." + kind + ".gz";
                 Files.write(DIR.resolve("in/" + path), file.getValue());
@@ -201,6 +240,68 @@ public class EdgesDump {
             text("fai-" + of.getKey() + ".fasta.fai", of.getValue());
             text("fai-" + of.getKey() + ".dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:300\n");
             add("fai-" + of.getKey(), "CountReads -I {I}/past0.bam -R {I}/fai-" + of.getKey() + ".fasta");
+        }
+
+        // Lines of other lengths and ends, longer than the 131,072 bytes read at once or not, then an
+        // index that tells other lengths than the lines have. The reads start at each side of a line's end.
+        laid("crlf", one.substring(0, 300), 60, "\r\n", "60\t62");
+        laid("joined", one.substring(0, 300), 60, "", "60\t60");
+        laid("base", one.substring(0, 300), 1, "\n", "1\t2");
+        laid("single", one.substring(0, 300), 300, "\n", "300\t301");
+        for (final String told : List.of("0 61", "60 0", "0 0", "61 60", "60 1", "120 61", "60 30", "360 60", "1000 1", "61 61", "59 61")) {
+            laid("told-" + told.replace(' ', '-'), one.substring(0, 300), 60, "\n", told.replace(' ', '\t'));
+        }
+        laid("long", one.substring(0, 300_000), 300_000, "\n", "300000\t300001");
+        laid("longer", one.substring(0, 300_000), 140_000, "\r\n", "140000\t140002");
+        laid("many", one.substring(0, 300_000), 60, "\n", "60\t61");
+        for (final int from : new int[] {1, 2, 131_071, 131_072, 131_073, 140_000, 140_001, 168_928, 168_929, 299_999}) {
+            for (final String layout : List.of("long", "longer", "many")) {
+                add("lines-" + layout + "-" + from, "FastaReferenceMaker -R {I}/lines-" + layout + ".fasta -L chr1:" + from + "-300000 -O {O}.txt");
+            }
+        }
+
+        // A BAM whose third block tells a size of its own at the bounds of what a header and a footer need.
+        final StringBuilder deep = new StringBuilder(header);
+        for (int at = 101; at < 60_101; at += 20) {
+            deep.append(read("d" + at, "chr1", at, one, "a"));
+        }
+        sam("deep", deep.toString());
+        final byte[] bam = Files.readAllBytes(DIR.resolve("in/deep.bam"));
+        int third = 0;
+        for (int passed = 0; passed < 2; passed++) {
+            third += (bam[third + 16] & 0xff) + ((bam[third + 17] & 0xff) << 8) + 1;
+        }
+        for (final int size : new int[] {0, 17, 18, 25, 26}) {
+            final byte[] sized = bam.clone();
+            if (size > 0) {
+                sized[third + 16] = (byte) (size - 1);
+                sized[third + 17] = 0;
+                java.util.Arrays.fill(sized, third + 18, third + 26, (byte) 0);
+            }
+            Files.write(DIR.resolve("in/deep" + size + ".bam"), sized);
+            Files.copy(DIR.resolve("in/deep.bai"), DIR.resolve("in/deep" + size + ".bai"));
+            add("bam-size" + size, "CountReads -I {I}/deep" + size + ".bam");
+            add("bam-size" + size + "-queried", "CountReads -I {I}/deep" + size + ".bam -L chr1:10000-30000");
+            add("bam-size" + size + "-spark", "CountReadsSpark --spark-master local[1] -I {I}/deep" + size + ".bam");
+        }
+        Files.delete(DIR.resolve("in/deep.bam"));
+        Files.delete(DIR.resolve("in/deep.bai"));
+
+        // An index of the versions before 3, whose header may hold the contigs, whole and cut.
+        final byte[] current = Files.readAllBytes(DIR.resolve("in/near-calls.vcf.idx"));
+        for (final int version : new int[] {1, 2}) {
+            for (final int contigs : new int[] {-2, -1, 0, 1, 2}) {
+                old("v" + version + "-" + contigs, before3(current, version, contigs, Math.max(contigs, 0)));
+            }
+        }
+        old("fewer", before3(current, 2, 3, 2));
+        old("more", before3(current, 2, 1, 2));
+        final byte[] twice = before3(current, 2, 2, 2);
+        final int flags = flagsOf(current);
+        for (final int cut : new int[] {4, 8, 10, 12, 20, flags - 20, flags - 1, flags, flags + 2, flags + 4, flags + 8, flags + 10,
+                flags + 13, flags + 15, flags + 17, flags + 26, twice.length - 1}) {
+            old("cut-" + (cut == twice.length - 1 ? "last" : cut < flags - 20 ? "" + cut : "flags" + (cut - flags)),
+                    java.util.Arrays.copyOf(twice, cut));
         }
 
         // Shards whose name says they are block-compressed, and a record the conventional way cannot read.
@@ -563,6 +664,57 @@ public class EdgesDump {
         ReferenceFilesDump.remove(out);
     }
 
+    /** A reference of one contig in lines of `width` bases that end in `end`, whose index tells `told` of them. */
+    static void laid(final String name, final String bases, final int width, final String end, final String told) throws Exception {
+        final StringBuilder lines = new StringBuilder(">chr1\n");
+        for (int at = 0; at < bases.length(); at += width) {
+            lines.append(bases, at, Math.min(at + width, bases.length())).append(end);
+        }
+        text("lines-" + name + ".fasta", lines.toString());
+        text("lines-" + name + ".fasta.fai", "chr1\t" + bases.length() + "\t6\t" + told + "\n");
+        text("lines-" + name + ".dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:" + bases.length() + "\n");
+        if (bases.length() == 300) {
+            for (final int from : new int[] {1, 31, 59, 60, 61, 62, 120, 300}) {
+                add("lines-" + name + "-" + from, "FastaReferenceMaker -R {I}/lines-" + name + ".fasta -L chr1:" + from + "-300 -O {O}.txt");
+            }
+        }
+    }
+
+    /** Where the flags of an index are: past its path, two longs and its digest. */
+    static int flagsOf(final byte[] index) {
+        int at = 12;
+        while (index[at++] != 0) { }
+        at += 16;
+        while (index[at++] != 0) { }
+        return at;
+    }
+
+    /** An index of version 3 as `version` wrote it: no properties, and `written` contigs where it tells of `told`; none told below -1. */
+    static byte[] before3(final byte[] index, final int version, final int told, final int written) throws Exception {
+        final var from = java.nio.ByteBuffer.wrap(index).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        final int flags = flagsOf(index);
+        int rest = flags + 8;
+        for (int texts = 2 * from.getInt(flags + 4); texts > 0; texts--) {
+            while (index[rest++] != 0) { }
+        }
+        final var to = java.nio.ByteBuffer.allocate(index.length + 100).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        to.put(index, 0, flags).putInt(8, version).putInt(told < -1 ? 0 : 0x8000);
+        if (told >= -1) {
+            to.putInt(told);
+            for (int contig = 1; contig <= written; contig++) {
+                to.put(("chr" + contig + "\0").getBytes(StandardCharsets.UTF_8)).putInt(400_000 + contig);
+            }
+        }
+        to.put(index, rest, index.length - rest);
+        return java.util.Arrays.copyOf(to.array(), to.position());
+    }
+
+    static void old(final String name, final byte[] index) throws Exception {
+        Files.copy(DIR.resolve("in/near-calls.vcf"), DIR.resolve("in/idx-" + name + ".vcf"));
+        Files.write(DIR.resolve("in/idx-" + name + ".vcf.idx"), index);
+        add("idx-" + name, "CountVariants -V {I}/idx-" + name + ".vcf");
+    }
+
     static String call(final String contig, final String bases, final int at) {
         return ReferenceFilesDump.record(contig, bases, at);
     }
@@ -608,6 +760,49 @@ public class EdgesDump {
                      .makeBAMWriter(in.getFileHeader(), true, DIR.resolve("in/" + name + ".bam"))) {
             in.forEach(out::addAlignment);
         }
+    }
+
+    /** A gzip member whose header has `parts`: x or X extra bytes, n a name, c a comment, h or H its CRC, good or not. */
+    static byte[] member(final String parts, final byte[] text) throws Exception {
+        final ByteArrayOutputStream header = new ByteArrayOutputStream();
+        int flags = 0;
+        for (int at = 0; at < parts.length(); at++) {
+            flags |= switch (parts.charAt(at)) { case 'x', 'X' -> 4; case 'n' -> 8; case 'c' -> 16; default -> 2; };
+        }
+        header.write(new byte[] {31, (byte) 139, 8, (byte) flags, 0, 0, 0, 0, 0, 3});
+        for (final char part : parts.toCharArray()) {
+            switch (part) {
+                case 'x' -> header.write(new byte[] {0, 0});
+                case 'X' -> {
+                    header.write(new byte[] {44, 1});
+                    header.write(new byte[300]);
+                }
+                case 'n' -> header.write("name\0".getBytes(StandardCharsets.UTF_8));
+                case 'c' -> header.write("words\0".getBytes(StandardCharsets.UTF_8));
+                default -> {
+                    final var crc = new java.util.zip.CRC32();
+                    crc.update(header.toByteArray());
+                    final long sum = crc.getValue() ^ (part == 'H' ? 1 : 0);
+                    header.write(new byte[] {(byte) sum, (byte) (sum >> 8)});
+                }
+            }
+        }
+        final var deflater = new java.util.zip.Deflater(6, true);
+        deflater.setInput(text);
+        deflater.finish();
+        final byte[] packed = new byte[1000];
+        header.write(packed, 0, deflater.deflate(packed));
+        final var crc = new java.util.zip.CRC32();
+        crc.update(text);
+        header.write(java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .putInt((int) crc.getValue()).putInt(text.length).array());
+        return header.toByteArray();
+    }
+
+    static byte[] joined(final byte[] one, final byte[] two) {
+        final byte[] both = java.util.Arrays.copyOf(one, one.length + two.length);
+        System.arraycopy(two, 0, both, one.length, two.length);
+        return both;
     }
 
     static byte[] blocks(final String text) throws Exception {

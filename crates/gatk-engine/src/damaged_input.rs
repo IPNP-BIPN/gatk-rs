@@ -75,8 +75,21 @@ pub fn of_blocks(bytes: &[u8], name: &str) -> (Vec<u8>, Option<Damage>) {
     (text, None)
 }
 
+/// What `BlockGunzipper` throws on a block whose `size` leaves its data no byte.
+fn without_data(size: usize) -> Option<(&'static str, &'static str)> {
+    const WHOLE: usize = HEADER + FOOTER;
+    match size {
+        HEADER..WHOLE => Some((
+            "java.lang.ArrayIndexOutOfBoundsException",
+            "Length value is less than zero",
+        )),
+        WHOLE => Some(("java.lang.NullPointerException", "Input buffer is null")),
+        _ => None,
+    }
+}
+
 /// The block that `bytes` start with: its size, and what it holds.
-fn block(bytes: &[u8], name: &str) -> Result<(usize, Vec<u8>), (&'static str, String)> {
+pub(crate) fn block(bytes: &[u8], name: &str) -> Result<(usize, Vec<u8>), (&'static str, String)> {
     let io = |what: String| (RUNTIME_IO, format!("java.io.IOException: {what}"));
     if bytes.len() < HEADER {
         return Err(io(format!("Incorrect header size for file: {name}")));
@@ -95,11 +108,11 @@ fn block(bytes: &[u8], name: &str) -> Result<(usize, Vec<u8>), (&'static str, St
         let message = format!("{name} has invalid uncompressedLength: {declared}");
         return Err((RUNTIME_IO, message));
     }
-    if block[..4] != [31, 139, 8, 4]
-        || block[10..16] != [6, 0, b'B', b'C', 2, 0]
-        || size < HEADER + FOOTER
-    {
+    if block[..4] != [31, 139, 8, 4] || block[10..16] != [6, 0, b'B', b'C', 2, 0] {
         return Err((SAM_FORMAT, "Invalid GZIP header".to_string()));
+    }
+    if let Some((class, message)) = without_data(size) {
+        return Err((class, message.to_string()));
     }
     let data = &block[HEADER..size - FOOTER];
     let mut out = vec![0; declared as usize];
@@ -110,10 +123,6 @@ fn block(bytes: &[u8], name: &str) -> Result<(usize, Vec<u8>), (&'static str, St
         return Ok((size, out));
     }
     match crate::igzip_refusal::walk(data) {
-        _ if data.is_empty() => Err((
-            "java.lang.NullPointerException",
-            "Input buffer is null".to_string(),
-        )),
         Err(words) => Err(("java.lang.RuntimeException", words.to_string())),
         Ok(written) if written < declared as usize => {
             Err((SAM_FORMAT, "Did not inflate expected amount".to_string()))
@@ -264,7 +273,8 @@ pub fn ends_as_it_opens(path: &Path) -> bool {
     let read =
         std::fs::File::open(path).and_then(|file| file.take(1 << 16).read_to_end(&mut start));
     let (text, stopped) = gunzip(&start);
-    read.is_err() || stopped.is_some() && text.len() < 8192
+    let ends = stopped.is_some_and(|refusal| !matches!(refusal, Refusal::Lost(_)));
+    read.is_err() || ends && text.len() < 8192
 }
 
 /// The text of the feature file at `path`, whose bytes are blocks: refused where its own reader in
@@ -278,10 +288,78 @@ pub fn inflated(path: &str, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 /// [`inflated`] a block at a time.
-pub fn reader<R: std::io::Read>(path: &str, file: R) -> htsjdk_bgzf::read::BgzfReader<R> {
-    let mut reader = htsjdk_bgzf::read::BgzfReader::new(file);
+pub fn reader<R: std::io::Read>(path: &str, file: R) -> htsjdk_bgzf::read::BgzfReader<Blocks<R>> {
+    let mut reader = htsjdk_bgzf::read::BgzfReader::new(Blocks::new(file));
     reader.set_check_crcs(!has_tabix(path));
     reader
+}
+
+/// A file of blocks, refused at one too short to hold any data: htsjdk throws there, where the reader
+/// of the htsjdk-rs pin panics below `HEADER + FOOTER` bytes, and takes that many for an empty block.
+// shortcut: goes with the pin bump that brings the two checks to `BgzfReader`.
+pub struct Blocks<R> {
+    inner: R,
+    /// How far in its block the file is, the low byte of the block's size, and that size once read.
+    at: usize,
+    low: u8,
+    size: usize,
+    refused: bool,
+}
+
+impl<R> Blocks<R> {
+    pub fn new(inner: R) -> Self {
+        Blocks {
+            inner,
+            at: 0,
+            low: 0,
+            size: 0,
+            refused: false,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Blocks<R> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let read = match self.refused {
+            true => 0,
+            false => self.inner.read(into)?,
+        };
+        let mut left = &into[..read];
+        while let Some(&byte) = left.first() {
+            let passed = match self.at {
+                0..HEADER => 1,
+                _ => left.len().min(self.size - self.at),
+            };
+            match self.at {
+                16 => self.low = byte,
+                17 => {
+                    self.size = usize::from(u16::from_le_bytes([self.low, byte])) + 1;
+                    self.refused = without_data(self.size).is_some();
+                }
+                _ => {}
+            }
+            self.at += passed;
+            left = &left[passed..];
+            if self.at >= HEADER && self.at >= self.size {
+                self.at = 0;
+            }
+            if self.refused {
+                break;
+            }
+        }
+        match self.refused {
+            true => Err(std::io::ErrorKind::InvalidData.into()),
+            false => Ok(read),
+        }
+    }
+}
+
+/// To the start of a block, which is where `BgzfReader` seeks.
+impl<R: std::io::Seek> std::io::Seek for Blocks<R> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        (self.at, self.refused) = (0, false);
+        self.inner.seek(to)
+    }
 }
 
 /// Whether the reader of the feature file at `path` is the one of a tabix index.

@@ -489,8 +489,8 @@ impl CompressedFile {
     }
 
     /// The blocks from `address` on, inflated in order.
-    fn blocks_from(&self, address: u64) -> BgzfReader<BufReader<At<'_>>> {
-        BgzfReader::new(self.reader_at(address))
+    fn blocks_from(&self, address: u64) -> BlockReader<'_> {
+        BgzfReader::new(crate::damaged_input::Blocks::new(self.reader_at(address)))
     }
 
     /// `data.get(at..at + length)`.
@@ -510,6 +510,9 @@ impl CompressedFile {
 fn malformed(error: impl std::fmt::Display) -> ReadsError {
     ReadsError::Malformed(format!("{error}"))
 }
+
+/// The blocks of a file, in order.
+type BlockReader<'a> = BgzfReader<crate::damaged_input::Blocks<BufReader<At<'a>>>>;
 
 impl CompressedFile {
     /// Whether a block that holds something comes at `address`, past the empty ones.
@@ -537,10 +540,14 @@ impl CompressedFile {
             false => &self.name,
         };
         let (class, message) = match error {
-            BgzfError::PrematureEnd => (
-                "htsjdk.samtools.FileTruncatedException",
-                format!("Premature end of file: {file}"),
-            ),
+            // Also what the reader makes of a block that is whole and leaves its data no byte.
+            BgzfError::PrematureEnd => (self.block_length(at))
+                .and_then(|length| self.get(at, length as usize).ok()?)
+                .and_then(|block| crate::damaged_input::block(&block, file).err())
+                .unwrap_or_else(|| {
+                    let class = "htsjdk.samtools.FileTruncatedException";
+                    (class, format!("Premature end of file: {file}"))
+                }),
             BgzfError::IncorrectHeaderSize
             | BgzfError::UnexpectedBlockLength(_)
             | BgzfError::InvalidFilePointer(_)
@@ -3239,7 +3246,7 @@ impl Ahead {
 struct BlockCursor<'a> {
     data: &'a CompressedFile,
     /// The blocks from `next_address` on, while the cursor reads forward.
-    reader: Option<BgzfReader<BufReader<At<'a>>>>,
+    reader: Option<BlockReader<'a>>,
     /// The blocks inflated ahead, which come before `reader`'s while they last.
     ahead: Option<Ahead>,
     /// Byte offset of the current block in the compressed file.
