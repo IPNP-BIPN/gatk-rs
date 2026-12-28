@@ -8967,4 +8967,28 @@ mod cuts_tests {
         assert_eq!(cuts.partition(&read("b", 20)), 1);
         assert!(cuts.missed().is_none());
     }
+
+    /// Reads of one name over three partitions all go to the first of them.
+    #[test]
+    fn a_name_over_three_partitions_stays_in_its_first() {
+        let read = |name: &str, start| BamRecord {
+            read_name: name.into(),
+            alignment_start: start,
+            ..BamRecord::default()
+        };
+        let mut cuts = Cuts {
+            partitions: 3,
+            firsts: vec![
+                (1, read_place(&read("b", 20))),
+                (2, read_place(&read("b", 30))),
+            ],
+            together: true,
+            ..Cuts::default()
+        };
+        let reads = [("b", 10), ("b", 20), ("b", 30), ("a", 40)];
+        assert_eq!(
+            reads.map(|(name, start)| cuts.partition(&read(name, start))),
+            [0, 0, 0, 2]
+        );
+    }
 }

@@ -433,13 +433,13 @@ public class EdgesDump {
             }
         }
 
-        // The same names in two files of several partitions, the last ones of the second being the first of the
-        // first, over places that three reads share.
-        final int[] sizes = {600, 900};
-        for (int input = 0; input < 2; input++) {
+        // The same names in three files of several partitions, those of one the other way round,
+        // over places that three reads share.
+        final int[] sizes = {600, 900, 1200};
+        for (int input = 0; input < 3; input++) {
             final StringBuilder names = new StringBuilder(header.replace("SO:coordinate", "GO:query"));
             for (int at = 0; at < sizes[input]; at++) {
-                final int name = input == 0 ? at : sizes[1] - 1 - at;
+                final int name = input == 1 ? sizes[1] - 1 - at : at;
                 final int start = 1 + (name / 3 + input * 7) * 60;
                 names.append(String.format("n%03d\t0\tchr1\t%d\t60\t100M\t*\t0\t0\t%s\t%s\tRG:Z:a%n", name, start,
                         one.substring(start - 1, start + 99),
@@ -448,8 +448,20 @@ public class EdgesDump {
             sam("names-" + input, names.toString());
         }
         for (final int size : new int[] {8000, 15000, 100000}) {
-            add("names-" + size, "MarkDuplicatesSpark -I {I}/names-0.bam -I {I}/names-1.bam -O {O}.bam"
+            add("names-" + size, "MarkDuplicatesSpark -I {I}/names-0.bam -I {I}/names-1.bam -I {I}/names-2.bam -O {O}.bam"
                     + " --spark-master local[1] --bam-partition-size " + size);
+        }
+
+        // A bad base past the 10000 reads that tell a read group's qualities, and in a read group of no name.
+        final String same = "q1\t0\tchr1\t1\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:a\n";
+        final Map<String, String> late = Map.of("late", same.repeat(10_000) + String.format(sound, 2, 102, "ACGTACGTEC", ""),
+                "other", same + String.format(sound, 2, 102, "ACGTACGTEC", "").replace("RG:Z:a", "RG:Z:zz"));
+        for (final String order : List.of("coordinate", "queryname")) {
+            for (final String name : List.of("late", "other")) {
+                text(name + "-" + order + ".sam", header.replace("SO:coordinate", "SO:" + order) + late.get(name));
+                add("base-" + name + "-" + order, "RevertSamSpark -O {O}.bam --sanitize true -I {I}/" + name + "-" + order
+                        + ".sam --spark-master local[1]");
+            }
         }
 
         // An interval on a contig that only the reference has.
