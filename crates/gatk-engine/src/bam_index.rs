@@ -931,6 +931,27 @@ mod tests {
     }
 
     #[test]
+    fn a_csi_is_refused_by_its_counts_and_its_levels() {
+        let opened = |min_shift: i32, depth: i32, contigs: i32| {
+            let fields = [min_shift, depth, 0, contigs];
+            let mut bytes = b"CSI\x01".to_vec();
+            bytes.extend(fields.iter().flat_map(|field| field.to_le_bytes()));
+            let csi = Csi::new(&bytes, Path::new("x.csi"));
+            csi.head.map(|head| head.contigs)
+        };
+        assert_eq!(opened(14, 5, -1).unwrap(), -1);
+        assert_eq!(
+            said(opened(14, 5, -3)),
+            "java.lang.NegativeArraySizeException: -2"
+        );
+        for (min_shift, depth) in [(0, 5), (31, 5), (14, -1), (14, 10)] {
+            assert!(said(opened(min_shift, depth, 1)).starts_with(PORT_LIMITATION));
+        }
+        assert_eq!(opened(1, 0, 1).unwrap(), 1);
+        assert_eq!(opened(30, 9, 1).unwrap(), 1);
+    }
+
+    #[test]
     fn a_skip_past_the_blocks_meets_their_damage() {
         let damage = thrown("damage", "here");
         let skipped = |damage, chunks| {
