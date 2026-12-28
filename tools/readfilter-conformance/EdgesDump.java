@@ -56,8 +56,9 @@ public class EdgesDump {
         final String index = "chr1\t" + LONG + "\t6\t60\t61\n"
                 + "chr2\t500\t" + (6 + LONG + lines + 6) + "\t60\t61\n";
         final String dictionary = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:" + LONG + "\n@SQ\tSN:chr2\tLN:500\n";
-        for (final String name : List.of("whole", "cut")) {
-            text(name + ".fasta", name.equals("cut") ? fasta.substring(0, 267_389) : fasta);
+        for (final var length : Map.of("whole", fasta.length(), "cut", 267_389, "tail", fasta.length() - 200).entrySet()) {
+            final String name = length.getKey();
+            text(name + ".fasta", fasta.substring(0, length.getValue()));
             text(name + ".fasta.fai", index);
             text(name + ".dict", dictionary);
         }
@@ -78,7 +79,7 @@ public class EdgesDump {
                     + "GT:DP:GQ:MIN_DP:PL\t0/0:30:60:30:0,60,900\n");
         }
         for (final String input : List.of("far-call", "far-block", "near-calls", "other-contig", "near-blocks", "other-block")) {
-            for (final String reference : List.of("whole", "cut")) {
+            for (final String reference : List.of("whole", "cut", "tail")) {
                 add("genotype-" + input + "-" + reference,
                         "GenotypeGVCFs -R {I}/" + reference + ".fasta -V {I}/" + input + ".vcf -O {O}.vcf");
             }
@@ -430,6 +431,25 @@ public class EdgesDump {
                         + " --paired-output {O}.p.bam --unpaired-output {O}.u.bam --spark-master local[1] --bam-partition-size "
                         + (Files.size(DIR.resolve("in/loose." + format)) / pieces + 1));
             }
+        }
+
+        // The same names in two files of several partitions, the last ones of the second being the first of the
+        // first, over places that three reads share.
+        final int[] sizes = {600, 900};
+        for (int input = 0; input < 2; input++) {
+            final StringBuilder names = new StringBuilder(header.replace("SO:coordinate", "GO:query"));
+            for (int at = 0; at < sizes[input]; at++) {
+                final int name = input == 0 ? at : sizes[1] - 1 - at;
+                final int start = 1 + (name / 3 + input * 7) * 60;
+                names.append(String.format("n%03d\t0\tchr1\t%d\t60\t100M\t*\t0\t0\t%s\t%s\tRG:Z:a%n", name, start,
+                        one.substring(start - 1, start + 99),
+                        String.valueOf((char) ('5' + (name + input) % 5)).repeat(100)));
+            }
+            sam("names-" + input, names.toString());
+        }
+        for (final int size : new int[] {8000, 15000, 100000}) {
+            add("names-" + size, "MarkDuplicatesSpark -I {I}/names-0.bam -I {I}/names-1.bam -O {O}.bam"
+                    + " --spark-master local[1] --bam-partition-size " + size);
         }
 
         // An interval on a contig that only the reference has.

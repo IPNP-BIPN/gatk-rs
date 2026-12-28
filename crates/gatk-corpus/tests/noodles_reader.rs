@@ -1196,6 +1196,36 @@ const KNOWN: &[(&str, &str, &str)] = &[
          to each is in the golden",
     ),
     (
+        "bai query: edges.txt.gz:",
+        "gaps.cram.bai:",
+        "the index of a CRAM, whose offsets are not those of the BAM beside it; which index a Spark \
+         tool takes is in the golden",
+    ),
+    (
+        "bai: edges.txt.gz:",
+        " index-both.bai:",
+        "an index of no read, without the count of unplaced ones, which htsjdk-rs asks for, on \
+         purpose; GATK's answer to it is in the golden",
+    ),
+    (
+        "bai: edges.txt.gz:",
+        " index-swapped.bam.bai:",
+        "an index of no read, without the count of unplaced ones, which htsjdk-rs asks for, on \
+         purpose; GATK's answer to it is in the golden",
+    ),
+    (
+        "bgzf: edges.txt.gz:",
+        " index-stub.",
+        "a file cut inside its last block's header on purpose: noodles takes that for the end of \
+         the file, and htsjdk-bgzf refuses it as htsjdk does; GATK's answer is in the golden",
+    ),
+    (
+        "vcf: edges.txt.gz:",
+        " bad.vcf.gz: header:",
+        "a record made malformed on purpose, which htsjdk-rs reads along with the header; GATK's \
+         answer to it is in the golden",
+    ),
+    (
         "vcf: apply_vqsr_site_filtering.txt.gz:",
         "InvalidValue(\"VQSLOD\", InvalidFloat",
         "an input made malformed on purpose (VQSLOD=nonsense); htsjdk decodes INFO lazily and \
