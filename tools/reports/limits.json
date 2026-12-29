@@ -533,7 +533,7 @@
       "tools": [
         "DepthOfCoverage"
       ],
-      "verdict": "the same rows, with the transcripts of a gene that end together in another order; the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` is compared, byte for byte, with GATK run with one identity hash for every object",
+      "verdict": "the same rows, with the transcripts of a gene that end together in another order; the replays of the three `testGeneList` tests are compared, byte for byte, with GATK run with one identity hash for every object",
       "proof": [
         "The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the",
         "map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native",
@@ -543,14 +543,18 @@
         "three give one order of `sample_gene_summary` and each of the other four an order of its own.",
         "With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the",
         "port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives",
-        "another order again, of the same rows."
+        "another order again, of the same rows. Run 52349654976, x86-64: GATK writes the two transcripts of",
+        "SLC35E2 in the other order in `testGeneListDataPartallylCoveredIntronGap`, where the runs before gave",
+        "the port's; the two tests that read the same genes are now compared the same way."
       ],
       "rules": [
         "run_array:reference-held-still"
       ],
       "held_still": {
         "tests": [
-          "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals"
+          "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals",
+          "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCovered",
+          "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCoveredIntronGap"
         ],
         "java_options": "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
       },
