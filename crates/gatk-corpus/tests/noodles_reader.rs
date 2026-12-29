@@ -594,6 +594,12 @@ fn compare_bai(found: &Found, bams: &[Bam], report: &mut Report) {
         report.count("bai without its bam");
         return;
     }
+    // Queried through another file's index, noodles takes any four bytes for a record's length, and
+    // makes room for it: gigabytes. So a file whose records the index points at comes first.
+    let exact: Vec<&Bam> = (candidates.iter().copied())
+        .filter(|bam| points_at_records(&theirs, &bam.0.bytes))
+        .collect();
+    let candidates = if exact.is_empty() { candidates } else { exact };
     // Pick the candidate cheaply, on the first and last mapped record of each reference, then
     // query every record of the one picked.
     let bam = candidates
@@ -612,6 +618,24 @@ fn compare_bai(found: &Found, bams: &[Bam], report: &mut Report) {
     for failure in failures {
         report.differ("bai query", &found.at, failure);
     }
+}
+
+/// Whether each chunk of `index` starts where a record of the BAM does.
+fn points_at_records(index: &bam::bai::Index, bam: &[u8]) -> bool {
+    let mut reader = bam::io::Reader::new(bam);
+    reader.read_header().unwrap();
+    let mut starts = std::collections::BTreeSet::new();
+    let mut record = bam::Record::default();
+    loop {
+        starts.insert(reader.get_ref().virtual_position());
+        if reader.read_record(&mut record).unwrap() == 0 {
+            break;
+        }
+    }
+    (index.reference_sequences().iter())
+        .flat_map(|reference| reference.bins().values())
+        .flat_map(|bin| bin.chunks())
+        .all(|chunk| starts.contains(&chunk.start()))
 }
 
 /// How many records of each BAM are queried through its index, besides each reference's ends.
