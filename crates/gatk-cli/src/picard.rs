@@ -119,6 +119,17 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
         stderr,
         status,
     };
+    if args.iter().any(|arg| is_nan(arg)) {
+        let refused = Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "{name} is given NaN, which picard-rs is not compared with Picard at: its \
+                 CollectInsertSizeMetrics keeps the orientations that Picard drops. This message \
+                 is the port's own and not GATK's."
+            ),
+        );
+        return Some(outcome(refused.report(), refused.status()));
+    }
     Some(
         match std::process::Command::new(&program)
             .args(args)
@@ -145,6 +156,12 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ),
         },
     )
+}
+
+/// Whether a word is, or gives an argument, what `Double.valueOf` reads as NaN.
+fn is_nan(word: &str) -> bool {
+    let value = word.rsplit('=').next().unwrap_or_default().trim();
+    value.trim_start_matches(['+', '-']) == "NaN"
 }
 
 /// `BlockCompressedOutputStream.setDefaultCompressionLevel`, which `instanceMain` calls after
