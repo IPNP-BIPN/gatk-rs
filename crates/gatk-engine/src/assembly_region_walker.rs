@@ -725,15 +725,15 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
             .take_back(walked, answer)
     }
 
-    /// How many regions can be called now, whatever is still to be drawn.
-    pub fn releasable(&mut self) -> usize {
+    /// Whether a region can be called now, whatever is still to be drawn.
+    pub fn is_releasable(&mut self) -> bool {
         while let Some(shard) = self.open.front() {
             if shard.cutter.is_some() || !shard.regions.ready().is_empty() {
-                return shard.releasable();
+                return shard.is_releasable();
             }
             self.open.pop_front();
         }
-        0
+        false
     }
 
     /// The next region, with its reads to [fill](TraversedRegion::fill) it with if `needs_reads`
@@ -742,7 +742,7 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
         &mut self,
         needs_reads: &dyn Fn(bool) -> bool,
     ) -> Option<Result<TraversedRegion, WalkerError>> {
-        if self.releasable() == 0 {
+        if !self.is_releasable() {
             return None;
         }
         let shard = self.open.front_mut().expect("it has a region");
@@ -961,18 +961,19 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         Ok(())
     }
 
-    fn releasable(&self) -> usize {
+    /// While loci are still walked, the first region waits for the one after it. Asked once a
+    /// region, so no more than those two are looked at.
+    fn is_releasable(&self) -> bool {
         if self.cutter.is_none() {
-            return self.regions.ready().len();
+            return !self.regions.ready().is_empty();
         }
-        let Some(from) = self.drawn_from else {
-            return 0;
-        };
-        self.covered_after
-            .iter()
-            .take_while(|covered| covered.is_some_and(|locus| locus < from))
-            .count()
-            .saturating_sub(1)
+        let covered = |at| self.covered_after.get(at).copied().flatten();
+        (self.drawn_from).is_some_and(|from| {
+            [0, 1]
+                .map(covered)
+                .iter()
+                .all(|locus| locus.is_some_and(|locus| locus < from))
+        })
     }
 }
 

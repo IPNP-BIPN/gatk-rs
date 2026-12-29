@@ -304,6 +304,19 @@ public class ReferenceFilesDump {
         remove(out);
     }
 
+    /** The part files of a folder, without Hadoop's checksums, as files beside it. */
+    static void flatten(final Path out) throws Exception {
+        final Path folder = out.resolve("o");
+        if (Files.isDirectory(folder)) {
+            for (final Path file : Files.list(folder).toList()) {
+                if (!file.getFileName().toString().startsWith(".")) {
+                    Files.move(file, out.resolve("o-" + file.getFileName()));
+                }
+            }
+            remove(folder);
+        }
+    }
+
     /** The MD5 of the text outputs' lines but for the headers', or a dash where there is none. */
     static String written(final Path out, final Path root) throws Exception {
         final StringBuilder all = new StringBuilder();
@@ -316,7 +329,11 @@ public class ReferenceFilesDump {
                 }
                 all.append(name).append('\n');
                 byte[] bytes = Files.readAllBytes(file);
-                boolean binary = name.matches(".*\\.(bam|tbi|sbi|index)");
+                boolean binary = name.matches(".*\\.(bam|cram|tbi|sbi|index)");
+                if (name.endsWith(".cram")) {
+                    // Without the file's name, that the definition of the file has for an id.
+                    bytes = java.util.Arrays.copyOfRange(bytes, 26, bytes.length);
+                }
                 if (name.endsWith(".sbi")) {
                     // Without the length of the compressed file and the offsets in it.
                     bytes = java.util.Arrays.copyOfRange(bytes, 12, 68);
@@ -335,7 +352,8 @@ public class ReferenceFilesDump {
                     continue;
                 }
                 all.append(new BufferedReader(new StringReader(new String(bytes, StandardCharsets.ISO_8859_1))).lines()
-                        .filter(text -> !text.startsWith("##") && !text.startsWith("@") && !text.startsWith("#:GATK"))
+                        .filter(text -> !text.startsWith("##") && !text.startsWith("@") && !text.startsWith("#:GATK")
+                                && !text.startsWith("# Started on: "))
                         .map(text -> text.replace(root.toString(), "<dir>") + "\n").collect(Collectors.joining()));
             }
         }

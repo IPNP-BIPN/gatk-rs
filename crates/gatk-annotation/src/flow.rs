@@ -146,6 +146,10 @@ pub fn base_array_to_key_and_flows(
     const NOWHERE: u8 = u8::MAX;
     let order = flow_order.as_bytes();
     let period = order.len();
+    // `flowNumber % period` of no flows at all, which the reference does not get past.
+    if period == 0 && !bases.is_empty() {
+        return None;
+    }
     // The place in the order of each of the 256 bytes a base could be, looked up by the byte.
     let mut places = [NOWHERE; 256];
     // Whether that says it all: no byte has two places, and an `N`, which goes anywhere, has none.

@@ -125,9 +125,9 @@ impl Scratch {
     }
 }
 
-/// `Gamma.digamma`, which answers NaN where the port's own refuses a non-terminating input.
-fn digamma(x: f64) -> f64 {
-    jmath::gamma::digamma(x).unwrap_or(f64::NAN)
+/// `Gamma.digamma`, which calls itself for ever on a `NaN` or a negative infinity.
+fn digamma(x: f64) -> Result<f64, ModelError> {
+    jmath::gamma::digamma(x).map_err(|_| ModelError::new("java.lang.StackOverflowError", "null"))
 }
 
 /// `Math.max(a, b)`: NaN wins, and 0.0 is above -0.0.
@@ -1065,12 +1065,12 @@ impl Gaussian {
         let n = self.mu.len();
         let mut sum = 0.0;
         for j in 1..=n {
-            sum += digamma((a + 1.0 - j as f64) / 2.0);
+            sum += digamma((a + 1.0 - j as f64) / 2.0)?;
         }
         sum -= ln(self.sigma.det());
         sum += ln(2.0) * n as f64;
         let lambda = 0.5 * sum;
-        let pi = digamma(self.hyper_lambda) - digamma(sum_lambda);
+        let pi = digamma(self.hyper_lambda)? - digamma(sum_lambda)?;
         let beta = (-1.0 * n as f64) / (2.0 * self.hyper_b);
         let ln10 = ln(10.0);
         self.cached_denom_log10 = (pi / ln10) + (lambda / ln10) + (beta / ln10);

@@ -133,6 +133,9 @@ public class CollectF1R2CountsDump {
 
         // A depth cap low enough to be reached, and one high enough not to be.
         run(dir, "max-depth-two", single, fasta, 2);
+        // One under which every depth is the cap itself, a bin no histogram was prefilled with.
+        run(dir, "max-depth-nought", single, fasta, 0);
+        run(dir, "max-depth-negative", single, fasta, -1);
         // A median mapping quality low enough to let the low-quality block through.
         run(dir, "low-median-mq", single, fasta, 4, "--f1r2-median-mq", "20");
         // A base quality one below the default, which lets the excluded base back in.

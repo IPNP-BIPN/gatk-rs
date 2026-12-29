@@ -21,7 +21,7 @@
 //! The grouping arguments of the walker (`--combine-variants-distance`, `--max-distance`) only
 //! change how records are handed over, never their order, so all they reach is which record a
 //! refusal names: a group is applied on the record that opens the next one. The tool reads no
-//! reference window, so `--ref-padding` reaches nothing.
+//! reference window, so all `--ref-padding` does is to refuse the first group when it is negative.
 
 use super::*;
 
@@ -876,7 +876,15 @@ fn joint_germline_cnv_run(parser: &Parser, stream: bool) -> Outcome {
         i64::from(number_or(parser, "max-distance", i32::MAX)),
     );
     let mut current: Option<String> = None;
+    let padded = number_or(parser, "ref-padding", 1) >= 0;
     let mut apply = |traversal: &mut Traversal, group: Vec<Driven>| -> Result<(), Thrown> {
+        // `ReferenceContext.setWindow`.
+        if !padded {
+            return Err(Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                "Reference window starts after the current interval",
+            ));
+        }
         let contig = &group[0].0.contig;
         if current.as_ref().is_some_and(|c| c != contig) {
             traversal.process_clusters()?;

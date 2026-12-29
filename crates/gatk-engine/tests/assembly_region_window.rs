@@ -198,8 +198,8 @@ fn walk(
                     });
                     continue;
                 }
-                Step::Draws if out.is_empty() && walk.releasable() == 0 => walk.draw(&mut random),
-                Step::Done if out.is_empty() && walk.releasable() == 0 => break,
+                Step::Draws if out.is_empty() && !walk.is_releasable() => walk.draw(&mut random),
+                Step::Done if out.is_empty() && !walk.is_releasable() => break,
                 _ => {}
             }
         }

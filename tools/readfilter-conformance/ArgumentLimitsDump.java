@@ -42,6 +42,8 @@ public class ArgumentLimitsDump {
                 TOOLS.put(tool.getKey(), tool.getKey() + " " + tool.getValue());
             }
         }
+        // It goes on past the first place where the pileup differs.
+        TOOLS.merge("CheckPileup", " --continue-after-error true", String::concat);
         TOOLS.put("HaplotypeCaller", "HaplotypeCaller" + DEEP);
         TOOLS.put("HaplotypeCaller-gvcf", "HaplotypeCaller" + DEEP + " -ERC GVCF");
         TOOLS.put("HaplotypeCaller-haploid", "HaplotypeCaller" + DEEP + " -ERC GVCF --sample-ploidy 1");
@@ -62,13 +64,26 @@ public class ArgumentLimitsDump {
         copy(SparkCallerPartitionsDump.DIR.resolve("in"), DIR.resolve("in/deep"));
         Files.delete(DIR.resolve("in/deep/dense.bam"));
         Files.delete(DIR.resolve("in/deep/dense.bai"));
+        // With the count of the bases, that its codec asks for.
+        final Path pileup = DIR.resolve("in/pileup.pileup");
+        Files.writeString(pileup, Files.readString(pileup).replaceFirst("(\\w) (\\w) I", "$1 1 $2 I"));
+        new Main().instanceMain(new String[] {"IndexFeatureFile", "-I", pileup.toString()});
+        files();
+        runs(args);
+    }
+
+    /** What the runs read. */
+    static void files() throws Exception {
         try (final Stream<Path> files = Files.walk(DIR.resolve("in"))) {
             for (final Path file : files.filter(Files::isRegularFile).sorted().toList()) {
                 System.out.println("file " + DIR.resolve("in").relativize(file) + "="
                         + Base64.getEncoder().encodeToString(Files.readAllBytes(file)));
             }
         }
+    }
 
+    /** Each of TOOLS under each value of each of its numbers. */
+    static void runs(final String[] args) throws Exception {
         final ClassFinder finder = new ClassFinder();
         finder.find("org.broadinstitute.hellbender", CommandLineProgram.class);
         final Map<String, Class<?>> classes = new LinkedHashMap<>();
@@ -99,7 +114,8 @@ public class ArgumentLimitsDump {
                 }
             }
             for (final String argument : numbers) {
-                for (final String value : List.of("-1", "0", "1")) {
+                // A byte a partition is a Spark task a byte: hours.
+                for (final String value : List.of("-1", "0", argument.equals("bam-partition-size") ? "1000" : "1")) {
                     run(tool.getKey(), argument, value);
                 }
             }
@@ -142,6 +158,7 @@ public class ArgumentLimitsDump {
                     .replace("{L}", DIR.resolve("in/list.interval_list").toString())
                     .replace("{P}", DIR.resolve("in/pileup.pileup").toString())
                     .replace("{D}", DIR.resolve("in/deep").toString())
+                    .replace("{F}", DIR.resolve("in").toString())
                     .replace("{O}", out.resolve("o").toString()));
         }
         line.addAll(List.of("--" + argument, value));
@@ -163,7 +180,9 @@ public class ArgumentLimitsDump {
                 throw e;
             } catch (final Throwable e) {
                 answer[0] = e.getClass().getName() + ":" + ReferenceQueryDump.escape(
-                        String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>"));
+                        String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>")
+                                // Of a failed Spark task, neither its host nor its stack.
+                                .replaceAll("(?s)\\([0-9a-f]+ (executor driver\\): [^\\n]*).*", "(host $1"));
             }
         }, "main", 1 << 26);
         work.start();
@@ -181,6 +200,7 @@ public class ArgumentLimitsDump {
                     }
                 }
             }
+            ReferenceFilesDump.flatten(out);
             answer[0] = "ok " + ReferenceFilesDump.written(out, DIR);
         }
         System.out.println("run " + label + " " + argument + " " + value + "\t" + answer[0]);

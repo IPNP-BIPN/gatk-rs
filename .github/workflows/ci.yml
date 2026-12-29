@@ -720,12 +720,12 @@ jobs:
             suites: "evidence-files port-limitations gcnv-ploidy-paths reference-files edges"
           - group: oracle-backed
             index: "76/77"
-            slug: "argument-limits-tag-types-damaged-files-side-files-commons-math-messages"
-            suites: "argument-limits tag-types damaged-files side-files commons-math-messages"
+            slug: "argument-limits-argument-limits-of-fixtures-tag-types-damaged-files-side-files"
+            suites: "argument-limits argument-limits-of-fixtures tag-types damaged-files side-files"
           - group: oracle-backed
             index: "77/77"
-            slug: "jexl-variants-spark-caller-partitions-mark-duplicates-partitions-spark-output-partitions"
-            suites: "jexl-variants spark-caller-partitions mark-duplicates-partitions spark-output-partitions"
+            slug: "commons-math-messages-jexl-variants-spark-caller-partitions-mark-duplicates-partitions-spark-output-partitions"
+            suites: "commons-math-messages jexl-variants spark-caller-partitions mark-duplicates-partitions spark-output-partitions"
     steps:
       - uses: actions/checkout@v7
 

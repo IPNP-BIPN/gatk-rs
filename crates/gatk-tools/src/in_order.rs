@@ -483,7 +483,7 @@ where
         // What ended the walk, and whether the regions it cut may still be handed out.
         let (mut failure, mut whole) = (None, true);
         loop {
-            let waiting = whole && walk.releasable() > 0;
+            let waiting = whole && walk.is_releasable();
             if waiting && regions.len() < most_regions {
                 match (stages.next)(walk).expect("one is waiting") {
                     Ok(region) => put(&mut regions, Job::Region(region)),
@@ -502,7 +502,7 @@ where
                         put(&mut windows, Job::Window(window));
                         continue;
                     }
-                    Ok(step) if quiet && walk.releasable() == 0 => match step {
+                    Ok(step) if quiet && !walk.is_releasable() => match step {
                         Step::Draws => {
                             walk.draw(random);
                             continue;

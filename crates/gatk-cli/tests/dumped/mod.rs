@@ -48,7 +48,14 @@ pub fn written(out: &Path, root: &str) -> String {
         all.extend_from_slice(file.file_name().expect("a name").as_encoded_bytes());
         all.push(b'\n');
         let mut text = std::fs::read(&file).expect("an output");
-        let mut binary = matches!(extension.as_deref(), Some("bam" | "tbi" | "sbi" | "index"));
+        let mut binary = matches!(
+            extension.as_deref(),
+            Some("bam" | "cram" | "tbi" | "sbi" | "index")
+        );
+        if extension.as_deref() == Some("cram") {
+            // Without the file's name, that the definition of the file has for an id.
+            text = text[26..].to_vec();
+        }
         if extension.as_deref() == Some("sbi") {
             // Without the length of the compressed file and the offsets in it.
             text = text[12..68].to_vec();
@@ -76,11 +83,14 @@ pub fn written(out: &Path, root: &str) -> String {
             .split(|byte| *byte == b'\n')
             .filter(|_| !text.is_empty())
         {
-            if !["##", "@", "#:GATK"]
+            if !["##", "@", "#:GATK", "# Started on: "]
                 .iter()
                 .any(|head| line.starts_with(head.as_bytes()))
             {
-                let line = String::from_utf8_lossy(line).replace(root, "<dir>");
+                // Each run here has a folder of its own, for the one all the dump's share.
+                let line = String::from_utf8_lossy(line)
+                    .replace(out.to_str().expect("a path"), "<dir>/out")
+                    .replace(root, "<dir>");
                 all.extend_from_slice(line.as_bytes());
                 all.push(b'\n');
             }
@@ -189,6 +199,8 @@ pub fn differs(
     let status = match class {
         _ if class.starts_with("org.broadinstitute.barclay.argparser.CommandLine") => 1,
         _ if class.contains("UserException") => 2,
+        // No handler of `mainEntry` takes an error: Java ends on it.
+        "java.lang.StackOverflowError" => 1,
         // Its message is no part of what GATK prints: the tool has said what is wrong.
         "org.broadinstitute.hellbender.exceptions.PicardNonZeroExitException" => {
             return (exit != 4)

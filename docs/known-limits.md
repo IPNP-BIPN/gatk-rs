@@ -413,6 +413,23 @@ pinned image. `compare_measured.py` fails CI when a tool goes from some accepted
 | NVScoreVariants | the image has no python, so the import in `onStartup` fails before an input is opened | the `nvscorevariants` CI job, in the Broad image ([nvscorevariants.md](nvscorevariants.md)) |
 | ParallelCopyGCSDirectoryIntoHDFSSpark | `runTool` demands `gs://` and `hdfs://` paths, then connects to an HDFS name node and lists the bucket | nothing: past those two refusals the port stops with its own `PortLimitation` (section 1) |
 
+## Numeric arguments outside the values a covering array gives them
+
+A covering array gives an argument the values its declaration or the tool's documentation allows, so
+it says nothing of `-1`, of `0` where 0 means nothing, or of `NaN`. Two suites do: `argument-limits`
+and `argument-limits-of-fixtures` run a command line of a tool with each of its numeric arguments at
+-1, 0 and 1, or at -1.0, 0.0, 1.5 and NaN, and hold the port to GATK's files or its refusal.
+
+- **What chose the tools.** A run of -1 and 0 over the numeric arguments of 187 tools, beside GATK
+  4.7.0.0 on one Mac (2026-12-28); 21 more have none but those it leaves out, of threads, retries
+  and buffers. `argument-limits-of-fixtures` holds the tools it found apart. That run is not in CI.
+- **Not covered.** The 104 Picard tools whose array is not in this repository, at any of these
+  values; the others of the 187 at 1.5 and NaN; the arguments that set threads, `gcs-*` and
+  deprecated ones. `--bam-partition-size` is tried at 1000 in the place of 1, which makes one Spark
+  task a byte.
+- **HaplotypeCallerSpark** is in neither: the edges suite holds the values its region arguments
+  refuse, one by one.
+
 ## Compressed size of block-compressed VCFs
 
 VCFs written through `gatk_engine::bgzf` (noodles-bgzf, deflate by zlib-rs) are text-identical

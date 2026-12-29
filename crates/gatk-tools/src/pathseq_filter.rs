@@ -804,7 +804,15 @@ fn dust(record: &mut BamRecord, mask_quality: i32, window: i32, tscore: f64) -> 
             }
         }
     }
-    Ok(())
+    // `SAMRecordToGATKReadAdapter.setBaseQualities`, over what the read came with too.
+    let refused = |quality: &&u8| with_qualities && (**quality as i8) < 0;
+    match record.base_qualities.iter().find(refused) {
+        Some(quality) => Err(format!(
+            "java.lang.IllegalArgumentException: Base quality score {} is invalid",
+            *quality as i8
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `BaseQualityClipReadTransformer`.

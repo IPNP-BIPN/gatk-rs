@@ -147,6 +147,19 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
     )
 }
 
+/// `BlockCompressedOutputStream.setDefaultCompressionLevel`, which `instanceMain` calls after
+/// `parseArgs`, refuses a level outside `Deflater`'s 0 to 9.
+pub(crate) fn refuse_compression_level(parser: &Parser) -> Result<(), Thrown> {
+    let level = scalar(parser, "COMPRESSION_LEVEL").and_then(|value| value.parse::<i32>().ok());
+    match level.filter(|level| !(0..=9).contains(level)) {
+        Some(level) => Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            format!("Invalid compression level: {level}"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// `PicardCommandLineProgramExecutor.instanceMain` and what `mainEntry` makes of it, for a tool
 /// [`work`] knows; `None` for any other.
 pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
@@ -181,21 +194,12 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             "java.lang.IllegalArgumentException",
             "Supplied String contains illegal character '\n'.".to_string(),
         )),
-        // `instanceMain`, after `parseArgs`: `BlockCompressedOutputStream.setDefaultCompressionLevel`
-        // refuses a level outside `Deflater`'s 0 to 9.
-        Ok(parser)
-            if scalar(&parser, "COMPRESSION_LEVEL")
-                .and_then(|value| value.parse::<i32>().ok())
-                .is_some_and(|level| !(0..=9).contains(&level)) =>
-        {
-            let level = scalar(&parser, "COMPRESSION_LEVEL").unwrap_or_default();
-            Err(Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                format!("Invalid compression level: {level}"),
-            ))
-        }
         Ok(parser) => {
-            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
+            let run = || {
+                refuse_compression_level(&parser)?;
+                work(&parser, &mut stderr)
+            };
+            let result = crate::run_capturing(run, &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(

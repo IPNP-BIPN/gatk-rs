@@ -41,7 +41,7 @@ const MINIMAL_READ_LENGTH: i32 = 10;
 pub struct FlowEngineArguments {
     pub flow: FlowArguments,
     /// `--flow-order-cycle-length`.
-    pub flow_order_cycle_length: usize,
+    pub flow_order_cycle_length: i32,
     /// `--flow-likelihood-optimized-comp`.
     pub optimized: bool,
     /// `--trim-to-haplotype`.
@@ -360,8 +360,11 @@ pub fn log10_min_true_likelihood(
 }
 
 /// `flowOrder.substring(0, cycle)`.
-fn substring(order: &str, cycle: usize) -> Result<String, FlowEngineError> {
-    order.get(..cycle).map(str::to_string).ok_or_else(|| {
+fn substring(order: &str, cycle: i32) -> Result<String, FlowEngineError> {
+    let cut = usize::try_from(cycle)
+        .ok()
+        .and_then(|cycle| order.get(..cycle));
+    cut.map(str::to_string).ok_or_else(|| {
         FlowEngineError::Thrown(
             "java.lang.StringIndexOutOfBoundsException",
             format!("begin 0, end {cycle}, length {}", order.len()),
@@ -370,11 +373,11 @@ fn substring(order: &str, cycle: usize) -> Result<String, FlowEngineError> {
 }
 
 /// `FlowBasedReadUtils.findFirstUsableFlowOrder`.
-fn first_usable_flow_order(header: &SamHeader, cycle: usize) -> Result<String, FlowEngineError> {
+fn first_usable_flow_order(header: &SamHeader, cycle: i32) -> Result<String, FlowEngineError> {
     for group in &header.read_groups {
         if let Some(order) = group.attributes.get("FO") {
-            if order.len() >= cycle {
-                return Ok(order[..cycle].to_string());
+            if order.len() as i64 >= i64::from(cycle) {
+                return substring(order, cycle);
             }
         }
     }
