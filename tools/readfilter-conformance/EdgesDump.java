@@ -389,6 +389,9 @@ public class EdgesDump {
             }
         }
 
+        sam("unread", header.replace("SM:t", "SM:s") + "@RG\tID:none\tSM:a\tPL:ILLUMINA\n"
+                + halves("chr1", one, variants, 1001, 2101));
+
         // What each of the caller's own checks refuses, inside the job or before it.
         for (final String mode : List.of("", " --strict", " -ERC GVCF")) {
             for (final String bound : List.of("--allele-informative-reads-overlap-margin -1", "--max-alternate-alleles 0",
@@ -399,6 +402,12 @@ public class EdgesDump {
                 add("spark-refused" + (mode + " " + bound).replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
                         + " -I {I}/gaps.bam -L chr1:1001-2100 -O {O}.vcf --create-output-variant-index false"
                         + " --spark-master local[1]" + mode + " " + bound);
+            }
+            // The flow order is asked for in the job, of a sample with no read too.
+            for (final String input : List.of("gaps", "unread")) {
+                add("spark-no-flow-order-" + input + mode.replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
+                        + " -I {I}/" + input + ".bam -L chr1:1001-2100 -O {O}.vcf --create-output-variant-index false"
+                        + " --likelihood-calculation-engine FlowBased --spark-master local[1]" + mode);
             }
         }
 

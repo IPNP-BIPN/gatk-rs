@@ -53,6 +53,21 @@ fn every_bundled_picard_tool_is_dispatched() {
         assert_eq!(seen, "--INPUT in.bam -O out.bam 2", "{name}");
     }
 
+    // Refused before the binary is started, however it is written.
+    let tool = "CollectInsertSizeMetrics";
+    let record = bin.join(format!("{tool}.args"));
+    std::fs::remove_file(&record).unwrap();
+    let refused = [
+        vec![tool, "--MINIMUM_PCT", "NaN"],
+        vec![tool, "MINIMUM_PCT=-NaN"],
+    ];
+    for words in refused {
+        let outcome = gatk_cli::run(&args(&words));
+        assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+        assert!(outcome.stderr.contains("is given NaN"));
+        assert!(!record.exists());
+    }
+
     std::env::set_var("FAKE_STATUS", "1");
     let failed = gatk_cli::run(&args(&["MarkDuplicates", "--INPUT", "in.bam"]));
     assert_eq!(
