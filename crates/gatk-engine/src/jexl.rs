@@ -279,11 +279,9 @@ fn format_double(value: f64) -> String {
     jmath::to_string::double_to_string(value)
 }
 
-/// `JexlArithmetic.compare(left, right, operator)`: the branch order is the behaviour.
+/// `JexlArithmetic.compare(left, right, operator)`: the branch order is the behaviour. Its callers
+/// answer for a null themselves.
 fn compare(left: &Value, right: &Value, operator: &str) -> Result<i32, JexlError> {
-    if matches!(left, Value::Null) || matches!(right, Value::Null) {
-        return Err(not_compared(left, right, operator));
-    }
     if left.is_floating_point() || right.is_floating_point() {
         let lhs = to_double(left)?;
         let rhs = to_double(right)?;
@@ -341,26 +339,9 @@ fn compare(left: &Value, right: &Value, operator: &str) -> Result<i32, JexlError
         }
         _ => {}
     }
-    Err(not_compared(left, right, operator))
-}
-
-/// The `ArithmeticException` of two values without an order.
-fn not_compared(left: &Value, right: &Value, operator: &str) -> JexlError {
-    JexlError::Arithmetic(format!(
-        "Object comparison:({} {operator} {})",
-        concatenated(left),
-        concatenated(right)
-    ))
-}
-
-/// A value as `+` writes it after a string in Java. An array would print its identity hash, which
-/// no user sees: `thrown` answers with the place of the operator, not with this text.
-fn concatenated(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Double(d) if d.is_nan() => "NaN".to_string(),
-        _ => to_jexl_string(value).unwrap_or_else(|_| "an object".to_string()),
-    }
+    // The text goes on with the two values there, which no user sees: `thrown` answers with the
+    // place of the operator.
+    Err(JexlError::Arithmetic("Object comparison".into()))
 }
 
 /// `String.compareTo`: the difference of the first differing char, else of the lengths. The sign
@@ -1383,10 +1364,7 @@ fn evaluate(
             Value::Float(f) => Ok(Value::Float(-f)),
             Value::Double(d) => Ok(Value::Double(-d)),
             Value::Bool(b) => Ok(Value::Bool(!b)),
-            other => Err(JexlError::Arithmetic(format!(
-                "Object negation:({})",
-                concatenated(&other)
-            ))),
+            _ => Err(JexlError::Arithmetic("Object negation".into())),
         },
         Node::Complement(inner) => Ok(Value::Long(!to_long(&value(inner)?)?)),
         // Short-circuiting, as the Interpreter's ASTAndNode and ASTOrNode do.

@@ -489,8 +489,8 @@ impl CompressedFile {
     }
 
     /// The blocks from `address` on, inflated in order.
-    fn blocks_from(&self, address: u64) -> BgzfReader<BufReader<At<'_>>> {
-        BgzfReader::new(self.reader_at(address))
+    fn blocks_from(&self, address: u64) -> BlockReader<'_> {
+        BgzfReader::new(crate::damaged_input::Blocks::new(self.reader_at(address)))
     }
 
     /// `data.get(at..at + length)`.
@@ -510,6 +510,9 @@ impl CompressedFile {
 fn malformed(error: impl std::fmt::Display) -> ReadsError {
     ReadsError::Malformed(format!("{error}"))
 }
+
+/// The blocks of a file, in order.
+type BlockReader<'a> = BgzfReader<crate::damaged_input::Blocks<BufReader<At<'a>>>>;
 
 impl CompressedFile {
     /// Whether a block that holds something comes at `address`, past the empty ones.
@@ -537,10 +540,14 @@ impl CompressedFile {
             false => &self.name,
         };
         let (class, message) = match error {
-            BgzfError::PrematureEnd => (
-                "htsjdk.samtools.FileTruncatedException",
-                format!("Premature end of file: {file}"),
-            ),
+            // Also what the reader makes of a block that is whole and leaves its data no byte.
+            BgzfError::PrematureEnd => (self.block_length(at))
+                .and_then(|length| self.get(at, length as usize).ok()?)
+                .and_then(|block| crate::damaged_input::block(&block, file).err())
+                .unwrap_or_else(|| {
+                    let class = "htsjdk.samtools.FileTruncatedException";
+                    (class, format!("Premature end of file: {file}"))
+                }),
             BgzfError::IncorrectHeaderSize
             | BgzfError::UnexpectedBlockLength(_)
             | BgzfError::InvalidFilePointer(_)
@@ -3239,7 +3246,7 @@ impl Ahead {
 struct BlockCursor<'a> {
     data: &'a CompressedFile,
     /// The blocks from `next_address` on, while the cursor reads forward.
-    reader: Option<BgzfReader<BufReader<At<'a>>>>,
+    reader: Option<BlockReader<'a>>,
     /// The blocks inflated ahead, which come before `reader`'s while they last.
     ahead: Option<Ahead>,
     /// Byte offset of the current block in the compressed file.
@@ -3676,6 +3683,83 @@ mod tests {
     use super::*;
     use htsjdk_bam::tag::Tag;
     use htsjdk_bam::text_parse::parse_cigar;
+
+    /// The blocks of `parts`, one each, an empty one where a part is empty, and where each ends.
+    fn blocks_of(parts: &[&[u8]]) -> (Vec<u8>, Vec<u64>) {
+        use std::io::Write as _;
+        let (mut file, mut ends) = (Vec::new(), Vec::new());
+        for part in parts {
+            let mut block = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+            block.write_all(part).unwrap();
+            file.extend(match part.is_empty() {
+                true => block.into_inner().unwrap(),
+                false => block.into_inner_without_terminator().unwrap(),
+            });
+            ends.push(file.len() as u64);
+        }
+        (file, ends)
+    }
+
+    fn compressed(name: &str, bytes: &[u8]) -> CompressedFile {
+        let path = std::env::temp_dir().join(format!("{name}-{}.gz", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let file = CompressedFile::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file
+    }
+
+    #[test]
+    fn data_follows_the_empty_blocks_or_does_not() {
+        let (mut bytes, ends) = blocks_of(&[b"one", b"", b"", b"two", b""]);
+        bytes.extend([7; 40]);
+        let file = compressed("data-follows", &bytes);
+        let follows = |at| file.data_follows(at).unwrap();
+        assert_eq!(
+            [0, ends[0], ends[1], ends[2]].map(follows),
+            [true; 4],
+            "{ends:?}"
+        );
+        assert_eq!([ends[3], ends[4]].map(follows), [false; 2]);
+    }
+
+    /// The frames taken at once stop before an empty block, a header that is none and the file's end.
+    #[test]
+    fn frames_end_where_the_blocks_one_by_one_would() {
+        let text = [b"some words, ".repeat(9), b"and others, ".repeat(9)];
+        let (bytes, ends) = blocks_of(&[&text[0], &text[1], b"", &text[0]]);
+        let file = compressed("frames", &bytes);
+        let to = |at, count| frames(&file, at, count).unwrap();
+        assert_eq!([to(0, 1), to(0, 2), to(0, 9)], [ends[0], ends[1], ends[1]]);
+        assert_eq!([to(ends[1], 9), to(ends[2], 9)], [ends[1], ends[3]]);
+        assert_eq!(to(1, 9), 1);
+        let cut = compressed("frames-cut", &bytes[..ends[1] as usize - 1]);
+        assert_eq!(frames(&cut, 0, 9).unwrap(), ends[0]);
+    }
+
+    /// What a stream drops from its front moves the places of the empty blocks behind it.
+    #[test]
+    fn an_empty_block_keeps_its_place_when_the_front_is_dropped() {
+        let part = vec![b'x'; 60_000];
+        let (before, after) = (STREAM_KEPT / part.len() + 2, 3);
+        let mut parts: Vec<&[u8]> = vec![b"start", b""];
+        parts.extend(std::iter::repeat_n(&part[..], before));
+        parts.push(b"");
+        parts.extend(std::iter::repeat_n(&part[..], after));
+        let (bytes, ends) = blocks_of(&parts);
+        let mut stream = Stream::new(&compressed("stream", &bytes), 0).unwrap();
+        let whole = 5 + (before + after) * part.len();
+        stream.fill(whole).unwrap();
+        let second = 5 + before * part.len();
+        let expected = [(5, ends[1]), (second, ends[before + 2])];
+        assert_eq!(stream.empty, expected);
+        stream.at = STREAM_KEPT + 1;
+        stream.fill(whole - stream.at).unwrap();
+        assert_eq!(
+            (stream.at, stream.buffer.len()),
+            (0, whole - STREAM_KEPT - 1)
+        );
+        assert_eq!(stream.empty, [(second - STREAM_KEPT - 1, ends[before + 2])]);
+    }
 
     #[test]
     fn a_long_cigar_comes_back_from_its_tag() {

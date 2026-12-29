@@ -840,8 +840,9 @@ mod tests {
         let (class, _) = said(SlippageError::FallbackUnmeasured);
         assert_eq!(class, PORT_LIMITATION);
         let (bucket, length) = (1, 9);
-        let (class, _) = said(HashOrderError::BucketTreeified { bucket, length });
+        let (class, message) = said(HashOrderError::BucketTreeified { bucket, length });
         assert_eq!(class, PORT_LIMITATION);
+        assert!(message.contains("9 entries in bucket 1"), "{message}");
 
         let allele = || htsjdk_vcf::allele::AlleleError::NullAllele;
         let (value, bound) = (0.0, 1.0);
@@ -892,6 +893,11 @@ mod tests {
             said(StrandArtifactError::BetaBinomial(
                 BetaBinomialError::TrialsNegative { n: -1 },
             )),
+            said(StrandArtifactError::NumberFormat { input: text() }),
+            said(StrandArtifactError::Combinatorics(
+                CombinatoricsError::Negative { n: -1 },
+            )),
+            said(SlippageError::Beta(BetaError::TooSmall { value, bound })),
             said(SlippageError::NonFiniteSum(
                 crate::natural_log_utils::NonFiniteSum,
             )),

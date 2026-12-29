@@ -5,6 +5,7 @@
 use super::*;
 use crate::index_places::{span_of, Line, LongReader};
 use crate::vcf_stream::{Body, Failure, LineReader, Met, Records};
+use gatk_engine::damaged_input::Blocks;
 use gatk_engine::feature_index;
 use gatk_tools::base_recalibrator::KnownSites;
 use gatk_tools::convert_counts_to_depth_file as counts;
@@ -74,7 +75,7 @@ fn unread_format(path: &str) -> Thrown {
 
 pub(super) enum Index {
     Text(TribbleIndex, File),
-    BlockCompressed(Box<TabixReader<BufReader<File>>>),
+    BlockCompressed(Box<TabixReader<Blocks<BufReader<File>>>>),
     /// A BCF's features are all in [`FeatureQueries::found`].
     // shortcut: a BCF is read whole; read it by its index's blocks when one is too large for that.
     Bcf,
@@ -96,7 +97,7 @@ impl Index {
         if feature_index::tabix(&index_path)?.is_none() {
             return Err(feature_index::cut(&index_path).into());
         }
-        let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(file));
+        let text = htsjdk_bgzf::read::BgzfReader::new(Blocks::new(BufReader::new(file)));
         let reader = TabixReader::new(text, &bytes).map_err(|error| {
             let refused = format!(
                 "the port does not read the tabix index {index_path}: {}",
@@ -256,6 +257,7 @@ fn unprefetched(path: &str, asked: (&str, i32, i32)) -> Thrown {
 /// it. `None` for what htsjdk has no exception of its own for.
 fn unread_query(path: &str, error: &TabixReadError) -> Option<Thrown> {
     use htsjdk_bgzf::read::BgzfError;
+    const RUNTIME_IO: &str = "htsjdk.samtools.util.RuntimeIOException";
     let error = match error {
         TabixReadError::NumberFormat(_) => {
             let class = "java.lang.NumberFormatException";
@@ -270,23 +272,21 @@ fn unread_query(path: &str, error: &TabixReadError) -> Option<Thrown> {
             format!("java.io.IOException: {error} for {file}")
         }
         BgzfError::IncorrectHeaderSize => format!("java.io.IOException: {error}: {file}"),
-        BgzfError::PrematureEnd => {
-            let class = "htsjdk.samtools.FileTruncatedException";
-            return Some(Thrown::non_user(class, format!("{error}: {file}")));
-        }
-        // The words are the inflater's.
+        // The words are the inflater's, or those of a block that leaves its data no byte.
         // shortcut: those of the file's first damaged block, whichever the query met; upgrade if a
         // file with two is ever measured.
         _ => {
             let bytes = std::fs::read(path).ok()?;
             let damage = gatk_tools::damaged_input::of_blocks(&bytes, &file).1?;
+            // A seek passes over a block too short for its own header, and ends past it.
+            if matches!(error, BgzfError::PrematureEnd) && damage.class == RUNTIME_IO {
+                let class = "htsjdk.samtools.FileTruncatedException";
+                return Some(Thrown::non_user(class, format!("{error}: {file}")));
+            }
             return Some(Thrown::non_user(damage.class, damage.message));
         }
     };
-    Some(Thrown::non_user(
-        "htsjdk.samtools.util.RuntimeIOException",
-        what,
-    ))
+    Some(Thrown::non_user(RUNTIME_IO, what))
 }
 
 /// The lines of `block`: none in one that ends before it starts.
