@@ -1096,6 +1096,19 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "a wrong CRC32 written on purpose: noodles checks it and htsjdk does not, as above",
     ),
     (
+        "bgzf: edges.txt.gz:",
+        "htsjdk-rs panics, noodles Err(\"invalid frame size\")",
+        "a block whose size leaves its data no byte, on purpose: `inflate_frame` of htsjdk-bgzf \
+         subtracts past zero where htsjdk throws. gatk-rs refuses such a block before it, in \
+         GATK's words, which the golden holds",
+    ),
+    (
+        "bgzf: edges.txt.gz:",
+        "index-fewer.",
+        "a block that goes on past the size it declares, on purpose: htsjdk-bgzf stops at what is \
+         declared, as GATK does, whose answer the golden holds",
+    ),
+    (
         "bam: damaged_files.txt.gz:",
         "cut-",
         "a BAM cut inside a record or its header, at a place its blocks do not show, on \
@@ -1277,8 +1290,14 @@ fn noodles_reads_what_htsjdk_rs_reads() {
                 Kind::CramBai => compare_bai(&found, &[], &mut report),
                 Kind::Vcf => compare_vcf(&found, &found.bytes, &mut report),
                 Kind::Bgzf => {
-                    let ours = htsjdk_bgzf::read::decompress_all(&found.bytes);
                     let theirs = noodles_inflate(&found.bytes);
+                    let ours = || htsjdk_bgzf::read::decompress_all(&found.bytes);
+                    let Ok(ours) = std::panic::catch_unwind(ours) else {
+                        let theirs = theirs.map(|v| v.len()).map_err(|e| e.to_string());
+                        let what = format!("htsjdk-rs panics, noodles {theirs:?}");
+                        report.differ("bgzf", &found.at, what);
+                        continue;
+                    };
                     let inflated = match (ours, theirs) {
                         (Ok(o), Ok(t)) if o == t => o,
                         // A truncated or corrupt fixture that both refuse is an agreement.

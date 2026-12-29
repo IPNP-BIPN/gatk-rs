@@ -9,11 +9,14 @@ import org.broadinstitute.gatk.nativebindings.pairhmm.ReadDataHolder;
 import org.broadinstitute.gatk.nativebindings.smithwaterman.SWNativeAlignerResult;
 import org.broadinstitute.gatk.nativebindings.smithwaterman.SWOverhangStrategy;
 import org.broadinstitute.gatk.nativebindings.smithwaterman.SWParameters;
+import org.broadinstitute.hellbender.utils.bwa.BwaMemIndex;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Random;
 import java.util.zip.Inflater;
@@ -117,6 +120,26 @@ public class RustKernelsTest {
         hmm.computeLikelihoods(reads, haps, out);
         for (int r = 0; r < 3; r++) {
             Assert.assertTrue(out[r * 2] < 0 && out[r * 2 + 1] < out[r * 2], Arrays.toString(out));
+        }
+    }
+
+    @Test
+    public void theBwaImageOfAFastaIsWritten() throws Exception {
+        RustNativeLibrary.load();
+        final Path fasta = Files.createTempFile("bwa", ".fasta");
+        final Path image = Files.createTempFile("bwa", ".img");
+        try {
+            Files.writeString(fasta, ">one\nACGTACGGTTCAGCATTGCA\n");
+            Assert.assertTrue(BwaMemIndex.createIndexImageFile(fasta.toString(), image.toString()));
+            Assert.assertTrue(Files.size(image) > 0);
+            // BWA takes the space for an ambiguous base, and cannot read back what it wrote of it.
+            Files.writeString(fasta, ">one\nACGT ACGGTT\n");
+            final IllegalStateException refused = Assert.expectThrows(IllegalStateException.class,
+                    () -> BwaMemIndex.createIndexImageFile(fasta.toString(), image.toString()));
+            Assert.assertTrue(refused.getMessage().startsWith("[bns_restore_core] Parse error"), refused.getMessage());
+        } finally {
+            Files.delete(fasta);
+            Files.delete(image);
         }
     }
 
