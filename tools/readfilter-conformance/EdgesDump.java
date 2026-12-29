@@ -615,6 +615,108 @@ public class EdgesDump {
         add("spark-variants-header", "HaplotypeCallerSpark -R {I}/header.fasta -I {I}/header.bam -L chr1 -O {O}.vcf"
                 + " --debug-assembly-variants-out {O}.debug.vcf --spark-master local[1]");
 
+        // Padding below zero, which only the trimming of old asks of an interval.
+        for (final int extension : new int[] {-1, 0, 1}) {
+            add("legacy-trimming-" + extension, "HaplotypeCaller -R {I}/whole.fasta -I {I}/gaps.bam -L chr1:1000-1700"
+                    + " --enable-legacy-assembly-region-trimming true -O {O}.vcf"
+                    + " --max-extension-into-assembly-region-padding-legacy " + extension);
+        }
+        for (final String padding : List.of("snps", "indels")) {
+            add("legacy-trimming-" + padding, "HaplotypeCaller -R {I}/whole.fasta -I {I}/gaps.bam -L chr1:1000-1700"
+                    + " --enable-legacy-assembly-region-trimming true -O {O}.vcf --padding-around-" + padding + " -1");
+        }
+        add("legacy-trimming-mutect", "Mutect2 -R {I}/whole.fasta -I {I}/gaps.bam -L chr1:1000-1700"
+                + " --enable-legacy-assembly-region-trimming true -O {O}.vcf"
+                + " --max-extension-into-assembly-region-padding-legacy -1");
+
+        // Copy number calls joined with a padding that is a fraction of their length, or of their bins.
+        final String calls = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=" + LONG + ">\n##contig=<ID=chr2,length=500>\n"
+                + "##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n"
+                + "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"t\">\n"
+                + "##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"l\">\n"
+                + "##INFO=<ID=ALGORITHMS,Number=.,Type=String,Description=\"a\">\n"
+                + "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n"
+                + "##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"c\">\n"
+                + "##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"q\">\n"
+                + "##FORMAT=<ID=ECN,Number=1,Type=Integer,Description=\"n\">\n"
+                + "##ALT=<ID=DEL,Description=\"d\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts\n";
+        final StringBuilder segments = new StringBuilder(calls);
+        final StringBuilder depths = new StringBuilder(calls);
+        for (final int[] call : new int[][] {{1001, 2000}, {2101, 3000}, {3001, 5000}, {399_001, 400_000}}) {
+            final String place = "chr1\t" + call[0] + "\tc" + call[0] + "\t" + one.charAt(call[0] - 1) + "\t<DEL>\t.\t.\t";
+            segments.append(place).append("END=").append(call[1]).append("\tGT:CN:QS\t0/1:1:100\n");
+            depths.append(place).append("SVTYPE=DEL;END=").append(call[1]).append(";SVLEN=").append(call[1] - call[0] + 1)
+                    .append(";ALGORITHMS=depth\tGT:ECN:CN\t0/1:2:1\n");
+        }
+        for (final var vcf : Map.of("segments", segments, "depths", depths).entrySet()) {
+            text(vcf.getKey() + ".vcf", vcf.getValue().toString());
+            ReferenceFilesDump.index(DIR.resolve("in/" + vcf.getKey() + ".vcf"));
+        }
+        text("calls.ped", "fam\ts\t0\t0\t1\t0\n");
+        text("ploidy.tsv", "SAMPLE\tchr1\tchr2\ns\t2\t2\n");
+        text("bins.bed", "chr1\t1000\t1500\nchr1\t1600\t2000\nchr1\t2100\t3000\nchr1\t3050\t4000\nchr1\t4100\t5000\n"
+                + "chr1\t399000\t400000\n");
+        for (final String fraction : List.of("-1", "-0.0001", "0", "0.25", "3000000", "NaN")) {
+            add("defragment-" + fraction, "SVCluster -R {I}/whole.fasta -V {I}/depths.vcf --ploidy-table {I}/ploidy.tsv"
+                    + " --algorithm DEFRAGMENT_CNV --variant-prefix v -O {O}.vcf --defrag-padding-fraction " + fraction);
+            add("segments-" + fraction, "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/segments.vcf"
+                    + " --pedigree {I}/calls.ped -O {O}.vcf --defragmentation-padding-fraction " + fraction);
+        }
+        // A record it refuses, first, in the middle and last: the walker names the one after it.
+        final String middle = "chr1\t2101\t.\t" + one.charAt(2100) + "\t<DEL>\t.\t.\tEND=3000\tGT:CN:QS\t0/0/1:1:100\n";
+        final String[] records = segments.substring(calls.length()).split("(?<=\n)");
+        for (final var order : Map.of("first", List.of(middle, records[2], records[3]),
+                "middle", List.of(records[0], middle, records[2], records[3]),
+                "last", List.of(records[0], middle), "alone", List.of(middle)).entrySet()) {
+            text("refused-" + order.getKey() + ".vcf", calls + String.join("", order.getValue()));
+            ReferenceFilesDump.index(DIR.resolve("in/refused-" + order.getKey() + ".vcf"));
+            add("segments-refused-" + order.getKey(), "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/refused-"
+                    + order.getKey() + ".vcf --pedigree {I}/calls.ped -O {O}.vcf");
+        }
+        add("segments-refused-distance", "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/refused-middle.vcf"
+                + " --pedigree {I}/calls.ped -O {O}.vcf --combine-variants-distance 1000");
+        add("segments-refused-max", "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/refused-middle.vcf"
+                + " --pedigree {I}/calls.ped -O {O}.vcf --combine-variants-distance 1000 --max-distance 1500");
+        for (final String fraction : List.of("-9", "-2", "-1", "-0.4", "0", "1", "3000000000")) {
+            add("segments-bins-" + fraction, "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/segments.vcf"
+                    + " --pedigree {I}/calls.ped -O {O}.vcf --model-call-intervals {I}/bins.bed"
+                    + " --defragmentation-padding-fraction " + fraction);
+        }
+
+        // Header lines of a report's table, whose empty fields at the end are none.
+        final String data = "#:GATKTable:2:0:%s:%s:;";
+        final String told = "#:GATKTable:Arguments:Recalibration argument collection values used in this run";
+        final String[][] tops = {
+            {"whole", data, told}, {"data-short", "#:GATKTable:2", told}, {"data-colons", "#:GATKTable:2::::", told},
+            {"data-only-colons", "::::", told}, {"data-empty", "", told}, {"data-no-format", "#:GATKTable:2:0:::", told},
+            {"name-colons", data, "#:GATKTable:::"}, {"name-only-colons", data, "::::"}, {"name-empty", data, ""},
+            {"name-colon", data, ":"}, {"name-no-description", data, "#:GATKTable:Arguments:::"},
+        };
+        for (final String[] top : tops) {
+            text("report-" + top[0] + ".txt", "#:GATKReport.v1.1:1\n" + top[1] + "\n" + top[2]
+                    + "\nArgument  Value\n\n");
+            add("report-" + top[0], "GatherBQSRReports -I {I}/report-" + top[0] + ".txt -O {O}.txt");
+        }
+        for (final String count : new String[] {"", ":", "::", ":1::"}) {
+            final String name = "report-count" + count.replace(':', '_');
+            text(name + ".txt", "#:GATKReport.v1.1" + count + "\n" + data + "\n" + told + "\nArgument  Value\n\n");
+            add(name, "GatherBQSRReports -I {I}/" + name + ".txt -O {O}.txt");
+        }
+
+        // A read past the start of an intron by six bases that are the next exon's: mapped, placed without
+        // being mapped, and on a contig the reference has not.
+        final String spliced = one.substring(989, 1019) + one.substring(1119, 1125);
+        for (final String[] kind : new String[][] {{"mapped", "0", "chr1"}, {"placed", "4", "chr1"}, {"unknown", "0", "chr3"}}) {
+            final String over = "over\t" + kind[1] + "\t" + kind[2] + "\t990\t60\t36M\t*\t0\t0\t" + spliced + "\t"
+                    + "I".repeat(36) + "\tRG:Z:a\n";
+            final String intron = "intron\t0\tchr1\t991\t60\t29M100N21M\t*\t0\t0\t" + one.substring(990, 1019)
+                    + one.substring(1119, 1140) + "\t" + "I".repeat(50) + "\tRG:Z:a\n";
+            sam("splice-" + kind[0], "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:" + LONG
+                    + "\n@SQ\tSN:chr2\tLN:500\n@SQ\tSN:chr3\tLN:5000\n@RG\tID:a\tSM:s\tLB:one\tPL:ILLUMINA\n"
+                    + (kind[2].equals("chr1") ? over + intron : intron + over));
+            add("splice-" + kind[0], "SplitNCigarReads -R {I}/whole.fasta -I {I}/splice-" + kind[0] + ".bam -O {O}.bam");
+        }
+
         for (final var file : Files.list(DIR.resolve("in")).sorted().toList()) {
             System.out.println("file " + file.getFileName() + "=" + Base64.getEncoder().encodeToString(Files.readAllBytes(file)));
         }

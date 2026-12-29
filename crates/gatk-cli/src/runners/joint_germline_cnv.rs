@@ -18,14 +18,16 @@
 //!   and `AN` are recomputed. `AF` of a record with both `<DEL>` and `<DUP>` is the COUNT, not a
 //!   frequency, as the reference writes it.
 //!
-//! The grouping arguments of the walker (`--combine-variants-distance`, `--max-distance`,
-//! `--ref-padding`) only change how records are handed over, never their order, and the tool reads
-//! no reference window, so none of them reaches the output.
+//! The grouping arguments of the walker (`--combine-variants-distance`, `--max-distance`) only
+//! change how records are handed over, never their order, so all they reach is which record a
+//! refusal names: a group is applied on the record that opens the next one. The tool reads no
+//! reference window, so `--ref-padding` reaches nothing.
 
 use super::*;
 
 use std::borrow::Cow;
 
+use gatk_tools::multi_variant::GroupedOnStart;
 use gatk_tools::sv_cluster_engine::{
     CanonicalLinkage, ClusteringType, CnvLinkage, Engine, EngineError, Padding,
 };
@@ -166,12 +168,26 @@ impl Settings {
     }
 }
 
+/// A driving record, as the walker groups them.
+struct Driven<'a>(Cow<'a, VariantContext>);
+
+impl gatk_tools::multi_variant::Located for Driven<'_> {
+    fn contig(&self) -> &str {
+        &self.0.contig
+    }
+    fn start(&self) -> i64 {
+        self.0.start
+    }
+    fn end(&self) -> i64 {
+        self.0.stop
+    }
+}
+
 /// `createDepthOnlyFromGCNVWithOriginalGenotypes`: `None` for a record the entry filters drop.
 fn depth_only_record(
     record: &VariantContext,
     settings: &Settings,
     sequences: &[(String, i32)],
-    wrapped: &dyn Fn(&VariantContext) -> Thrown,
 ) -> Result<Option<Member>, Thrown> {
     let genotypes: Vec<Genotype> = record.genotypes.iter().cloned().collect();
     if genotypes.len() == 1 {
@@ -203,7 +219,13 @@ fn depth_only_record(
             rebuilt.alleles = vec![Allele::no_call(); ploidy.max(0) as usize];
         } else {
             if genotype.alleles.len() as i32 > ploidy {
-                return Err(wrapped(record));
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalStateException",
+                    format!(
+                        "Encountered genotype with ploidy {ploidy} but {} alleles.",
+                        genotype.alleles.len()
+                    ),
+                ));
             }
             while (rebuilt.alleles.len() as i32) < ploidy {
                 rebuilt.alleles.push(reference.clone());
@@ -213,8 +235,8 @@ fn depth_only_record(
         prepared.push(rebuilt);
     }
     variant.genotypes = prepared.into();
-    let call =
-        gatk_tools::sv_call_record::create(&variant, sequences).map_err(|_| wrapped(record))?;
+    let call = gatk_tools::sv_call_record::create(&variant, sequences)
+        .map_err(|refused| by_class(refused.class(), refused.message()))?;
     let kept: Vec<Genotype> = variant
         .genotypes
         .iter()
@@ -849,29 +871,19 @@ fn joint_germline_cnv_run(parser: &Parser, stream: bool) -> Outcome {
         sink: stream.then(|| RecordSink::open(parser, &output, &stream_header)),
         keep: &*keep,
     };
-    let result = (|| -> Result<(), Thrown> {
-        let mut current: Option<String> = None;
-        for next in records {
-            let (input, record) = next?;
-            let wrapped = |record: &VariantContext| driving.apply_failure(input, record);
-            if only_starting_inside {
-                if let Some(intervals) = intervals.as_deref() {
-                    let start = record.start as i32;
-                    let inside = intervals.iter().any(|interval| {
-                        interval.contig == record.contig
-                            && interval.start <= start
-                            && start <= interval.end
-                    });
-                    if !inside {
-                        continue;
-                    }
-                }
-            }
-            if current.as_deref().is_some_and(|c| c != record.contig) {
-                traversal.process_clusters()?;
-            }
-            current = Some(record.contig.clone());
-            let Some(member) = depth_only_record(&record, &settings, &sequences, &wrapped)? else {
+    let mut grouping = GroupedOnStart::new(
+        i64::from(number_or(parser, "combine-variants-distance", 0)),
+        i64::from(number_or(parser, "max-distance", i32::MAX)),
+    );
+    let mut current: Option<String> = None;
+    let mut apply = |traversal: &mut Traversal, group: Vec<Driven>| -> Result<(), Thrown> {
+        let contig = &group[0].0.contig;
+        if current.as_ref().is_some_and(|c| c != contig) {
+            traversal.process_clusters()?;
+        }
+        current = Some(contig.clone());
+        for Driven(record) in &group {
+            let Some(member) = depth_only_record(record, &settings, &sequences)? else {
                 continue;
             };
             if multi_sample {
@@ -888,6 +900,42 @@ fn joint_germline_cnv_run(parser: &Parser, stream: bool) -> Outcome {
                     .map_err(engine_error)?;
                 traversal.defragment(groups)?;
             }
+        }
+        Ok(())
+    };
+    let result = (|| -> Result<(), Thrown> {
+        for next in records {
+            let (input, record) = next?;
+            if only_starting_inside {
+                if let Some(intervals) = intervals.as_deref() {
+                    let start = record.start as i32;
+                    let inside = intervals.iter().any(|interval| {
+                        interval.contig == record.contig
+                            && interval.start <= start
+                            && start <= interval.end
+                    });
+                    if !inside {
+                        continue;
+                    }
+                }
+            }
+            // `MultiVariantWalker.traverse` names the record that opens the next group. A streamed
+            // run refuses nothing itself.
+            let opening = match &record {
+                Cow::Borrowed(record) => Some(*record),
+                Cow::Owned(_) => None,
+            };
+            if let Some(group) = grouping.accept(Driven(record)) {
+                apply(&mut traversal, group).map_err(|error| match opening {
+                    Some(opening) if error.exception != PORT_LIMITATION => {
+                        driving.apply_failure(input, opening)
+                    }
+                    _ => error,
+                })?;
+            }
+        }
+        if let Some(group) = grouping.finish() {
+            apply(&mut traversal, group)?;
         }
         traversal.process_clusters()
     })();

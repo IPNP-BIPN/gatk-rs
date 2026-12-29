@@ -968,10 +968,10 @@ impl Table {
     }
 }
 
-/// `String.split(":")`, which leaves out the empty fields at the end.
+/// `String.split(":")`, which leaves out the empty fields at the end, but not an empty line's one.
 fn fields(line: &str) -> Vec<&str> {
     let mut fields: Vec<&str> = line.split(':').collect();
-    while fields.len() > 1 && fields.last() == Some(&"") {
+    while !line.is_empty() && fields.last() == Some(&"") {
         fields.pop();
     }
     fields

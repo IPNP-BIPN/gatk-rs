@@ -89,7 +89,8 @@ impl SimpleInterval {
     }
 
     /// `SimpleInterval.expandWithinContig`, which is `trimIntervalToContig` on the padded bounds
-    /// and therefore inherits its `None`.
+    /// and therefore inherits its `None`. GATK refuses a padding below zero, which is left to the
+    /// callers: each has its own exception for it.
     pub fn expand_within_contig(&self, padding: i32, contig_length: i32) -> Option<SimpleInterval> {
         trim_interval_to_contig(
             &self.contig,

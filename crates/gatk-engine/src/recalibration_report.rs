@@ -627,7 +627,7 @@ fn parse_arguments(
                 let value = java_to_string(value);
                 let mut found: Vec<&str> = value.split(',').collect();
                 // `String.split` leaves out the empty strings at the end.
-                while found.len() > 1 && found.last() == Some(&"") {
+                while found.last() == Some(&"") {
                     found.pop();
                 }
                 let found = format!("[{}]", found.join(", "));
@@ -698,6 +698,35 @@ mod tests {
         table.set("0", "Argument", Value::Str("covariate".into()));
         table.set("0", "Value", Value::Str("null".into()));
         assert!(parse_arguments(&table).is_ok());
+    }
+
+    /// `String.split` leaves out the empty strings at the end, and no others.
+    #[test]
+    fn a_covariate_list_may_end_in_commas_and_platforms_are_kept() {
+        let read = |rows: &[(&str, Value)]| {
+            let mut table = Table::new("Arguments", "", crate::gatk_report::Sorting::DoNotSort);
+            table.add_column("Argument", "%s");
+            table.add_column("Value", "%s");
+            for (at, (name, value)) in rows.iter().enumerate() {
+                table.set(&at.to_string(), "Argument", Value::Str((*name).into()));
+                table.set(&at.to_string(), "Value", value.clone());
+            }
+            parse_arguments(&table).map(|(arguments, _)| arguments)
+        };
+        let text = |value: &str| Value::Str(value.into());
+        let standard = "ReadGroupCovariate,QualityScoreCovariate,ContextCovariate,CycleCovariate";
+        assert!(read(&[("covariate", text(&format!("{standard},,")))]).is_ok());
+        assert!(read(&[("covariate", text(&format!(",{standard}")))]).is_err());
+        assert!(read(&[("covariate", text(","))]).is_err());
+        let arguments = read(&[
+            ("default_platform", text("illumina")),
+            ("force_platform", text("454")),
+        ])
+        .unwrap();
+        assert_eq!(arguments.default_platform.as_deref(), Some("illumina"));
+        assert_eq!(arguments.force_platform.as_deref(), Some("454"));
+        // `(String) value`, of a value nothing asks for.
+        assert!(read(&[("recalibration_report", Value::Int(1))]).is_err());
     }
 
     #[test]

@@ -196,3 +196,24 @@ pub fn calculate_num_reads_supporting_allele(
     }
     Ok(count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The class of what is under it, which is not the one of the calculation's own checks.
+    #[test]
+    fn a_refusal_from_below_keeps_its_class() {
+        let below = jmath::combinatorics::CombinatoricsError::Negative { n: -1 };
+        let errors = [
+            PowerError::Distribution(BetaBinomialError::Combinatorics(below)),
+            PowerError::Quantile(jmath::binomial::BinomialError::NegativeTrials(-1)),
+        ];
+        for error in errors {
+            assert_eq!(
+                error.java_class(),
+                "org.apache.commons.math3.exception.NotPositiveException"
+            );
+        }
+    }
+}

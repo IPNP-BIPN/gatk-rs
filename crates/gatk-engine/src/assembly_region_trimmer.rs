@@ -225,11 +225,12 @@ impl AssemblyRegionTrimmer {
         span: &SimpleInterval,
         padding: i32,
     ) -> Result<SimpleInterval, TrimmerError> {
+        if padding < 0 {
+            let refused = "padding must be >= 0".to_string();
+            return Err(TrimmerError::IllegalArgument(refused));
+        }
         span.expand_within_contig(padding, self.contig_length)
-            .ok_or_else(|| match padding < 0 {
-                true => TrimmerError::IllegalArgument("padding must be >= 0".to_string()),
-                false => TrimmerError::NullPointer,
-            })
+            .ok_or(TrimmerError::NullPointer)
     }
 
     /// `Result.getVariantRegion()`.

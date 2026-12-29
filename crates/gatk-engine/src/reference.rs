@@ -235,26 +235,8 @@ impl ReferenceFileSource {
             self.cache = Some((at, first, self.normalized(at, first, last)));
         }
         let (_, first, bases) = self.cache.as_ref().expect("the window just read");
-        // `Arrays.copyOfRange`.
-        let (from, to) = (start - first, stop - first + 1);
-        if from > to {
-            throw(
-                "java.lang.IllegalArgumentException",
-                format!("{from} > {to}"),
-            )
-        }
-        if from < 0 {
-            throw(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                format!(
-                    "BUG: bad array indexing.  Cache start {first} and end {}, request start \
-                     {start} end {stop}, offset start {from} and end {to}, base size {}",
-                    first + bases.len() as i64 - 1,
-                    bases.len()
-                ),
-            )
-        }
-        bases[from as usize..to as usize].to_vec()
+        // What is held begins at `start` or before it, so GATK's two refusals here are never met.
+        bases[(start - first) as usize..(stop - first + 1) as usize].to_vec()
     }
 
     /// `ReferenceContext.getBase()` of a locus without a window.
@@ -462,6 +444,70 @@ mod tests {
     ) -> Result<Vec<u8>, crate::java_exception::JavaException> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(query))
             .map_err(|thrown| *thrown.downcast().expect("an exception"))
+    }
+
+    /// The window that is held, on both sides of each of its bounds.
+    #[test]
+    fn a_query_reads_the_window_of_the_reference_s_cache() {
+        let path = std::env::temp_dir().join(format!("window-{}.fasta", std::process::id()));
+        let length = 2_100_000;
+        let bases: Vec<u8> = (0..length)
+            .map(|at: usize| b"ACGT"[(at * at / 7 + at / 1000) % 4])
+            .collect();
+        std::fs::write(&path, [b">a\n", &bases[..], b"\n"].concat()).unwrap();
+        let fai = path.with_extension("fasta.fai");
+        std::fs::write(&fai, format!("a\t{length}\t3\t{length}\t{}\n", length + 1)).unwrap();
+        let mut source = ReferenceFileSource::open(&path).unwrap();
+        let asked = |source: &mut ReferenceFileSource, start: i32, stop: i32| {
+            let expected = &bases[start as usize - 1..stop as usize];
+            assert!(source.query("a", start, stop) == expected, "{start}-{stop}");
+            (source.cache.as_ref()).map(|(_, first, held)| (*first, first + held.len() as i64 - 1))
+        };
+        // One base more than the cache is wide goes past it.
+        assert_eq!(asked(&mut source, 5_001, 1_005_001), None);
+        assert_eq!(
+            asked(&mut source, 5_001, 1_005_000),
+            Some((4_001, 1_006_001))
+        );
+        for (start, stop) in [(4_001, 4_001), (1_006_001, 1_006_001), (4_001, 900_000)] {
+            assert_eq!(asked(&mut source, start, stop), Some((4_001, 1_006_001)));
+        }
+        for position in [4_001, 4_002, 6_000, 1_006_001] {
+            assert_eq!(source.base("a", position), bases[position as usize - 1]);
+        }
+        assert_eq!(
+            asked(&mut source, 1_006_001, 1_006_002),
+            Some((1_005_001, 2_007_001))
+        );
+        assert_eq!(asked(&mut source, 4_000, 4_000), Some((3_000, 1_005_000)));
+        assert_eq!(asked(&mut source, 900, 901), Some((0, 1_001_900)));
+        assert_eq!(
+            asked(&mut source, 2_000_000, 2_100_000),
+            Some((1_999_000, 2_100_000))
+        );
+
+        let mut fasta = IndexedFasta::open(&path).unwrap();
+        let mut ask = |start, stop| {
+            fasta
+                .query("a", start, stop)
+                .map_err(|thrown| thrown.message.unwrap())
+        };
+        assert_eq!(ask(2, 4), Ok(bases[1..4].to_vec()));
+        assert_eq!(ask(5, 4), Ok(Vec::new()));
+        let refused = "Malformed query; start point 6 lies after end point 4";
+        assert_eq!(ask(6, 4), Err(refused.to_string()));
+        assert_eq!(ask(2_100_000, 2_100_000), Ok(bases[length - 1..].to_vec()));
+        let refused = "Query asks for data past end of contig";
+        assert_eq!(ask(2_100_000, 2_100_001), Err(refused.to_string()));
+
+        // A contig told to begin at the file's first byte has none before it.
+        std::fs::write(&fai, "a\t2\t0\t60\t61\n").unwrap();
+        let mut fasta = IndexedFasta::open(&path).unwrap();
+        assert_eq!(fasta.query("a", 1, 1).unwrap(), b">");
+        let thrown = fasta.query("a", 0, 1).unwrap_err();
+        assert_eq!(thrown.message.as_deref(), Some("Negative position"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&fai).unwrap();
     }
 
     /// Any part of a contig, in any order, is what the file's query answers.
