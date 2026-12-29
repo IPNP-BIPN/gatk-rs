@@ -725,15 +725,15 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
             .take_back(walked, answer)
     }
 
-    /// How many regions can be called now, whatever is still to be drawn.
-    pub fn releasable(&mut self) -> usize {
+    /// Whether a region can be called now, whatever is still to be drawn.
+    pub fn is_releasable(&mut self) -> bool {
         while let Some(shard) = self.open.front() {
             if shard.cutter.is_some() || !shard.regions.ready().is_empty() {
-                return shard.releasable();
+                return shard.is_releasable();
             }
             self.open.pop_front();
         }
-        0
+        false
     }
 
     /// The next region, with its reads to [fill](TraversedRegion::fill) it with if `needs_reads`
@@ -742,7 +742,7 @@ impl<'a, 'r> RegionWalk<'a, 'r> {
         &mut self,
         needs_reads: &dyn Fn(bool) -> bool,
     ) -> Option<Result<TraversedRegion, WalkerError>> {
-        if self.releasable() == 0 {
+        if !self.is_releasable() {
             return None;
         }
         let shard = self.open.front_mut().expect("it has a region");
@@ -961,18 +961,19 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         Ok(())
     }
 
-    fn releasable(&self) -> usize {
+    /// While loci are still walked, the first region waits for the one after it. Asked once a
+    /// region, so no more than those two are looked at.
+    fn is_releasable(&self) -> bool {
         if self.cutter.is_none() {
-            return self.regions.ready().len();
+            return !self.regions.ready().is_empty();
         }
-        let Some(from) = self.drawn_from else {
-            return 0;
-        };
-        self.covered_after
-            .iter()
-            .take_while(|covered| covered.is_some_and(|locus| locus < from))
-            .count()
-            .saturating_sub(1)
+        let covered = |at| self.covered_after.get(at).copied().flatten();
+        (self.drawn_from).is_some_and(|from| {
+            [0, 1]
+                .map(covered)
+                .iter()
+                .all(|locus| locus.is_some_and(|locus| locus < from))
+        })
     }
 }
 
@@ -982,4 +983,112 @@ fn contig_of(record: &BamRecord, header: &SamHeader) -> String {
         .and_then(|index| header.sequences.get(index))
         .map(|sequence| sequence.name.clone())
         .unwrap_or_else(|| "null".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::text_parse::parse_cigar;
+
+    #[test]
+    fn a_refusal_of_a_pileup_keeps_its_class() {
+        let class = |error| WalkerError::ReadState(error).class();
+        assert_eq!(
+            class(ReadStateError::NoContig),
+            "java.lang.NullPointerException"
+        );
+        assert_eq!(
+            class(ReadStateError::DownsamplingUnsupported),
+            crate::java_exception::PORT_LIMITATION
+        );
+    }
+
+    fn header() -> SamHeader {
+        let mut header = SamHeader::default();
+        (header.sequences).push(htsjdk_bam::header::SequenceRecord::new("chr1", 100));
+        for (id, sample) in [("a", "one"), ("b", "two"), ("c", "other")] {
+            let mut group = htsjdk_bam::header::ReadGroup::new(id);
+            group.attributes.set("SM", sample);
+            header.read_groups.push(group);
+        }
+        header
+    }
+
+    fn read(name: &str, start: i32, cigar: &str) -> BamRecord {
+        let cigar = parse_cigar(cigar).unwrap();
+        let length = cigar.read_length() as usize;
+        let mut read = BamRecord {
+            read_name: name.to_string(),
+            reference_index: 0,
+            alignment_start: start,
+            cigar,
+            read_bases: vec![b'A'; length],
+            base_qualities: vec![30; length],
+            ..BamRecord::default()
+        };
+        let group = htsjdk_bam::tag::TagValue::Str(name[..1].to_string());
+        read.tags.insert(htsjdk_bam::tag::Tag::new(b"RG"), group);
+        read
+    }
+
+    fn window(reads: &[BamRecord], loci: &[(i32, i32)]) -> Window {
+        Window {
+            loci: (loci.iter())
+                .map(|(start, end)| SimpleInterval::new("chr1", *start, *end).unwrap())
+                .collect(),
+            bounds: (1, 100),
+            reads: reads.to_vec(),
+            carried: 0,
+            drawn_from: None,
+        }
+    }
+
+    /// The reads are taken without a walk only where the walk would refuse none of them.
+    #[test]
+    fn a_window_s_reads_are_piled_up_by_sample_or_left_to_the_walk() {
+        let samples = [Some("one".to_string()), Some("two".to_string())];
+        let good = [
+            read("b1", 3, "5M"),
+            read("a1", 3, "5M"),
+            read("b2", 4, "5M"),
+        ];
+        let piled = |reads: &[BamRecord], loci: &[(i32, i32)]| {
+            let window = window(reads, loci);
+            let reads = window.reads_as_piled_up(&samples, &header())?;
+            Some((reads.iter()).fold(String::new(), |names, read| names + &read.read_name))
+        };
+        assert_eq!(piled(&good, &[(1, 9)]).as_deref(), Some("a1b1b2"));
+        assert_eq!(piled(&good, &[]), None);
+        assert_eq!(piled(&[], &[(1, 9)]).as_deref(), Some(""));
+        let with = |change: &dyn Fn(&mut BamRecord)| {
+            let mut reads = good.clone();
+            change(&mut reads[1]);
+            piled(&reads, &[(1, 9)])
+        };
+        assert_eq!(with(&|read| read.alignment_start = 5), None);
+        assert_eq!(with(&|read| read.flags = 4), None);
+        assert_eq!(with(&|read| read.base_qualities.truncate(4)), None);
+        assert_eq!(
+            with(&|read| {
+                read.read_bases.clear();
+                read.base_qualities.clear();
+            }),
+            None
+        );
+        let stranger = [read("c1", 3, "5M")];
+        assert_eq!(piled(&stranger, &[(1, 9)]), None);
+    }
+
+    /// A shard's last window has no locus, and its reads are taken in all the same.
+    #[test]
+    fn a_read_is_refused_in_a_window_without_a_locus() {
+        let samples = [Some("one".to_string())];
+        let walked = |reads: &[BamRecord]| {
+            let walked = window(reads, &[]).walk(&samples, &header(), &mut |_, _| ());
+            walked.failure.map(|error| error.class())
+        };
+        assert_eq!(walked(&[]), None);
+        assert_eq!(walked(&[read("a1", 3, "5M")]), None);
+        assert_eq!(walked(&[read("a1", 3, "2D5M")]), Some(MALFORMED_READ));
+    }
 }

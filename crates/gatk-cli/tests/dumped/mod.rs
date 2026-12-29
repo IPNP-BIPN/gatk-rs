@@ -22,6 +22,16 @@ pub fn unescaped(text: &str) -> String {
 
 /// What the dump digests of the text outputs: their lines but for the headers'.
 pub fn written(out: &Path, root: &str) -> String {
+    // The part files of a folder are files beside it.
+    let folder = out.join("o");
+    if folder.is_dir() {
+        for part in std::fs::read_dir(&folder).expect("a folder") {
+            let part = part.expect("a part");
+            let name = part.file_name().into_string().expect("a name");
+            std::fs::rename(part.path(), out.join(format!("o-{name}"))).expect("a move");
+        }
+        std::fs::remove_dir(&folder).expect("an empty folder");
+    }
     let mut files: Vec<_> = (std::fs::read_dir(out).expect("a folder"))
         .map(|file| file.expect("a file").path())
         .collect();
@@ -38,7 +48,18 @@ pub fn written(out: &Path, root: &str) -> String {
         all.extend_from_slice(file.file_name().expect("a name").as_encoded_bytes());
         all.push(b'\n');
         let mut text = std::fs::read(&file).expect("an output");
-        let mut binary = matches!(extension.as_deref(), Some("bam" | "tbi" | "index"));
+        let mut binary = matches!(
+            extension.as_deref(),
+            Some("bam" | "cram" | "tbi" | "sbi" | "index")
+        );
+        if extension.as_deref() == Some("cram") {
+            // Without the file's name, that the definition of the file has for an id.
+            text = text[26..].to_vec();
+        }
+        if extension.as_deref() == Some("sbi") {
+            // Without the length of the compressed file and the offsets in it.
+            text = text[12..68].to_vec();
+        }
         if matches!(extension.as_deref(), Some("bam" | "gz" | "tbi")) {
             let rest;
             (text, rest) = inflated(&text);
@@ -62,11 +83,14 @@ pub fn written(out: &Path, root: &str) -> String {
             .split(|byte| *byte == b'\n')
             .filter(|_| !text.is_empty())
         {
-            if !["##", "@", "#:GATK"]
+            if !["##", "@", "#:GATK", "# Started on: "]
                 .iter()
                 .any(|head| line.starts_with(head.as_bytes()))
             {
-                let line = String::from_utf8_lossy(line).replace(root, "<dir>");
+                // Each run here has a folder of its own, for the one all the dump's share.
+                let line = String::from_utf8_lossy(line)
+                    .replace(out.to_str().expect("a path"), "<dir>/out")
+                    .replace(root, "<dir>");
                 all.extend_from_slice(line.as_bytes());
                 all.push(b'\n');
             }
@@ -175,6 +199,8 @@ pub fn differs(
     let status = match class {
         _ if class.starts_with("org.broadinstitute.barclay.argparser.CommandLine") => 1,
         _ if class.contains("UserException") => 2,
+        // No handler of `mainEntry` takes an error: Java ends on it.
+        "java.lang.StackOverflowError" => 1,
         // Its message is no part of what GATK prints: the tool has said what is wrong.
         "org.broadinstitute.hellbender.exceptions.PicardNonZeroExitException" => {
             return (exit != 4)
@@ -191,7 +217,13 @@ pub fn differs(
             None => message,
         },
     };
-    let named = status != 3 || stderr.contains(class);
+    // The executor's own line, over what the run ends with.
+    let in_a_task = expected.contains(" executor driver): ");
+    let logged = !in_a_task || stderr.contains("ERROR Executor - Exception in task ");
+    // The job that writes ends with no word of its cause, which only the log has.
+    let last = |start| stderr.lines().rfind(|line: &&str| line.contains(start));
+    let aborted = last("SparkException: ").is_some_and(|line| line.ends_with("Job aborted."));
+    let named = logged && !(in_a_task && aborted) && (status != 3 || stderr.contains(class));
     (exit != status || !named || !stderr.contains(message.trim_end())).then(|| {
         format!("{label}: {exit} for {status}\n  GATK {class}: {message}\n  port {stderr}")
     })

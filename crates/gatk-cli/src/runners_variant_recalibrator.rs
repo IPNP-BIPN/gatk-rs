@@ -65,7 +65,8 @@ fn thrown(error: model::ModelError) -> Thrown {
             Failure::Other
         },
         exception: error.class,
-        message: Some(error.message),
+        // What Java makes of no message.
+        message: Some(error.message).filter(|message| message != "null"),
     }
 }
 
@@ -661,7 +662,8 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     };
 
     let mut random = gatk_random();
-    for _ in 0..400 {
+    // `iii < REPLICATE * 2`, in `int`.
+    for _ in 0..number_or(parser, "replicate", 200).wrapping_mul(2) {
         random.next_double();
     }
 
@@ -737,10 +739,11 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
             })?;
         }
         if sample_mod == 0 {
-            return Err(Thrown::non_user(
-                "java.lang.ArithmeticException",
-                "/ by zero",
-            ));
+            // `counter % sampleMod` divides by zero inside `apply`.
+            return Err(match streamed {
+                true => restart(),
+                false => driving.apply_failure(input, &record),
+            });
         }
         if counter % sample_mod == 0 {
             queue.push(record);
@@ -758,8 +761,15 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
 
     // `onTraversalSuccess`, attempt after attempt over the same data.
     let output_model = argument(parser, "output-model");
+    if settings.max_attempts < 1 {
+        // No attempt: the writers are closed over the header alone and over nothing.
+        manager.active.clear();
+        let recal = recal_file(parser, &manager, &contigs)?;
+        write_variant_output(parser, &output, &recal)?;
+        return Ok(Some("false".to_string()));
+    }
     let mut last_error = None;
-    for attempt in 1..=settings.max_attempts.max(1) {
+    for attempt in 1..=settings.max_attempts {
         match train_and_write(
             parser,
             &settings,
@@ -784,7 +794,7 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
                 return Ok(Some("true".to_string()));
             }
             Err(error) => {
-                if attempt >= settings.max_attempts.max(1) {
+                if attempt >= settings.max_attempts {
                     return Err(error);
                 }
                 last_error = Some(error);

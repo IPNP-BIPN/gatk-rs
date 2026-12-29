@@ -26,6 +26,10 @@ tell apart from the port gets an exclusion. Nothing else goes in that file.
 | gatk-readfilter, re-measured at `9d02c826` | 484 | 469 | **0** | 13 | 2 | 3 min |
 | gatk-engine, PairHMM and BQSR files, at `9d02c826` | 1,234 | 988 | **85** | 46 | 115 | 2 h 46 min |
 | the 28 of those 85 that the new tests target, re-run | 39 | 26 | **13** | 0 | 0 | 4 min |
+| the functions of #1836, every changed line | 1,262 | 1,056 | **101** | 88 | 17 | |
+| those but NVScoreVariants', and the lines changed since, re-run | 282 | 235 | **23** | 11 | 13 | |
+| NVScoreVariants after its header was rewritten | 429 | 408 | **12** | 7 | 2 | |
+| those of the 12 that a new test targets, and their neighbours, re-run | 12 | 12 | **0** | 0 | 0 | 6 min |
 
 Measured on cargo-mutants 27.1.0, Homebrew cargo 1.99.1, `-j 4` on a shared 16-core Apple-silicon
 machine. A timeout is a mutant that turns a loop infinite (`offset += length` into `*=` from 0):
@@ -192,3 +196,44 @@ mutated package's tests, so the downstream check cannot be automated with it yet
 These tests check GATK's behaviour as it stands: no GATK bug was found, so there is no Java fix
 to send upstream. The known-site cases would also strengthen GATK's own `BaseRecalibrationEngine`
 tests, which have none at these edges. That is a candidate Java test PR, not prepared here.
+
+## How the 101 of the remaining functions were sorted
+
+#1836 ports what gatk-rs still refused of FlowPairHMMAlignReadsToHaplotypes, FlowFeatureMapper,
+PDPairHMM, GenomicsDBImport, NVScoreVariants, PathSeqBuildKmers and JEXL. Its changed lines were
+mutated with the unit tests of gatk-engine, gatk-tools and gatk-cli and the end-to-end test of each
+function.
+
+**The port was wrong in three places**, found while looking for a test that kills a survivor:
+
+- NVScoreVariants went on over a blank line among the records, where GATK's Python ends.
+- Its header reader kept lines htslib drops, and two lines of one key and one `ID` where htslib keeps
+  the first. It is now written after `bcf_hdr_parse`, and header cases of the fixture hold each rule.
+- GenomicsDBImport kept an integer outside BCF's range, which makes the library leave the field out.
+
+**The other gaps have a run of GATK or a unit test now**: PDPairHMM's AVX-512 arm and its subnormal
+results, samples without reads, a stored deflate block, contigs merged into partitions but one, a
+query over an array of three ranks, JEXL's methods of a genotype.
+
+**21 survive outside NVScoreVariants**, and no output tells them from the port:
+
+- `|` to `^` between bits that do not overlap (4): igzip's bit reader, a BGZF virtual offset, and two
+  numbers of `genomicsdb.rs`.
+- A bound moved by one where both sides give the same (6): PDPairHMM's first refused batch, the
+  subnormal test of `log10` and that of the PairHMM answers, the loop that fills a buffer, the search
+  for a damaged BGZF block, and the capacity of a multi-dimensional field.
+- The mask of a virtual offset in that search (2): it may look at more blocks, and the first damaged
+  one is still the first.
+- The guard that chooses between two errors of a run that stops either way (2), in
+  `pair_hmm_likelihood_engine.rs`.
+- The end of file that `ReferenceSequences::read_indexed` reports (2): `whole_sequence` stops there.
+- The kernel chosen by the CPU's features (1): the kernels give the same bits.
+- How many compressed tiles wait at once under `--consolidate` (2): memory and speed alone.
+- The size past which the port refuses a `.gzi` (2), its own limit and not GATK's.
+
+**5 survive in NVScoreVariants**, all `|` to `^` between bits that do not overlap: a BCF value's size
+and type (2), a record's allele and INFO counts, its FORMAT and sample counts, and a genotype's allele
+and phase bit. Of the 7 others, 2 were in a line that changed nothing, which is gone, and 5 are caught by
+`a_header_line_is_read_and_printed_as_htslib_does`, whose answers are those of pysam in GATK's image.
+
+They stay in the count: `.cargo/mutants.toml` has no new exclusion.

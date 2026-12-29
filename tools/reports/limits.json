@@ -99,13 +99,13 @@
         "`MKL_CBWR=COMPATIBLE`. On real x86-64 GATK prints -11.427 on a Xeon Platinum 8573C and -11.428 on",
         "an EPYC 7763 (runs 51725404541 and 51844823629). The port gives -11.427 on every host. The record is now",
         "at c1:204; no other score of the fixture prints otherwise under either setting, and the comparison",
-        "stays exact. The other row is in a GATK test: `NVScoreVariantsIntegrationTest#test2DModel`, 20:110980, is",
-        "`CNN_2D=1.756` in GATK on the CI runner (run 51693782743) and 1.755 in the port. The same image and",
-        "command under Rosetta (2026-12-25) print 1.755, from 1.755499840 at four threads and 1.755498886 at",
-        "one: GATK's own runs lie eight units in the last place apart, two under the 1.7555 that rounds up.",
-        "`MKL_CBWR=COMPATIBLE` prints 1.756 there too, and 8.956 for 8.957 at 20:287637; `MKL_CBWR=AVX2` prints",
-        "what the default does, and no other byte of the file moves (2026-12-26). The replay reads those two",
-        "scores as either value, and compares everything else as written."
+        "stays exact. The other row is in a GATK test: `NVScoreVariantsIntegrationTest#test2DModel`, 20:110980.",
+        "GATK prints `CNN_2D=1.755` on a Xeon Platinum 8573C and a Xeon 6975P-C, as the port does on every host, and",
+        "1.756 on an EPYC 9V74 and an EPYC 7763, at 1, 2, 3 and 4 threads and under every `MKL_CBWR`,",
+        "`MKL_ENABLE_INSTRUCTIONS` and `MKL_DEBUG_CPU_TYPE` tried (run 52051852711). On the Xeons",
+        "`MKL_CBWR=COMPATIBLE` prints 1.756 too. Under Rosetta it is 1.755499840 at four threads and 1.755498886 at",
+        "one, eight units in the last place apart, two under the 1.7555 that rounds up. The replay reads that one",
+        "score as either value, and compares everything else as written."
       ],
       "rules": [
         "run_array:nvscore-boundary"
@@ -120,10 +120,10 @@
         {
           "tool": "NVScoreVariants",
           "test": "NVScoreVariantsIntegrationTest#test2DModel",
-          "env": [
-            "MKL_CBWR=AVX2",
-            "MKL_CBWR=COMPATIBLE"
-          ]
+          "by_cpu": {
+            "Intel": "CNN_2D=1.755\t",
+            "AMD": "CNN_2D=1.756\t"
+          }
         }
       ]
     },
@@ -533,7 +533,7 @@
       "tools": [
         "DepthOfCoverage"
       ],
-      "verdict": "the same rows, with the transcripts of a gene that end together in another order; the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` is compared, byte for byte, with GATK run with one identity hash for every object",
+      "verdict": "the same rows, with the transcripts of a gene that end together in another order; the replays of the three `testGeneList` tests are compared, byte for byte, with GATK run with one identity hash for every object",
       "proof": [
         "The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the",
         "map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native",
@@ -543,14 +543,18 @@
         "three give one order of `sample_gene_summary` and each of the other four an order of its own.",
         "With N = 2, which gives every object the same hash, all six files GATK writes are byte for byte the",
         "port's (d97b05b66). Sorted, the rows of all seven are the same. The same jar on x86-64 gives",
-        "another order again, of the same rows."
+        "another order again, of the same rows. Run 52349654976, x86-64: GATK writes the two transcripts of",
+        "SLC35E2 in the other order in `testGeneListDataPartallylCoveredIntronGap`, where the runs before gave",
+        "the port's; the two tests that read the same genes are now compared the same way."
       ],
       "rules": [
         "run_array:reference-held-still"
       ],
       "held_still": {
         "tests": [
-          "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals"
+          "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals",
+          "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCovered",
+          "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCoveredIntronGap"
         ],
         "java_options": "-XX:+UnlockExperimentalVMOptions -XX:hashCode=2"
       },
@@ -1254,12 +1258,12 @@
       "why": "A reference block ends where a partition of the calls ends, and the pipeline's come from Spark's RangePartitioner, which samples them."
     },
     {
-      "file": "crates/gatk-cli/src/runners/haplotype_caller.rs",
-      "match": "HaplotypeCallerSpark -ERC GVCF or --shuffle over a SAM or CRAM",
-      "tools": "HaplotypeCallerSpark",
-      "arguments": "-ERC GVCF or --shuffle over a SAM or CRAM above --bam-partition-size",
+      "file": "crates/gatk-cli/src/runners_spark.rs",
+      "match": "a SAM or CRAM, in several partitions, which show in what this",
+      "tools": "the Spark tools whose output shows the partitions: HaplotypeCallerSpark -ERC GVCF or --shuffle, PileupSpark, PrintReadsSpark, SortSamSpark and MarkDuplicatesSpark",
+      "arguments": "a SAM or CRAM above --bam-partition-size",
       "reason": "not-reproduced",
-      "why": "The blocks end where the input's splits end; the port knows those of a BAM."
+      "why": "The output is cut where the input's splits end; the port knows those of a BAM."
     },
     {
       "file": "crates/gatk-cli/src/runners_spark.rs",

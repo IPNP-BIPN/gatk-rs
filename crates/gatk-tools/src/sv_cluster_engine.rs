@@ -461,7 +461,7 @@ fn copy_state(genotype: Option<&Genotype>, matched: Option<&Genotype>) -> Result
 
 /// `SVClusterLinkage.hasSampleOverlap`.
 pub fn has_sample_overlap(a: &Member, b: &Member, minimum: f64) -> Result<bool, EngineError> {
-    if minimum <= 0.0 {
+    if minimum <= 0.0 || minimum.is_nan() {
         return Ok(true);
     }
     if a.call.sv_type == SvType::Cnv || b.call.sv_type == SvType::Cnv {
@@ -535,21 +535,21 @@ impl CnvLinkage {
             .unwrap_or(usize::MAX)
     }
 
-    /// `getPaddedRecordInterval`, as (start, end), or `None` for an interval that trims away.
-    fn padded(
-        &self,
-        contig: &str,
-        start: i32,
-        end: i32,
-    ) -> Result<Option<(i32, i32)>, EngineError> {
+    /// `getPaddedRecordInterval`, as (start, end), and the refusal of one that is off its contig.
+    fn padded(&self, member: &Member) -> Result<(i32, i32), EngineError> {
+        let contig = &member.call.contig_a;
+        let (start, end) = (member.call.position_a, member.call.position_b);
         let length = contig_length(&self.dictionary, contig);
-        match &self.padding {
+        let (padded_start, padded_end) = match &self.padding {
             Padding::Fraction => {
                 let padding = (self.padding_fraction * f64::from(end - start + 1)) as i32;
-                Ok(Some((
-                    (start - padding).max(1),
-                    (end + padding).min(length),
-                )))
+                if padding < 0 {
+                    return Err(EngineError::illegal_argument(
+                        "padding must be >= 0".to_string(),
+                    ));
+                }
+                // Java's own arithmetic, which goes round.
+                (start.wrapping_sub(padding), end.wrapping_add(padding))
             }
             Padding::Bins(bins) => {
                 let index = self.contig_index(contig);
@@ -578,35 +578,44 @@ impl CnvLinkage {
                         "Call end {contig}:{end} for call at {contig}:{start}-{end} not found in model call intervals."
                     )));
                 };
-                let bins_in_call = end_index as i64 - start_index as i64 + 1;
+                let (start_index, end_index) = (start_index as i32, end_index as i32);
+                let bins_in_call = end_index - start_index + 1;
                 if bins_in_call <= 0 {
                     return Err(EngineError::illegal_state(format!(
                         "Copy number call at {contig}:{start}-{end} does not align with supplied model calling intervals. Use the filtered intervals input from GermlineCNVCaller for this cohort/model."
                     )));
                 }
-                let pad = java_round(bins_in_call as f64 * self.padding_fraction);
-                let padded_start_index = (start_index as i64 - pad).max(0) as usize;
-                let padded_start = if bins[padded_start_index].0 == index {
-                    bins[padded_start_index].1
-                } else {
-                    start
+                let pad = java_round(f64::from(bins_in_call) * self.padding_fraction) as i32;
+                // A fraction below zero can ask for a bin that is not there.
+                let bin = |at: i32| {
+                    let held = usize::try_from(at).ok().and_then(|at| bins.get(at));
+                    held.ok_or_else(|| EngineError {
+                        class: "java.lang.IndexOutOfBoundsException",
+                        message: format!("Index {at} out of bounds for length {}", bins.len()),
+                    })
                 };
-                let padded_end_index =
-                    ((end_index as i64 + pad).min(bins.len() as i64 - 1)) as usize;
-                let padded_end = if bins[padded_end_index].0 == index {
-                    bins[padded_end_index].2
-                } else {
-                    end
-                };
-                // `IntervalUtils.trimIntervalToContig`.
-                let trimmed_start = padded_start.max(1);
-                let trimmed_end = padded_end.min(length);
-                if trimmed_start > trimmed_end {
-                    return Ok(None);
-                }
-                Ok(Some((trimmed_start, trimmed_end)))
+                let first = bin(start_index.wrapping_sub(pad).max(0))?;
+                let last = bin(end_index.wrapping_add(pad).min(bins.len() as i32 - 1))?;
+                (
+                    if first.0 == index { first.1 } else { start },
+                    if last.0 == index { last.2 } else { end },
+                )
             }
+        };
+        // `IntervalUtils.trimIntervalToContig`.
+        let (trimmed_start, trimmed_end) = (padded_start.max(1), padded_end.min(length));
+        if trimmed_start > length || trimmed_end < 1 {
+            return Err(EngineError::illegal_argument(format!(
+                "Invalid interval {contig}:{start}-{end} for record {}",
+                member.call.id
+            )));
         }
+        if trimmed_start > trimmed_end {
+            return Err(EngineError::illegal_argument(format!(
+                "Invalid interval. Contig:{contig} start:{trimmed_start} end:{trimmed_end}"
+            )));
+        }
+        Ok((trimmed_start, trimmed_end))
     }
 }
 
@@ -640,14 +649,8 @@ impl EngineLinkage for CnvLinkage {
         if a.call.sv_type != b.call.sv_type {
             return Ok(false);
         }
-        let interval_a = self.padded(&a.call.contig_a, a.call.position_a, a.call.position_b)?;
-        let interval_b = self.padded(&b.call.contig_a, b.call.position_a, b.call.position_b)?;
-        let (Some(interval_a), Some(interval_b)) = (interval_a, interval_b) else {
-            return Err(EngineError {
-                class: "java.lang.IllegalArgumentException",
-                message: "Invalid interval".to_string(),
-            });
-        };
+        let interval_a = self.padded(a)?;
+        let interval_b = self.padded(b)?;
         let overlaps = a.call.contig_a == b.call.contig_a
             && interval_a.0 <= interval_b.1
             && interval_b.0 <= interval_a.1;

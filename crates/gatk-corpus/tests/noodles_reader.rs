@@ -473,6 +473,12 @@ type Bam = (Found, sam::Header, Vec<BamRecord>);
 fn compare_bai(found: &Found, bams: &[Bam], report: &mut Report) {
     use csi::binning_index::{BinningIndex, ReferenceSequence as _};
 
+    // noodles reads the -1 bins of `bai-bins-negative` as 4,294,967,295 and reserves 72 GB for them,
+    // which macOS grants and Linux ends the process for.
+    if found.bytes.get(8..12) == Some(&[0xff; 4]) {
+        let what = "noodles reserves room for as many bins as the index says, and it says -1";
+        return report.differ("bai", &found.at, what.to_string());
+    }
     let ours = htsjdk_bam::index::read_bai(&found.bytes);
     let theirs = bam::bai::io::Reader::new(found.bytes.as_slice()).read_index();
     let (ours, theirs) = match (ours, theirs) {
@@ -588,6 +594,12 @@ fn compare_bai(found: &Found, bams: &[Bam], report: &mut Report) {
         report.count("bai without its bam");
         return;
     }
+    // Queried through another file's index, noodles takes any four bytes for a record's length, and
+    // makes room for it: gigabytes. So a file whose records the index points at comes first.
+    let exact: Vec<&Bam> = (candidates.iter().copied())
+        .filter(|bam| points_at_records(&theirs, &bam.0.bytes))
+        .collect();
+    let candidates = if exact.is_empty() { candidates } else { exact };
     // Pick the candidate cheaply, on the first and last mapped record of each reference, then
     // query every record of the one picked.
     let bam = candidates
@@ -606,6 +618,24 @@ fn compare_bai(found: &Found, bams: &[Bam], report: &mut Report) {
     for failure in failures {
         report.differ("bai query", &found.at, failure);
     }
+}
+
+/// Whether each chunk of `index` starts where a record of the BAM does.
+fn points_at_records(index: &bam::bai::Index, bam: &[u8]) -> bool {
+    let mut reader = bam::io::Reader::new(bam);
+    reader.read_header().unwrap();
+    let mut starts = std::collections::BTreeSet::new();
+    let mut record = bam::Record::default();
+    loop {
+        starts.insert(reader.get_ref().virtual_position());
+        if reader.read_record(&mut record).unwrap() == 0 {
+            break;
+        }
+    }
+    (index.reference_sequences().iter())
+        .flat_map(|reference| reference.bins().values())
+        .flat_map(|bin| bin.chunks())
+        .all(|chunk| starts.contains(&chunk.start()))
 }
 
 /// How many records of each BAM are queried through its index, besides each reference's ends.
@@ -1090,6 +1120,19 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "a wrong CRC32 written on purpose: noodles checks it and htsjdk does not, as above",
     ),
     (
+        "bgzf: edges.txt.gz:",
+        "htsjdk-rs panics, noodles Err(\"invalid frame size\")",
+        "a block whose size leaves its data no byte, on purpose: `inflate_frame` of htsjdk-bgzf \
+         subtracts past zero where htsjdk throws. gatk-rs refuses such a block before it, in \
+         GATK's words, which the golden holds",
+    ),
+    (
+        "bgzf: edges.txt.gz:",
+        "index-fewer.",
+        "a block that goes on past the size it declares, on purpose: htsjdk-bgzf stops at what is \
+         declared, as GATK does, whose answer the golden holds",
+    ),
+    (
         "bam: damaged_files.txt.gz:",
         "cut-",
         "a BAM cut inside a record or its header, at a place its blocks do not show, on \
@@ -1190,6 +1233,36 @@ const KNOWN: &[(&str, &str, &str)] = &[
          to each is in the golden",
     ),
     (
+        "bai query: edges.txt.gz:",
+        "gaps.cram.bai:",
+        "the index of a CRAM, whose offsets are not those of the BAM beside it; which index a Spark \
+         tool takes is in the golden",
+    ),
+    (
+        "bai: edges.txt.gz:",
+        " index-both.bai:",
+        "an index of no read, without the count of unplaced ones, which htsjdk-rs asks for, on \
+         purpose; GATK's answer to it is in the golden",
+    ),
+    (
+        "bai: edges.txt.gz:",
+        " index-swapped.bam.bai:",
+        "an index of no read, without the count of unplaced ones, which htsjdk-rs asks for, on \
+         purpose; GATK's answer to it is in the golden",
+    ),
+    (
+        "bgzf: edges.txt.gz:",
+        " index-stub.",
+        "a file cut inside its last block's header on purpose: noodles takes that for the end of \
+         the file, and htsjdk-bgzf refuses it as htsjdk does; GATK's answer is in the golden",
+    ),
+    (
+        "vcf: edges.txt.gz:",
+        " bad.vcf.gz: header:",
+        "a record made malformed on purpose, which htsjdk-rs reads along with the header; GATK's \
+         answer to it is in the golden",
+    ),
+    (
         "vcf: apply_vqsr_site_filtering.txt.gz:",
         "InvalidValue(\"VQSLOD\", InvalidFloat",
         "an input made malformed on purpose (VQSLOD=nonsense); htsjdk decodes INFO lazily and \
@@ -1241,8 +1314,14 @@ fn noodles_reads_what_htsjdk_rs_reads() {
                 Kind::CramBai => compare_bai(&found, &[], &mut report),
                 Kind::Vcf => compare_vcf(&found, &found.bytes, &mut report),
                 Kind::Bgzf => {
-                    let ours = htsjdk_bgzf::read::decompress_all(&found.bytes);
                     let theirs = noodles_inflate(&found.bytes);
+                    let ours = || htsjdk_bgzf::read::decompress_all(&found.bytes);
+                    let Ok(ours) = std::panic::catch_unwind(ours) else {
+                        let theirs = theirs.map(|v| v.len()).map_err(|e| e.to_string());
+                        let what = format!("htsjdk-rs panics, noodles {theirs:?}");
+                        report.differ("bgzf", &found.at, what);
+                        continue;
+                    };
                     let inflated = match (ours, theirs) {
                         (Ok(o), Ok(t)) if o == t => o,
                         // A truncated or corrupt fixture that both refuse is an agreement.

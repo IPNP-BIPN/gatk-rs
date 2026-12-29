@@ -447,3 +447,36 @@ fn the_recaller_scores_flow_reads() {
         ]
     );
 }
+
+/// `FlowBasedRead` reads any tag as a string; the port refuses a `t0` that is none, as itself.
+#[test]
+fn a_t0_that_is_no_string_is_refused_as_a_limitation() {
+    let text = golden();
+    let dir = scratch("gatk-cli-hc-flow-t0");
+    let reference = write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]);
+    let sam: String = (section(&text, "sam", "input").lines())
+        .map(|line| {
+            let fields = line
+                .split('\t')
+                .map(|field| match field.starts_with("t0:Z:") {
+                    true => "t0:i:5",
+                    false => field,
+                });
+            fields.collect::<Vec<_>>().join("\t") + "\n"
+        })
+        .collect();
+    assert!(sam.contains("t0:i:5"));
+    let bam = write_bam(&dir, &sam);
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+            .args([tool, "-R", &reference, "-I", &bam, "-O"])
+            .arg(dir.join("out.vcf"))
+            .args(["--likelihood-calculation-engine", "FlowBased"])
+            .output()
+            .expect("the binary runs");
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{tool}: {log}");
+        assert!(log.contains("a t0 tag that is not a string"), "{log}");
+        assert!(log.contains("the port's own and not GATK's"), "{log}");
+    }
+}

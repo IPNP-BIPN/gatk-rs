@@ -119,6 +119,17 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
         stderr,
         status,
     };
+    if args.iter().any(|arg| is_nan(arg)) {
+        let refused = Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "{name} is given NaN, which picard-rs is not compared with Picard at: its \
+                 CollectInsertSizeMetrics keeps the orientations that Picard drops. This message \
+                 is the port's own and not GATK's."
+            ),
+        );
+        return Some(outcome(refused.report(), refused.status()));
+    }
     Some(
         match std::process::Command::new(&program)
             .args(args)
@@ -145,6 +156,25 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ),
         },
     )
+}
+
+/// Whether a word is, or gives an argument, what `Double.valueOf` reads as NaN.
+fn is_nan(word: &str) -> bool {
+    let value = word.rsplit('=').next().unwrap_or_default().trim();
+    value.trim_start_matches(['+', '-']) == "NaN"
+}
+
+/// `BlockCompressedOutputStream.setDefaultCompressionLevel`, which `instanceMain` calls after
+/// `parseArgs`, refuses a level outside `Deflater`'s 0 to 9.
+pub(crate) fn refuse_compression_level(parser: &Parser) -> Result<(), Thrown> {
+    let level = scalar(parser, "COMPRESSION_LEVEL").and_then(|value| value.parse::<i32>().ok());
+    match level.filter(|level| !(0..=9).contains(level)) {
+        Some(level) => Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            format!("Invalid compression level: {level}"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `PicardCommandLineProgramExecutor.instanceMain` and what `mainEntry` makes of it, for a tool
@@ -181,21 +211,12 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             "java.lang.IllegalArgumentException",
             "Supplied String contains illegal character '\n'.".to_string(),
         )),
-        // `instanceMain`, after `parseArgs`: `BlockCompressedOutputStream.setDefaultCompressionLevel`
-        // refuses a level outside `Deflater`'s 0 to 9.
-        Ok(parser)
-            if scalar(&parser, "COMPRESSION_LEVEL")
-                .and_then(|value| value.parse::<i32>().ok())
-                .is_some_and(|level| !(0..=9).contains(&level)) =>
-        {
-            let level = scalar(&parser, "COMPRESSION_LEVEL").unwrap_or_default();
-            Err(Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                format!("Invalid compression level: {level}"),
-            ))
-        }
         Ok(parser) => {
-            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
+            let run = || {
+                refuse_compression_level(&parser)?;
+                work(&parser, &mut stderr)
+            };
+            let result = crate::run_capturing(run, &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(

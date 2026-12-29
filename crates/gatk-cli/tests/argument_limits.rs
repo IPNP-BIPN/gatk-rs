@@ -8,13 +8,30 @@ use std::path::Path;
 
 #[test]
 fn an_argument_past_its_limits_ends_a_tool_as_gatk_does() {
-    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/argument_limits.txt.gz");
-    let golden = gatk_corpus::read_golden(&data);
+    held("argument_limits.txt.gz", 3800);
+}
+
+/// The same of tools that read the covering arrays' fixtures (`FixtureLimitsDump`).
+#[test]
+fn an_argument_past_its_limits_ends_a_tool_of_the_fixtures_as_gatk_does() {
+    held("fixture_limits.txt.gz", 2001);
+}
+
+fn held(golden: &str, floor: usize) {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let golden = gatk_corpus::read_golden(&data.join(golden));
     let dir = tempfile::tempdir().expect("a folder");
     let root = dir.path().canonicalize().expect("a folder");
     let input = root.join("in");
     let (tools, runs) = dumped::read(&golden, &input);
-    assert!(runs.len() >= 3800, "{} runs", runs.len());
+    assert!(runs.len() >= floor, "{} runs", runs.len());
+    // A tool whose every run is refused has a line at fault, and says nothing of its arguments.
+    for tool in tools.keys() {
+        let own = |(label, answer): &&(&str, &str)| {
+            label.split(' ').next() == Some(tool) && answer.starts_with("ok ")
+        };
+        assert!(runs.iter().any(|run| own(&run)), "{tool} never succeeds");
+    }
 
     let root_name = root.to_str().expect("a path");
     let wrong: Vec<String> = (runs.par_iter().enumerate())
@@ -34,6 +51,7 @@ fn an_argument_past_its_limits_ends_a_tool_as_gatk_does() {
                         .replace("{L}", &path("list.interval_list"))
                         .replace("{P}", &path("pileup.pileup"))
                         .replace("{D}", &path("deep"))
+                        .replace("{F}", input.to_str().expect("a path"))
                         .replace("{O}", out.join("o").to_str().expect("a path"))
                 })
                 .collect();

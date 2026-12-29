@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Portions of this file are translated to Rust from code licensed under the Apache
+// License, Version 2.0: Apache Commons Math.
+// Copyright 2001-2015 The Apache Software Foundation
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+// this file except in compliance with the License. You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0 or in THIRD-PARTY-NOTICES. Unless required by
+// applicable law or agreed to in writing, software distributed under the License is
+// distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+// Changed: translated from Java to Rust by Benjamin Demaille, 2026.
+
 //! Ported from
 //! `org.broadinstitute.hellbender.tools.walkers.validation.basicshortmutpileup.PowerCalculationUtils`
 //! (GATK 4.6.2.0).
@@ -195,4 +207,25 @@ pub fn calculate_num_reads_supporting_allele(
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The class of what is under it, which is not the one of the calculation's own checks.
+    #[test]
+    fn a_refusal_from_below_keeps_its_class() {
+        let below = jmath::combinatorics::CombinatoricsError::Negative { n: -1 };
+        let errors = [
+            PowerError::Distribution(BetaBinomialError::Combinatorics(below)),
+            PowerError::Quantile(jmath::binomial::BinomialError::NegativeTrials(-1)),
+        ];
+        for error in errors {
+            assert_eq!(
+                error.java_class(),
+                "org.apache.commons.math3.exception.NotPositiveException"
+            );
+        }
+    }
 }

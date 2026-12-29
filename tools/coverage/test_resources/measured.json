@@ -120,9 +120,7 @@
    "inapplicable": 0,
    "diverged": [],
    "refused": [],
-   "normalised": {
-    "start-time": 1
-   }
+   "normalised": {}
   },
   "ApplyBQSR": {
    "extracted": 14,
@@ -159,7 +157,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 2,
+    "start-time": 1,
     "tribble-mtime": 6
    }
   },
@@ -286,8 +284,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 7,
-    "tribble-mtime": 9
+    "start-time": 1,
+    "tribble-mtime": 8
    }
   },
   "CalculateMixingFractions": {
@@ -504,8 +502,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 55,
-    "tribble-mtime": 69
+    "start-time": 53,
+    "tribble-mtime": 68
    }
   },
   "CombineSegmentBreakpoints": {
@@ -543,7 +541,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "match-type-order": 5
+    "match-type-order": 3
    }
   },
   "CompareIntervalLists": {
@@ -587,35 +585,16 @@
   "Concordance": {
    "extracted": 24,
    "replayed": 24,
-   "matched": 7,
+   "matched": 24,
    "refusals": 0,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "Mutect2IntegrationTest#testDreamTumorNormal[0].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[0].6",
-    "Mutect2IntegrationTest#testDreamTumorNormal[1].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[1].6",
-    "Mutect2IntegrationTest#testDreamTumorNormal[2].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[2].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[3].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[3].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[4].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[4].6",
-    "Mutect2IntegrationTest#testDreamTumorNormal[5].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[5].6",
-    "Mutect2IntegrationTest#testDreamTumorNormal[6].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[6].6",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].5",
-    "Mutect2IntegrationTest#testTwoDreamTumorSamples[1].3"
-   ],
+   "diverged": [],
    "refused": [],
    "normalised": {
-    "histogram-columns": 16,
-    "start-time": 19,
-    "tribble-mtime": 19
+    "start-time": 11,
+    "tribble-mtime": 17
    }
   },
   "CondenseDepthEvidence": {
@@ -801,7 +780,6 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "genomicsdb-names": 8,
     "start-time": 8,
     "tribble-mtime": 8
    }
@@ -821,16 +799,16 @@
   "DepthOfCoverage": {
    "extracted": 7,
    "replayed": 7,
-   "matched": 6,
+   "matched": 7,
    "refusals": 0,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals"
-   ],
+   "diverged": [],
    "refused": [],
-   "normalised": {}
+   "normalised": {
+    "reference-held-still": 1
+   }
   },
   "DetermineGermlineContigPloidy": {
    "extracted": 7,
@@ -1000,33 +978,15 @@
   "FilterMutectCalls": {
    "extracted": 38,
    "replayed": 38,
-   "matched": 21,
+   "matched": 38,
    "refusals": 0,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "Mutect2IntegrationTest#testDreamTumorNormal[0].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[0].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[1].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[1].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[2].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[2].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[3].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[3].4",
-    "Mutect2IntegrationTest#testDreamTumorNormal[4].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[4].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[5].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[5].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[6].3",
-    "Mutect2IntegrationTest#testDreamTumorNormal[6].5",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].4",
-    "Mutect2IntegrationTest#testTwoDreamTumorSamples[1].2"
-   ],
+   "diverged": [],
    "refused": [],
    "normalised": {
-    "histogram-columns": 19,
+    "learned-priors-ulp": 17,
     "start-time": 38,
     "tribble-mtime": 38
    }
@@ -1131,8 +1091,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 67,
-    "tribble-mtime": 42
+    "start-time": 66,
+    "tribble-mtime": 37
    }
   },
   "FuncotatorDataSourceDownloader": {
@@ -1205,9 +1165,7 @@
    "inapplicable": 2,
    "diverged": [],
    "refused": [],
-   "normalised": {
-    "start-time": 11
-   }
+   "normalised": {}
   },
   "GeneExpressionEvaluation": {
    "extracted": 72,
@@ -1232,8 +1190,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "genomicsdb-names": 178,
-    "tribble-mtime": 34
+    "genomicsdb-names": 169
    }
   },
   "GenotypeGVCFs": {
@@ -1247,9 +1204,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "genomicsdb-names": 20,
-    "start-time": 39,
-    "tribble-mtime": 111
+    "start-time": 25,
+    "tribble-mtime": 110
    }
   },
   "GermlineCNVCaller": {
@@ -1311,8 +1267,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "genomicsdb-names": 12,
-    "start-time": 14,
+    "start-time": 2,
     "tribble-mtime": 15
    }
   },
@@ -1451,26 +1406,15 @@
   "LearnReadOrientationModel": {
    "extracted": 13,
    "replayed": 13,
-   "matched": 5,
+   "matched": 13,
    "refusals": 0,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "Mutect2IntegrationTest#testDreamTumorNormal[0].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[1].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[2].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[3].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[4].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[5].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[6].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].1"
-   ],
+   "diverged": [],
    "refused": [],
    "normalised": {
-    "histogram-columns": 12,
-    "start-time": 8,
-    "tribble-mtime": 8
+    "learned-priors-ulp": 8
    }
   },
   "LeftAlignAndTrimVariants": {
@@ -1484,7 +1428,6 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 1,
     "tribble-mtime": 8
    }
   },
@@ -1511,7 +1454,6 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 2,
     "tribble-mtime": 2
    }
   },
@@ -1539,7 +1481,6 @@
    "refused": [],
    "normalised": {
     "error-log-time": 2,
-    "error-spark-task": 2,
     "start-time": 69
    }
   },
@@ -1638,25 +1579,16 @@
   "Mutect2": {
    "extracted": 52,
    "replayed": 52,
-   "matched": 43,
+   "matched": 52,
    "refusals": 2,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "Mutect2IntegrationTest#testDreamTumorNormal[0].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[1].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[2].0",
-    "Mutect2IntegrationTest#testDreamTumorNormal[3].0",
-    "Mutect2IntegrationTest#testDreamTumorNormal[4].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[5].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[6].1",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].0",
-    "Mutect2IntegrationTest#testPermutectDataset"
-   ],
+   "diverged": [],
    "refused": [],
    "normalised": {
     "histogram-columns": 8,
+    "reference-held-still": 9,
     "start-time": 49,
     "tribble-mtime": 50
    }
@@ -1671,7 +1603,9 @@
    "inapplicable": 0,
    "diverged": [],
    "refused": [],
-   "normalised": {}
+   "normalised": {
+    "nvscore-boundary": 1
+   }
   },
   "NuMTFilterTool": {
    "extracted": 1,
@@ -1684,7 +1618,6 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 1,
     "tribble-mtime": 1
    }
   },
@@ -1986,17 +1919,16 @@
   "RampedHaplotypeCaller": {
    "extracted": 5,
    "replayed": 5,
-   "matched": 3,
+   "matched": 5,
    "refusals": 0,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "RampedHaplotypeCallerIntegrationTest#testOfframp[0]",
-    "RampedHaplotypeCallerIntegrationTest#testOfframp[2]"
-   ],
+   "diverged": [],
    "refused": [],
    "normalised": {
+    "offramp-log10-ulp": 1,
+    "reference-held-still": 1,
     "tribble-mtime": 5
    }
   },
@@ -2035,8 +1967,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 33,
-    "tribble-mtime": 39
+    "start-time": 25,
+    "tribble-mtime": 38
    }
   },
   "ReferenceBlockConcordance": {
@@ -2157,7 +2089,6 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 13,
     "tribble-mtime": 12
    }
   },
@@ -2172,9 +2103,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "genomicsdb-names": 5,
-    "start-time": 30,
-    "tribble-mtime": 78
+    "start-time": 24,
+    "tribble-mtime": 77
    }
   },
   "ShiftFasta": {
@@ -2313,7 +2243,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "scorer-pickle": 16
+    "scorer-pickle": 15
    }
   },
   "TransferReadTags": {
@@ -2351,7 +2281,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 10
+    "start-time": 8
    }
   },
   "VCFComparator": {
@@ -2391,10 +2321,7 @@
    "inapplicable": 0,
    "diverged": [],
    "refused": [],
-   "normalised": {
-    "start-time": 3,
-    "tribble-mtime": 3
-   }
+   "normalised": {}
   },
   "VariantAnnotator": {
    "extracted": 11,
@@ -2407,7 +2334,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 3,
+    "start-time": 1,
     "tribble-mtime": 10
    }
   },
@@ -2434,8 +2361,8 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "start-time": 3,
-    "tribble-mtime": 31
+    "start-time": 1,
+    "tribble-mtime": 30
    }
   },
   "VariantRecalibrator": {
@@ -2449,7 +2376,7 @@
    "diverged": [],
    "refused": [],
    "normalised": {
-    "tribble-mtime": 18
+    "tribble-mtime": 17
    }
   },
   "VariantsToTable": {

@@ -189,8 +189,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "BaseRecalibratorSpark": {
@@ -203,8 +202,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "ApplyBQSRSpark": {
@@ -228,8 +226,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "SortSamSpark": {
@@ -253,8 +250,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "RevertSamSpark": {
@@ -267,8 +263,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "CollectInsertSizeMetricsSpark": {
@@ -319,7 +314,6 @@
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task",
         "start-time"
       ]
     },
@@ -333,8 +327,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "BwaSpark": {
@@ -347,8 +340,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "BwaAndMarkDuplicatesPipelineSpark": {
@@ -429,8 +421,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "DiscoverVariantsFromContigAlignmentsSAMSpark": {
@@ -444,7 +435,6 @@
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task",
         "start-time"
       ]
     },
@@ -459,7 +449,6 @@
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task",
         "start-time"
       ]
     },
@@ -474,7 +463,6 @@
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task",
         "start-time"
       ]
     },
@@ -499,8 +487,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "error-log-time",
-        "error-spark-task"
+        "error-log-time"
       ]
     },
     "ReadsPipelineSpark": {
@@ -514,8 +501,7 @@
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task",
-        "identity-hashes"
+        "error-spark-task"
       ]
     },
     "PathSeqFilterSpark": {
@@ -604,7 +590,6 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed",
         "start-time"
       ]
     },
@@ -1633,9 +1618,7 @@
       "matched": 26,
       "t": 2,
       "share": 1.0,
-      "normalised": [
-        "md5-of-compressed"
-      ]
+      "normalised": []
     },
     "ExampleMultiFeatureWalker": {
       "rows": 30,
@@ -1685,7 +1668,6 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
-        "md5-of-compressed",
         "start-time"
       ]
     },
@@ -1737,9 +1719,7 @@
       "matched": 24,
       "t": 2,
       "share": 1.0,
-      "normalised": [
-        "md5-of-compressed"
-      ]
+      "normalised": []
     },
     "JointGermlineCNVSegmentation": {
       "rows": 29,
@@ -2356,8 +2336,6 @@
       "normalised": [
         "as-mq-missing-element",
         "histogram-columns",
-        "identity-hashes",
-        "md5-of-compressed",
         "start-time",
         "tar-members",
         "tribble-mtime"
@@ -2675,7 +2653,6 @@
       "share": 1.0,
       "normalised": [
         "error-log-time",
-        "error-spark-task",
         "start-time"
       ]
     },

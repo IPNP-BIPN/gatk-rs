@@ -123,7 +123,7 @@ NORMALISATIONS = {
                                   "x86-64 Java's Math.log10 and the port's differ by an ulp"),
     "reference-held-still": ("mask", "a replayed test compared, byte for byte, with the reference run with the "
                                      "one thing held still that its limit proves unstable (`held_still` in limits.json)"),
-    "nvscore-boundary": ("mask", "NVScoreVariants' score at two records of GATK's test2DModel, read as either of "
+    "nvscore-boundary": ("mask", "NVScoreVariants' score at one record of GATK's test2DModel, read as either of "
                                  "the two values that GATK prints there"),
 }
 FIRED = set()
@@ -1090,9 +1090,9 @@ def traversals_unordered(raw):
     return "UNORDERED " + "\n".join(sorted(records))
 
 
-# GATK's `test2DModel` has two scores within MKL's own variation of a rounding boundary. MKL picks its
-# kernels by the CPU, so GATK prints one value or the other there (`nvscorevariants-bits` in limits.json).
-NVSCORE_BOUNDARY = re.compile(r"^(20\t(?:(110980)|287637)\t.*;CNN_2D=)(?(2)1\.75[56]|8\.95[67])(?=\t)", re.MULTILINE)
+# GATK's `test2DModel` has one score within MKL's own variation of a rounding boundary. MKL picks its
+# kernels by the CPU: GATK prints 1.755 on Intel, 1.756 on AMD (`nvscorevariants-bits` in limits.json).
+NVSCORE_BOUNDARY = re.compile(r"^(20\t110980\t.*;CNN_2D=)1\.75[56](?=\t)", re.MULTILINE)
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)

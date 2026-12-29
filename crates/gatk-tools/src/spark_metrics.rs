@@ -525,6 +525,21 @@ pub struct InsertSizeArguments {
     pub levels: Vec<String>,
 }
 
+/// What stops [`insert_size`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertSizeError {
+    /// What a task says of a read.
+    Read(String),
+    /// `Histogram.getMax` of a category without a read, on the driver.
+    EmptyCategory,
+}
+
+impl From<String> for InsertSizeError {
+    fn from(message: String) -> Self {
+        InsertSizeError::Read(message)
+    }
+}
+
 /// `PerUnitInsertSizeMetricsCollector`. The map is a `LinkedHashMap` because Kryo cannot carry an
 /// `EnumMap`, so the rows come in insertion order, FR, TANDEM, RF, where Picard's come FR, RF, TANDEM.
 struct InsertSizeUnit {
@@ -558,13 +573,24 @@ impl InsertSizeUnit {
 
     /// `addMetricsToFile`. The width is a FIELD that the first category to pass sets when no
     /// `--width` did, so that category's median and deviation trim every category after it.
-    fn add_to_file(mut self, file: &mut MetricsFile, arguments: &InsertSizeArguments) {
+    /// `Err` is a category with no read, which only a negative `--min-category-reads-percentage`
+    /// lets pass.
+    fn add_to_file(
+        mut self,
+        file: &mut MetricsFile,
+        arguments: &InsertSizeArguments,
+    ) -> Result<(), InsertSizeError> {
         let total_inserts: f64 = self.histograms.iter().map(|(_, h)| h.count()).sum();
         let mut trim_width = arguments.width;
         for (orientation, histogram) in &mut self.histograms {
             let total = histogram.count();
-            if total <= total_inserts * f64::from(arguments.minimum_pct) {
+            let least = total_inserts * f64::from(arguments.minimum_pct);
+            // No count is above NaN.
+            if least.is_nan() || total <= least {
                 continue;
+            }
+            if total == 0.0 {
+                return Err(InsertSizeError::EmptyCategory);
             }
             let median = histogram.median();
             let median_absolute_deviation = histogram.median_absolute_deviation();
@@ -600,6 +626,7 @@ impl InsertSizeUnit {
                     .collect(),
             });
         }
+        Ok(())
     }
 }
 
@@ -700,7 +727,7 @@ pub fn insert_size(
     header: &htsjdk_bam::header::SamHeader,
     arguments: &InsertSizeArguments,
     headers: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, InsertSizeError> {
     // `MultiLevelReducibleCollector.setup`, whatever order the levels were asked in.
     type Distributor = (&'static str, Vec<(Option<String>, InsertSizeUnit)>);
     let mut distributors: Vec<Distributor> = Vec::new();
@@ -738,7 +765,7 @@ pub fn insert_size(
                 // A read no group answers for is `unknown`, and only this distributor makes no
                 // unknown collector: `UnsupportedOperationException`, with the filters off.
                 if group.is_none() {
-                    return Err("Should not happen".to_string());
+                    return Err("Should not happen".to_string().into());
                 }
                 0
             } else {
@@ -776,7 +803,7 @@ pub fn insert_size(
     let mut file = with_headers(headers);
     for (_, units) in distributors {
         for (_, unit) in units {
-            unit.add_to_file(&mut file, arguments);
+            unit.add_to_file(&mut file, arguments)?;
         }
     }
     Ok((!file.histograms.is_empty()).then(|| file.write()))

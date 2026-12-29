@@ -524,14 +524,18 @@ impl AsException for crate::dragen_genotypes::IndelPriorError {
     }
 }
 
-/// The JVM's order of a hash map is reproduced up to the bucket where it turns into a tree.
 /// A number as `MessageFormat` puts it in Commons Math's messages: grouped, to three decimals.
 fn message_number(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
     if value.is_infinite() {
-        return if value > 0.0 { "\u{221e}" } else { "-\u{221e}" }.to_string();
+        return if value.is_sign_positive() {
+            "\u{221e}"
+        } else {
+            "-\u{221e}"
+        }
+        .to_string();
     }
     let text = format!("{value:.3}");
     let (sign, text) = match text.strip_prefix('-') {
@@ -731,8 +735,177 @@ impl AsException for crate::slippage_filter::SlippageError {
     }
 }
 
+/// The JVM's order of a hash map is reproduced up to the bucket where it turns into a tree.
 impl AsException for crate::java_hash::HashOrderError {
     fn exception(&self) -> String {
         thrown(crate::java_exception::PORT_LIMITATION, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::java_exception::PORT_LIMITATION;
+
+    /// `error` as the class and the message a run prints.
+    fn said(error: impl AsException) -> (String, String) {
+        let text = error.exception();
+        let (class, message) = class_and_message(&text).unwrap_or_else(|| panic!("{text:?}"));
+        (class.to_string(), message.to_string())
+    }
+
+    #[test]
+    fn a_number_is_grouped_to_three_decimals() {
+        let numbers = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1234567.5,
+            999.0,
+            0.0004,
+        ];
+        assert_eq!(
+            numbers.map(message_number),
+            ["NaN", "\u{221e}", "-\u{221e}", "-1,234,567.5", "999", "0"]
+        );
+    }
+
+    #[test]
+    fn a_refused_read_is_shown_by_its_message_alone() {
+        let refused = crate::reads::ReadsError::Malformed("found: here".to_string());
+        assert_eq!(refused.to_string(), "found: here");
+    }
+
+    #[test]
+    fn a_class_is_of_a_known_package_and_has_no_space() {
+        assert_eq!(
+            class_and_message("java.lang.X: a: b"),
+            Some(("java.lang.X", "a: b"))
+        );
+        assert_eq!(class_and_message("java.lang.X said: b"), None);
+        assert_eq!(class_and_message("Bad input: b"), None);
+        assert_eq!(class_and_message("Bad: b"), None);
+        assert_eq!(class_and_message("java.lang.X"), None);
+    }
+
+    /// Most of these guard a state the callers never leave the engine in, so no run prints them.
+    #[test]
+    fn each_refusal_has_a_class_and_a_message() {
+        use crate::{
+            alignment_utils::AlignmentError, allele_fraction_cluster::ShapeError,
+            allele_frequency_calculator::AfCalcError, allele_likelihoods::LikelihoodsError,
+            allele_mapping::MappingError, assembly_based_caller_utils::FinalizeError,
+            assembly_region::RegionError, assembly_region_trimmer::TrimmerError,
+            assembly_result_set::ResultSetError, beta_binomial::BetaBinomialError,
+            cigar_builder::CigarError, clipping::ClipError, dragen_genotypes::IndelPriorError,
+            dragstr::DragstrError, dragstr::StrLookupError, event_map::EventError,
+            fragment::FragmentError, genotype_index::GenotypeIndexError,
+            haplotype_alignment::HaplotypeCigarError, haplotype_alignment::HaplotypeTrimError,
+            java_hash::HashOrderError, pair_hmm_likelihood_engine::LikelihoodEngineError,
+            permutation::PermutationError, read_realignment::RealignmentError,
+            read_states::ReadStateError, read_threading_assembler::AssemblerError,
+            read_threading_graph::junction_trees::JunctionTreeError,
+            read_threading_graph::GraphError, reads::ReadsError,
+            recalibration_report::RecalibrationReportError, seq_graph::SeqGraphError,
+            slippage_filter::SlippageError, strand_artifact_filter::StrandArtifactError,
+            variant_context_utils::PileupAlleleError, variant_context_utils::SplitError,
+        };
+        use jmath::{
+            beta::BetaError, binomial::BinomialError, combinatorics::CombinatoricsError,
+            continued_fraction::ContinuedFractionError, gamma::GammaError, poisson::PoissonError,
+        };
+        let text = || "found".to_string();
+        let own = [
+            said(EventError::NoCigar),
+            said(EventError::NoEventMap),
+            said(EventError::IndexOutOfBounds),
+            said(MappingError::NoEventMap),
+            said(HaplotypeTrimError::Missing("location")),
+            said(ResultSetError::Unmet("found")),
+            said(LikelihoodsError::UnknownSample(text())),
+            said(LikelihoodEngineError::InvalidLikelihood(1.0)),
+            said(DragstrError::IndexOutOfBounds),
+            said(RealignmentError::Unmet("found")),
+            said(GraphError::Unmet("found")),
+            said(PermutationError::NotStrictlyPositive { k: 0 }),
+            said(SeqGraphError::MoreThanOneSink),
+            said(GraphError::MoreThanOneSink),
+            said(JunctionTreeError::NotFromSource),
+            said(GammaError::MaxCountExceeded { max: 1 }),
+        ];
+        for (class, message) in own {
+            assert_eq!(class, PORT_FAILURE, "{message}");
+            assert!(message.contains(' ') || message == "found", "{message}");
+        }
+        let (class, _) = said(SlippageError::FallbackUnmeasured);
+        assert_eq!(class, PORT_LIMITATION);
+        let (bucket, length) = (1, 9);
+        let (class, message) = said(HashOrderError::BucketTreeified { bucket, length });
+        assert_eq!(class, PORT_LIMITATION);
+        assert!(message.contains("9 entries in bucket 1"), "{message}");
+
+        let allele = || htsjdk_vcf::allele::AlleleError::NullAllele;
+        let (value, bound) = (0.0, 1.0);
+        let java = [
+            said(allele()),
+            said(CigarError::Empty),
+            said(ClipError::Cigar(CigarError::Empty)),
+            said(AlignmentError::EmptySequence),
+            said(RegionError::NegativePadding),
+            said(AfCalcError::IllegalState(text())),
+            said(GenotypeIndexError::OddLengthCounts),
+            said(PileupAlleleError::SymbolicReference),
+            said(SplitError::OriginalCounts(text())),
+            said(HaplotypeCigarError::Builder(CigarError::Empty)),
+            said(HaplotypeTrimError::Allele(allele())),
+            said(EventError::Allele(allele())),
+            said(EventError::UnsupportedOperator('N')),
+            said(MappingError::IllegalState(text())),
+            said(ResultSetError::IllegalState("found")),
+            said(LikelihoodsError::NoAlleles),
+            said(RecalibrationReportError::UnknownEventType(text())),
+            said(DragstrError::BadInput(text())),
+            said(LikelihoodEngineError::NoHaplotypeBases),
+            said(RealignmentError::Cigar(CigarError::Empty)),
+            said(FragmentError::NoReads),
+            said(FinalizeError::Region(RegionError::NegativePadding)),
+            said(TrimmerError::BadArgument(text())),
+            said(AssemblerError::User(text())),
+            said(crate::natural_log_utils::NonFiniteSum),
+            said(ReadStateError::Malformed(text())),
+            said(ShapeError::Alpha { alpha: 0.0 }),
+            said(ReadsError::Malformed(text())),
+            said(IndelPriorError::Lookup(StrLookupError {
+                class: ILLEGAL_ARGUMENT,
+                message: text(),
+            })),
+            said(IndelPriorError::Params(DragstrError::BadInput(text()))),
+            said(ContinuedFractionError::NotConvergent {
+                max_iterations: 1,
+                x: 0.5,
+            }),
+            said(GammaError::TooSmall { value, bound }),
+            said(BetaError::TooSmall { value, bound }),
+            said(BinomialError::NegativeTrials(-1)),
+            said(PoissonError::ProbabilityOutOfRange(2.0)),
+            said(CombinatoricsError::Negative { n: -1 }),
+            said(BetaBinomialError::TrialsNegative { n: -1 }),
+            said(StrandArtifactError::BetaBinomial(
+                BetaBinomialError::TrialsNegative { n: -1 },
+            )),
+            said(StrandArtifactError::NumberFormat { input: text() }),
+            said(StrandArtifactError::Combinatorics(
+                CombinatoricsError::Negative { n: -1 },
+            )),
+            said(SlippageError::Beta(BetaError::TooSmall { value, bound })),
+            said(SlippageError::NonFiniteSum(
+                crate::natural_log_utils::NonFiniteSum,
+            )),
+        ];
+        let odd = |(class, message): &&(String, String)| {
+            class.starts_with("gatk_rs::") || message.is_empty()
+        };
+        let odd: Vec<_> = java.iter().filter(odd).collect();
+        assert!(odd.is_empty(), "{odd:?}");
     }
 }

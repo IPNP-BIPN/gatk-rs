@@ -1324,7 +1324,7 @@ impl LikelihoodsFailure {
                 "Cannot invoke \"java.util.List.add(Object)\" because the return value of \"java.util.Map.get(Object)\" is null"
             }
             LikelihoodsFailure::NegativeMinimumBaseQuality => {
-                "minBaseQualityCutoff must be greater than or equal to 0"
+                "Minimum base quality must be positive or zero."
             }
         }
     }

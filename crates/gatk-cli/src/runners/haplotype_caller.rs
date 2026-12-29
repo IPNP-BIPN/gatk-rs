@@ -1400,8 +1400,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         stepwise_flow: flag(parser, "use-flow-aligner-for-stepwise-hc-filtering").then(|| {
             gatk_tools::flow_likelihood_engine::FlowEngineArguments {
                 flow: flow_arguments(parser),
-                flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4).max(0)
-                    as usize,
+                flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4),
                 optimized: flag(parser, "flow-likelihood-optimized-comp"),
                 trim_to_haplotype: scalar(parser, "trim-to-haplotype").is_none_or(|v| v == "true"),
                 exact_matching: flag(parser, "exact-matching"),
@@ -1653,6 +1652,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             true => (1, (12, 7)),
             false => (spark::input_splits(parser), (1, 1)),
         };
+        let any = found.is_some();
         spark::first_refusal(parser, found, &traversal, shard_size, splits, before)?;
         if strict {
             if !shuffle {
@@ -1680,6 +1680,20 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                         arguments.shards_without_reads.push(shard);
                     }
                 }
+            }
+            // `AssemblyRegionFromActivityProfileStateIterator`'s own checks, over the activity of each
+            // contig that a shard is in: a shuffle leaves out the shards of no read.
+            let probability = double_or(parser, "active-probability-threshold", 0.002);
+            let refusal = if probability.is_nan() || probability < 0.0 {
+                Some("activeProbThreshold must be >= 0.0")
+            } else if number_or(parser, "max-prob-propagation-distance", 50) < 0 {
+                Some("maxProbPropagationDistance must be >= 0")
+            } else {
+                None
+            };
+            if let Some(message) = refusal.filter(|_| any || !shuffle) {
+                let refused = Thrown::non_user("java.lang.IllegalArgumentException", message);
+                return Err(misread(shuffle).unwrap_or_else(|| spark::task_failed(refused)));
             }
             if !source.has_index() {
                 unindexed = load()?.collect::<Result<_, _>>()?;
@@ -2107,10 +2121,19 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             if error.closing && !spark {
                 streamed.discard();
             }
+            let read = refused.take();
+            // What the reading refused is a task's failure already.
+            let in_the_job = spark && read.is_none() && error.class != PORT_LIMITATION;
             Some(if spark && error.class == MALFORMED_READ {
                 malformed_in_a_task(strict && !pipeline, &error.message)
             } else {
-                super::walk_failure(refused.take(), &error.class, error.message)
+                let thrown = super::walk_failure(read, &error.class, error.message);
+                match in_the_job {
+                    true => {
+                        super::spark_runners::write_job(super::spark_runners::task_failed(thrown))
+                    }
+                    false => thrown,
+                }
             })
         }
     };
@@ -2306,14 +2329,8 @@ fn call_parts<'a>(
         (shard_size, shuffled),
         filter,
     )?;
-    if let Some(name) = shared.filter(|_| parts.partitions > 1 || spark::input_splits(parser) > 1) {
+    if let Some(name) = shared.filter(|_| parts.partitions > 1) {
         return Err(shared_debug_refusal(name));
-    }
-    if parts.partitions == 1 && spark::input_splits(parser) > 1 {
-        return Err(limitation(
-            "HaplotypeCallerSpark -ERC GVCF or --shuffle over a SAM or CRAM that Spark reads in \
-             several partitions: convert it to BAM",
-        ));
     }
     Ok(Some(parts).filter(|parts| parts.partitions > 1))
 }

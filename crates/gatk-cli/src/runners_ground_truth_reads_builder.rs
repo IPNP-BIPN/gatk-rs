@@ -396,9 +396,9 @@ fn ground_truth_reads_builder_traverse(
         if discard_softclipped && end_softclipped(read) && !end_polyt_softclipped(read) {
             return Ok(false);
         }
-        // `random.nextDouble() > subsamplingRatio`, which a ratio of one never passes and a
-        // negative one always does.
-        if ratio < 0.0 {
+        // `random.nextDouble() > subsamplingRatio`, which a ratio of one never passes. One of
+        // nought does but for a draw of nought itself, one in 2^53.
+        if ratio <= 0.0 {
             return Ok(false);
         }
         let info =

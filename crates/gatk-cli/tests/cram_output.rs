@@ -209,6 +209,7 @@ fn every_file_is_the_one_the_reference_wrote() {
         }
     }
     split_cram_refuses_a_damaged_block();
+    split_cram_refuses_to_write_empty_shards_for_ever();
     a_padded_header_is_read();
 }
 
@@ -251,6 +252,20 @@ fn a_padded_header_is_read() {
             "{}",
             run.stderr
         );
+    }
+}
+
+/// Under a threshold of nought GATK fills the disk with shards that hold nothing.
+fn split_cram_refuses_to_write_empty_shards_for_ever() {
+    for most in ["0", "2"] {
+        let line = format!(
+            "SplitCRAM -I cram-output/cram/out.cram -O endless_%04d.cram --shard-records 0 \
+             --shard-max-output-count {most}"
+        );
+        let run = gatk_cli::run(&line.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(run.status, 3, "{}", run.stderr);
+        assert!(run.stderr.contains("the port's own"), "{}", run.stderr);
+        assert!(!std::path::Path::new("endless_0000.cram").exists());
     }
 }
 

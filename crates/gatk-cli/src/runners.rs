@@ -657,6 +657,11 @@ fn walk_failure(refused: Option<Thrown>, class: &str, message: String) -> Thrown
             message: None,
             ..Thrown::non_user(java_class_name(class), "")
         },
+        _ if class == PORT_LIMITATION && !message.contains("the port's own") => {
+            let message = message.trim_end_matches('.');
+            let own = "This message is the port's own and not GATK's.";
+            Thrown::non_user(PORT_LIMITATION, format!("{message}. {own}"))
+        }
         _ => Thrown::non_user(java_class_name(class), message),
     }
 }
@@ -2698,10 +2703,14 @@ pub(crate) fn damaged_blocks(path: &str, error: htsjdk_bgzf::read::BgzfError) ->
     }
 }
 
-/// What `FeatureDataSource` says of a block compressed VCF whose codec or header it cannot read;
-/// `None` for another file.
+/// What `FeatureDataSource` says of a block compressed file whose codec or header it cannot read;
+/// `None` for one it opens.
 fn unopened_feature(input: &str) -> Option<Thrown> {
-    if !input.contains(".vcf") || std::fs::metadata(input).is_ok_and(|file| file.len() == 0) {
+    if !input.contains(".vcf") {
+        return gatk_tools::damaged_input::ends_as_it_opens(input.as_ref())
+            .then(|| unread_feature_header(input));
+    }
+    if std::fs::metadata(input).is_ok_and(|file| file.len() == 0) {
         return None;
     }
     let read = crate::picard::inflating(input)
@@ -3625,7 +3634,11 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         disable_contig_ordering_check: flag(parser, "disable-contig-ordering-check"),
         ..block_arguments
     };
+    // `ProgressLogger.record` counts each record written modulo this.
+    let divides_by_zero = !arguments_for_gather.copies_blocks()
+        && number_or(parser, "progress-logger-frequency", 10_000) == 0;
     if !arguments_for_gather.copies_blocks()
+        && !divides_by_zero
         && gathered_streaming(parser, &inputs, &output, &arguments_for_gather).is_some()
     {
         return Ok(None);
@@ -3639,7 +3652,20 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         shards.push(gather_shard(input, leading)?);
     }
 
-    gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
+    let gathered = gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather);
+    // The first record ends the run, once the safety checks are passed and before any two files'
+    // records are compared.
+    let safe = (gathered.as_ref()).map_or_else(
+        |error| error.java_class() == "java.lang.IllegalStateException",
+        |_| true,
+    );
+    if divides_by_zero && safe && shards.iter().any(|shard| !shard.records.is_empty()) {
+        return Err(Thrown::non_user(
+            "java.lang.ArithmeticException",
+            "/ by zero",
+        ));
+    }
+    gathered.map_err(|error| {
         let class = error.java_class();
         Thrown {
             // The order checks are `IllegalArgumentException`/`IllegalStateException`, which
@@ -11515,6 +11541,10 @@ pub fn split_cram(parser: &Parser) -> Outcome {
 
     let failed =
         |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{template}: {error}"));
+    let end_of_file = match major >= 3 {
+        true => &CRAM_V3_EOF[..],
+        false => &CRAM_V2_EOF,
+    };
     let mut cuts = split::Cuts::new(shard_records, max_output_count);
     let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
     loop {
@@ -11525,16 +11555,26 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         let place = if container.header.is_eof() {
             split::Place::Nowhere
         } else {
+            if shard_records <= 0 {
+                // The shard is full before it takes a container, so the next one finds the same.
+                if !(max_output_count < 0 || max_output_count == 1) {
+                    return Err(Thrown::non_user(
+                        PORT_LIMITATION,
+                        "GATK writes empty shards until the disk is full under a --shard-records \
+                         under 1. This message is the port's own and not GATK's.",
+                    ));
+                }
+                let name = split::format_name(&template, 0).expect("it was checked above");
+                let mut shard = preamble.clone();
+                shard.extend_from_slice(end_of_file);
+                std::fs::write(name, shard).map_err(failed)?;
+                return Ok(None);
+            }
             cuts.place(container.header.record_count)
         };
         if place != split::Place::Continues {
             if let Some(mut out) = out.take() {
-                let end = if major >= 3 {
-                    &CRAM_V3_EOF[..]
-                } else {
-                    &CRAM_V2_EOF
-                };
-                out.write_all(end).map_err(failed)?;
+                out.write_all(end_of_file).map_err(failed)?;
                 out.flush().map_err(failed)?;
             }
         }
@@ -12682,7 +12722,8 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
     };
     let sequence = |name: &str, default: &str| -> Result<(Vec<f64>, bool), Thrown> {
         let text = scalar(parser, name).unwrap_or_else(|| default.to_string());
-        let set = scalar(parser, name).is_some();
+        let mut definitions = parser.definitions().iter();
+        let set = definitions.any(|one| one.long_name() == name && one.has_been_set());
         cdm::double_sequence(&text)
             .map(|values| (values, set))
             .map_err(|message| bad_value(name, message))
@@ -12946,6 +12987,13 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         let mut last_start = i64::MIN;
         for &index in &order {
             let site = in_interval[index];
+            // `DragstrLocusCaseCollector.create`, over the first site's reads.
+            if padding < 0 {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    "padding must be 0 or greater",
+                ));
+            }
             while let Some(next) = records.peek() {
                 let read = match next {
                     Ok(read) => read,
@@ -13378,6 +13426,13 @@ pub fn learn_read_orientation_model(parser: &Parser) -> Outcome {
             let ref_sum: f64 = combined.values().sum();
             if ref_sum == 0.0 || design.is_empty() {
                 continue;
+            }
+            // `new Array2DRowRealMatrix(maxDepth, NUM_STATES)`.
+            if max_depth <= 0 {
+                return Err(Thrown::non_user(
+                    "org.apache.commons.math3.exception.NotStrictlyPositiveException",
+                    format!("{max_depth} is smaller than, or equal to, the minimum (0)"),
+                ));
             }
             let prior = lrom::learn_prior(
                 context,
@@ -15243,9 +15298,12 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
         }
     };
     let optimized = flag(parser, "flow-likelihood-optimized-comp");
-    let cycle = number_or(parser, "flow-order-cycle-length", 4).max(0) as usize;
+    let cycle = number_or(parser, "flow-order-cycle-length", 4);
     let cycle_order = |order: &str| -> Result<String, Thrown> {
-        order.get(..cycle).map(str::to_string).ok_or_else(|| {
+        let cut = usize::try_from(cycle)
+            .ok()
+            .and_then(|cycle| order.get(..cycle));
+        cut.map(str::to_string).ok_or_else(|| {
             Thrown::non_user(
                 "java.lang.StringIndexOutOfBoundsException",
                 format!("begin 0, end {cycle}, length {}", order.len()),
@@ -15297,7 +15355,7 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
                     .read_groups
                     .iter()
                     .filter_map(|group| group.attributes.get("FO"))
-                    .find(|order| order.len() >= cycle);
+                    .find(|order| order.len() as i64 >= i64::from(cycle));
                 match usable {
                     Some(order) => (cycle_order(order)?, 0),
                     None => {
@@ -15997,7 +16055,7 @@ pub(crate) fn flow_engine_arguments(
     }
     Some(gatk_tools::flow_likelihood_engine::FlowEngineArguments {
         flow: flow_arguments(parser),
-        flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4).max(0) as usize,
+        flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4),
         optimized: flag(parser, "flow-likelihood-optimized-comp"),
         trim_to_haplotype: scalar(parser, "trim-to-haplotype").is_none_or(|v| v == "true"),
         exact_matching: flag(parser, "exact-matching"),
@@ -16022,8 +16080,7 @@ fn flow_hmm_engine_arguments(
     gatk_tools::flow_likelihood_engine::FlowHmmArguments {
         flow: gatk_tools::flow_likelihood_engine::FlowEngineArguments {
             flow: flow_arguments(parser),
-            flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4).max(0)
-                as usize,
+            flow_order_cycle_length: number_or(parser, "flow-order-cycle-length", 4),
             optimized: flag(parser, "flow-likelihood-optimized-comp"),
             trim_to_haplotype: scalar(parser, "trim-to-haplotype").is_none_or(|v| v == "true"),
             exact_matching: flag(parser, "exact-matching"),
@@ -16319,6 +16376,13 @@ fn ground_truth_scorer_traverse(
             ),
         )
     };
+    let cycle = number_or(parser, "flow-order-cycle-length", 4);
+    // The same over `getFlowOrder()`, which `--flow-order-cycle-length` may leave without a flow.
+    let no_cycle = |bases: &[u8], flow_order: &str| match cycle {
+        ..0 => Thrown::non_user("java.lang.IllegalArgumentException", format!("0 > {cycle}")),
+        0 => Thrown::non_user("java.lang.ArithmeticException", "/ by zero"),
+        _ => period_guard(bases, flow_order),
+    };
     // `apply` on one read, whose row goes to `rows` and what it adds to the report to `added`.
     let with_report = report.is_some();
     let score = |(read, window_start, window): (BamRecord, i32, Vec<u8>),
@@ -16409,11 +16473,11 @@ fn ground_truth_scorer_traverse(
             error_column.extend_from_slice(error.text.as_bytes());
             error_column.push(b',');
         }
-        // `getFlowOrder()`: the first four flows of the read's own order.
+        // `getFlowOrder()`: the first flows of the read's own order.
         let read_flow_order: String = flow_read
             .flow_order
             .iter()
-            .take(4)
+            .take(usize::try_from(cycle).unwrap_or(0))
             .map(|base| *base as char)
             .collect();
         let cigar: Vec<(char, usize)> = clipped
@@ -16424,7 +16488,7 @@ fn ground_truth_scorer_traverse(
             .collect();
         let cycle_skip =
             gts::cycle_skip_status(&clipped.read_bases, &cigar, &window, &read_flow_order)
-                .map_err(|guard| period_guard(&guard.bases, &read_flow_order))?;
+                .map_err(|guard| no_cycle(&guard.bases, &read_flow_order))?;
         let reverse = clipped.flags & 0x10 != 0;
         if with_report && cycle_skip != gts::CycleSkipStatus::CS {
             // The haplotype's key again where the read group's order is of four flows.
@@ -16432,7 +16496,7 @@ fn ground_truth_scorer_traverse(
                 true => None,
                 false => Some(
                     FlowHaplotype::new(&window, &read_flow_order)
-                        .ok_or_else(|| period_guard(&window, &read_flow_order))?,
+                        .ok_or_else(|| no_cycle(&window, &read_flow_order))?,
                 ),
             };
             added.add_quals(
@@ -16587,7 +16651,7 @@ fn quoted_integers<T: Copy + Into<i32>>(row: &mut Vec<u8>, values: &[T]) {
         for value in values {
             match (*value).into() {
                 digit @ 0..=9 => row.extend_from_slice(&[b'0' + digit as u8, b',']),
-                digit @ -9..=-1 => row.extend_from_slice(&[b'-', b'0' - digit as u8, b',']),
+                digit @ -9..=-1 => row.extend_from_slice(&[b'-', b'0' + -digit as u8, b',']),
                 other => print_to(row, format_args!("{other},")),
             }
         }
@@ -19103,6 +19167,7 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     use gatk_tools::compare_base_qualities::{
         compare_base_qualities_of, CompareArguments, CompareError,
     };
+    crate::picard::refuse_compression_level(parser)?;
     let files = parser.positional_values();
     // The parser has already refused any count but two, so this is a read of what it collected.
     let (first, second) = (files[0].clone(), files[1].clone());
@@ -19121,6 +19186,10 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
         // the argument's name and the bad value rather than a banner of its own.
         CompareError::RoundDownAlone => Thrown::command_line(refusal.message()),
         CompareError::QualitiesDiffer(_) => Thrown::user(refusal.message()),
+        CompareError::OutOfBounds(_) => Thrown::non_user(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            refusal.message(),
+        ),
         other => bad_input(other.message()),
     };
     // Before either file is opened.
@@ -30119,7 +30188,10 @@ pub fn sv_cluster(parser: &Parser) -> Outcome {
 
 fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::sv_cluster_engine as engine;
-    let walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
+    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
+    if let Some(refusal) = walker.no_room() {
+        return walker.refuse(refusal);
+    }
     if !defragments_cnvs(parser) {
         let engine = walker.engine(sv_cluster_linkage(parser));
         return walker.cluster(engine);
@@ -30175,6 +30247,9 @@ fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
         extra: Vec::new(),
     };
     let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line], stream)?;
+    if let Some(refusal) = walker.no_room() {
+        return walker.refuse(refusal);
+    }
     let config = argument(parser, "stratify-config").ok_or_else(|| {
         Thrown::command_line(
             "Argument stratify-config was missing: Argument 'stratify-config' is required",
@@ -30423,6 +30498,16 @@ struct SvClusterWalker<'p> {
 }
 
 impl<'p> SvClusterWalker<'p> {
+    /// `SortingCollection.newInstance`, once the writer has its header.
+    fn no_room(&self) -> Option<Thrown> {
+        (number_or(self.parser, "max-records-in-ram", 10_000) <= 0).then(|| {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                "maxRecordsInRam must be > 0",
+            )
+        })
+    }
+
     /// The walker's startup and `onTraversalStart`, with `extra` header lines the subclass adds.
     fn start(
         parser: &'p Parser,
@@ -33516,6 +33601,19 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         )
     })?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod walk_failure_tests {
+    use super::walk_failure;
+
+    /// `Throwable.toString` of an exception without a message is its class, with no colon.
+    #[test]
+    fn an_exception_without_a_message_is_its_class_alone() {
+        let thrown = walk_failure(None, "java.lang.NullPointerException", "null".to_string());
+        assert_eq!(thrown.exception, "java.lang.NullPointerException");
+        assert_eq!(thrown.message, None);
+    }
 }
 
 #[cfg(test)]

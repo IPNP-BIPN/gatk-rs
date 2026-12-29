@@ -5,6 +5,7 @@
 use super::*;
 use crate::index_places::{span_of, Line, LongReader};
 use crate::vcf_stream::{Body, Failure, LineReader, Met, Records};
+use gatk_engine::damaged_input::Blocks;
 use gatk_engine::feature_index;
 use gatk_tools::base_recalibrator::KnownSites;
 use gatk_tools::convert_counts_to_depth_file as counts;
@@ -74,7 +75,7 @@ fn unread_format(path: &str) -> Thrown {
 
 pub(super) enum Index {
     Text(TribbleIndex, File),
-    BlockCompressed(Box<TabixReader<BufReader<File>>>),
+    BlockCompressed(Box<TabixReader<Blocks<BufReader<File>>>>),
     /// A BCF's features are all in [`FeatureQueries::found`].
     // shortcut: a BCF is read whole; read it by its index's blocks when one is too large for that.
     Bcf,
@@ -96,7 +97,7 @@ impl Index {
         if feature_index::tabix(&index_path)?.is_none() {
             return Err(feature_index::cut(&index_path).into());
         }
-        let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(file));
+        let text = htsjdk_bgzf::read::BgzfReader::new(Blocks::new(BufReader::new(file)));
         let reader = TabixReader::new(text, &bytes).map_err(|error| {
             let refused = format!(
                 "the port does not read the tabix index {index_path}: {}",
@@ -218,12 +219,9 @@ fn walk(
             }
             Index::BlockCompressed(reader) => {
                 for line in reader.query_name(contig, start - 1, end) {
-                    let line = line.map_err(|error| match error {
-                        TabixReadError::Io(error) => broken_input(path, error),
-                        TabixReadError::NumberFormat(_) => {
-                            Thrown::non_user("java.lang.NumberFormatException", error.message())
-                        }
-                        _ => Thrown::non_user(PORT_FAILURE, error.message()),
+                    let line = line.map_err(|error| {
+                        unread_query(path, &error)
+                            .unwrap_or_else(|| Thrown::non_user(PORT_FAILURE, error.message()))
                     })?;
                     match read(&String::from_utf8_lossy(&line))? {
                         (_, false) => return Ok(()),
@@ -253,6 +251,42 @@ pub(super) fn unqueried(source: &str, (contig, start, end): (&str, i32, i32)) ->
 /// [`unqueried`] of `FeatureDataSource`, for the interval it was asked for and not for what it reads.
 fn unprefetched(path: &str, asked: (&str, i32, i32)) -> Thrown {
     unqueried(&format!("file {}", absolute_path(path)), asked)
+}
+
+/// What the reader of a tabix index throws by itself, before the codec has the line: nothing catches
+/// it. `None` for what htsjdk has no exception of its own for.
+fn unread_query(path: &str, error: &TabixReadError) -> Option<Thrown> {
+    use htsjdk_bgzf::read::BgzfError;
+    const RUNTIME_IO: &str = "htsjdk.samtools.util.RuntimeIOException";
+    let error = match error {
+        TabixReadError::NumberFormat(_) => {
+            let class = "java.lang.NumberFormatException";
+            return Some(Thrown::non_user(class, error.message()));
+        }
+        TabixReadError::Io(error) => error.get_ref()?.downcast_ref::<BgzfError>()?,
+        _ => return None,
+    };
+    let file = java_absolute_path(path);
+    let what = match error {
+        BgzfError::InvalidFilePointer(_) | BgzfError::UnexpectedBlockLength(_) => {
+            format!("java.io.IOException: {error} for {file}")
+        }
+        BgzfError::IncorrectHeaderSize => format!("java.io.IOException: {error}: {file}"),
+        // The words are the inflater's, or those of a block that leaves its data no byte.
+        // shortcut: those of the file's first damaged block, whichever the query met; upgrade if a
+        // file with two is ever measured.
+        _ => {
+            let bytes = std::fs::read(path).ok()?;
+            let damage = gatk_tools::damaged_input::of_blocks(&bytes, &file).1?;
+            // A seek passes over a block too short for its own header, and ends past it.
+            if matches!(error, BgzfError::PrematureEnd) && damage.class == RUNTIME_IO {
+                let class = "htsjdk.samtools.FileTruncatedException";
+                return Some(Thrown::non_user(class, format!("{error}: {file}")));
+            }
+            return Some(Thrown::non_user(damage.class, damage.message));
+        }
+    };
+    Some(Thrown::non_user(RUNTIME_IO, what))
 }
 
 /// The lines of `block`: none in one that ends before it starts.
@@ -290,22 +324,8 @@ impl Index {
             }
             Index::BlockCompressed(reader) => {
                 for line in reader.query_name(contig, start - 1, end) {
-                    let line = line.map_err(|error| match error {
-                        // Of the reader itself, before the codec has the line: nothing catches it.
-                        TabixReadError::NumberFormat(_) => {
-                            Thrown::non_user("java.lang.NumberFormatException", error.message())
-                        }
-                        // The index sends the reader to where no block is.
-                        _ if error.message().contains("Invalid file pointer") => Thrown::non_user(
-                            "htsjdk.samtools.util.RuntimeIOException",
-                            format!(
-                                "java.io.IOException: {} for {}",
-                                error.message(),
-                                java_absolute_path(path)
-                            ),
-                        ),
-                        _ => unread(),
-                    })?;
+                    let line =
+                        line.map_err(|error| unread_query(path, &error).unwrap_or_else(unread))?;
                     if !take(0, &gatk_engine::vcf_text::latin1(&line))? {
                         break;
                     }
@@ -1232,28 +1252,13 @@ fn table_locus(line: &str) -> Result<Option<Place>, Unread> {
     let text = line.split(blank).next();
     let (contig, start, end) = gatk_tools::allele_likelihood_writer::parse_simple_interval(text)
         .map_err(|error| {
-            let value = error
-                .strip_prefix("java.lang.NumberFormatException: For input string: \"")
-                .and_then(|value| value.strip_suffix('"'));
-            match value {
-                Some(value) => Unread(
-                    gatk_tools::main_entry::USER_EXCEPTION,
-                    format!(
-                        "Problem parsing start/end value in interval string. Value was: {value}"
-                    ),
-                    String::new(),
-                ),
-                None => Unread(
-                    ILLEGAL_ARGUMENT,
-                    "str should not be empty".to_string(),
-                    String::new(),
-                ),
-            }
+            let (class, message) = error.split_once(": ").expect("class: message");
+            let class = [gatk_tools::main_entry::USER_EXCEPTION, ILLEGAL_ARGUMENT]
+                .into_iter()
+                .find(|known| *known == class)
+                .expect("one of its two classes");
+            Unread(class, message.to_string(), String::new())
         })?;
-    if start < 1 || end < start {
-        let message = format!("Invalid interval. Contig:{contig} start:{start} end:{end}");
-        return Err(Unread(ILLEGAL_ARGUMENT, message, String::new()));
-    }
     Ok(Some((contig, start, end, None)))
 }
 

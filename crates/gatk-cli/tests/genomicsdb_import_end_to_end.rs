@@ -504,18 +504,35 @@ fn refusals(root: &std::path::Path) {
         let ran = gatk_cli::run(&["IndexFeatureFile", "-I", name].map(String::from));
         assert_eq!(ran.status, 0, "{}", ran.stderr);
     }
+    for name in ["a.g.vcf", "b.g.vcf"] {
+        let packed = format!("{name}.gz");
+        let ran = gatk_cli::run(&["SelectVariants", "-V", name, "-O", &packed].map(String::from));
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
+    }
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
-    for (label, rest) in [(
-        "undeclared-field",
-        to(&[
-            "--genomicsdb-workspace-path",
-            "ws-undeclared",
-            "-V",
-            "undeclared.g.vcf",
-            "-L",
-            "chr1",
-        ]),
-    )] {
+    let line = |workspace: &str, rest: &str| {
+        let line = format!("--genomicsdb-workspace-path {workspace} -L chr1 {rest}");
+        to(&line.split(' ').collect::<Vec<_>>())
+    };
+    for (label, rest) in [
+        (
+            "undeclared-field",
+            line("ws-undeclared", "-V undeclared.g.vcf"),
+        ),
+        // GATK's process is aborted by its native library.
+        (
+            "no-segment",
+            line("ws-segment", "-V a.g.vcf --genomicsdb-segment-size 0"),
+        ),
+        // GATK imports the first sample and says nothing of the second.
+        (
+            "negative-batch",
+            line(
+                "ws-batch",
+                "-V a.g.vcf.gz -V b.g.vcf.gz --batch-size -1 --bypass-feature-reader",
+            ),
+        ),
+    ] {
         let mut argv = vec!["GenomicsDBImport".to_string()];
         argv.extend(rest.clone());
         let ran = gatk_cli::run(&argv);

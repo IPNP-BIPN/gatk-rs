@@ -32,6 +32,7 @@
 
 pub use gatk_annotation::flow::base_array_to_key;
 use gatk_annotation::flow::base_array_to_key_and_flows;
+use gatk_engine::math_utils::java_max;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -539,7 +540,7 @@ impl FlowRead {
         for i in call..=self.max_hmer {
             total += self.matrix[cell(i)];
         }
-        let fill = (total / number_to_fill as f64).max(self.per_hmer_min_error_prob);
+        let fill = java_max(total / number_to_fill as f64, self.per_hmer_min_error_prob);
         for i in call..=self.max_hmer {
             self.matrix[cell(i)] = fill;
         }
@@ -651,6 +652,9 @@ fn read_flow_matrix(
     let mut base_flows = Vec::with_capacity(read.read_bases.len());
     let each = |flow| base_flows.push(flow);
     let key = base_array_to_key_and_flows(&read.read_bases, flow_order, each).ok_or_else(|| {
+        if flow_order.is_empty() {
+            return FlowReadError::thrown("java.lang.ArithmeticException", "/ by zero".to_string());
+        }
         FlowReadError::thrown(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             format!(
@@ -762,7 +766,7 @@ fn read_flow_matrix(
                 if prob0 <= total_min_error_prob * 3.0 {
                     prob0 = 0.0;
                 }
-                matrix[flows + i] = matrix[flows + i].max(prob0);
+                matrix[flows + i] = java_max(matrix[flows + i], prob0);
             }
             qual_ofs += *run as usize;
         }
@@ -775,7 +779,8 @@ fn read_flow_matrix(
         }
     }
     for (i, total) in total_error_probs.iter().enumerate() {
-        matrix[key[i].min(max_hmer) as usize * flows + i] = MINIMAL_CALL_PROB.max(1.0 - total);
+        matrix[key[i].min(max_hmer) as usize * flows + i] =
+            java_max(MINIMAL_CALL_PROB, 1.0 - total);
     }
 
     let mut flow_read = FlowRead {

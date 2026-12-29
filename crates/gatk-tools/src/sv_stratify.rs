@@ -183,6 +183,7 @@ pub enum StratifyError {
         name: String,
     },
     ThresholdsBothZero,
+    OverlapFractionNaN,
     MultipleMatches {
         id: String,
         names: Vec<String>,
@@ -224,6 +225,9 @@ impl StratifyError {
             StratifyError::ThresholdsBothZero => {
                 "Overlap fraction and overlapping breakpoints thresholds cannot both be 0"
                     .to_string()
+            }
+            StratifyError::OverlapFractionNaN => {
+                "Overlap fraction threshold NaN must be on [0, 1]".to_string()
             }
             StratifyError::MultipleMatches { id, names } => format!(
                 "Record {id} matched multiple groups: {}. Bypass this error using the \
@@ -400,8 +404,10 @@ pub struct Thresholds {
 
 impl Thresholds {
     pub fn check(&self) -> Result<(), StratifyError> {
-        // The only one of the four validations a measured run can reach: the others are guarded by
-        // the argument parser's own ranges.
+        // The parser's own ranges guard the rest of the four validations, and let a `NaN` through.
+        if self.overlap_fraction.is_nan() {
+            return Err(StratifyError::OverlapFractionNaN);
+        }
         if self.overlap_fraction == 0.0 && self.num_breakpoint_overlaps == 0 {
             return Err(StratifyError::ThresholdsBothZero);
         }

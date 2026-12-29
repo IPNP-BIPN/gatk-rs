@@ -265,7 +265,7 @@ pub fn padded_interval(
 
 /// `hasSampleOverlap`: a fraction of the SMALLER carrier set, and zero asks nothing.
 pub fn has_sample_overlap(a: &Segment, b: &Segment, threshold: f64) -> bool {
-    if threshold <= 0.0 {
+    if threshold <= 0.0 || threshold.is_nan() {
         return true;
     }
     let carriers_a = a.carriers();

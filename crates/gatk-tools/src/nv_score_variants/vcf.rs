@@ -251,13 +251,8 @@ impl Line {
                 rest[..end].trim_end_matches(' ').to_string()
             };
             read.fields.push((name.to_string(), value));
-            // The `>` the bare value stopped at is counted by now, so `open` stays at zero there; one
-            // that comes after a closing quote or `]` is counted here.
-            if bytes.get(end) == Some(&b'>') {
-                open = 0.max(open - 1);
-                end += 1;
-            }
-            if open == 0 || end >= bytes.len() {
+            // The `>` that ends the line stops a bare value, or comes right after a closing quote or `]`.
+            if end >= bytes.len() || bytes[end] == b'>' {
                 return Ok(Some(read));
             }
             // The byte after a value is a comma, or is taken for one.
@@ -1490,6 +1485,34 @@ mod tests {
         ] {
             assert_eq!(kputd(value), text, "{value}");
         }
+    }
+
+    #[test]
+    fn a_header_line_is_read_and_printed_as_htslib_does() {
+        // The answers of pysam in `broadinstitute/gatk:4.7.0.0`, measured on this header.
+        let kept = [
+            "##fileformat=VCFv4.2",
+            "##FILTER=<ID=PASS,Description=\"All filters passed\">",
+            // An IDX that is no number drops a FILTER, INFO, FORMAT or contig line, and not this one.
+            "##ALT=<ID=Q,Description=\"q\">",
+            "##INFO=<ID=NX,Number=x,Type=Integer,Description=\"d\">",
+            "##INFO=<ID=KEY,Number=1,Type=Integer,Description=\"d\",My_Key=a,My.Key=b,_x=c>",
+            "##contig=<ID=c1,length=2600>",
+            "##contig=<ID=z0,length=0>",
+            "##contig=<ID=q3,length=\t5>",
+        ];
+        let mut given = kept.to_vec();
+        given[2] = "##ALT=<ID=Q,Description=\"q\",IDX=zz>";
+        given.push("##contig=<ID=q1,length=\" 5\">");
+        let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        let Ok(header) = Header::parse(&given, columns) else {
+            panic!("pysam reads this header");
+        };
+        let shown = header.format_text();
+        assert_eq!(shown.trim_end(), format!("{}\n{columns}", kept.join("\n")));
+        // pysam gives a Number it cannot read as 1048575, so its values are a tuple and not a scalar.
+        assert!(header.info["NX"].number != Number::Fixed(1));
+        assert!(header.info["KEY"].number == Number::Fixed(1));
     }
 
     #[test]

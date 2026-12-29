@@ -203,7 +203,7 @@ pub fn tribble(bytes: &[u8]) -> Result<TribbleIndex, JavaException> {
     }
     let failed = || thrown(TRIBBLE, "Failed to create index from stream.");
     if word(8).ok_or_else(failed)? < 3 {
-        let current = without_dictionary(bytes).ok_or_else(failed)?;
+        let current = without_dictionary(bytes).ok_or_else(failed)??;
         return TribbleIndex::read(&current).map_err(|_| failed());
     }
     TribbleIndex::read(bytes).map_err(|_| failed())
@@ -212,7 +212,7 @@ pub fn tribble(bytes: &[u8]) -> Result<TribbleIndex, JavaException> {
 /// `AbstractIndex.readHeader` for the first two versions of the format, which have no properties:
 /// the same index with a count of none, and without the sequence dictionary the flags may announce,
 /// which htsjdk reads and drops.
-fn without_dictionary(bytes: &[u8]) -> Option<Vec<u8>> {
+fn without_dictionary(bytes: &[u8]) -> Option<Result<Vec<u8>, JavaException>> {
     const DICTIONARY: i32 = 0x8000;
     let word = |at: usize| Some(i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let after_text = |at: usize| {
@@ -223,16 +223,19 @@ fn without_dictionary(bytes: &[u8]) -> Option<Vec<u8>> {
     let flags = after_text(after_text(12)? + 16)?;
     let mut at = flags + 4;
     if word(flags)? & DICTIONARY != 0 {
-        let contigs = word(at)?;
+        let Ok(contigs) = u32::try_from(word(at)?) else {
+            let what = "Size of the sequence dictionary entries is negative";
+            return Some(Err(thrown("java.lang.IllegalStateException", what)));
+        };
         at += 4;
-        for _ in 0..u32::try_from(contigs).ok()? {
+        for _ in 0..contigs {
             at = after_text(at)? + 4;
         }
     }
     let mut current = bytes.get(..flags + 4)?.to_vec();
     current.extend(0i32.to_le_bytes());
     current.extend(bytes.get(at..)?);
-    Some(current)
+    Some(Ok(current))
 }
 
 /// What the index beside the feature file at `path`, if there is one, ends the opening of it with.
