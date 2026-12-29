@@ -1,0 +1,41 @@
+name: Mutants of the corrections
+# A measurement, on its own branch: PR #1837's changed lines, each mutant against the suites.
+on:
+  push:
+    branches: ["measure/mutants-corrections"]
+permissions:
+  contents: read
+jobs:
+  mutants:
+    name: Mutants ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61]
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -qq || true
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h .
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - run: python3 .mutants/shard.py ${{ matrix.shard }}
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: |
+            out/mutants.out/*.txt
+            out/mutants.out/outcomes.json
+            out/mutants.out/log
+            out/runs.log
+          if-no-files-found: warn

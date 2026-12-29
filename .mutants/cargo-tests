@@ -1,0 +1,16 @@
+#!/bin/bash
+# cargo for cargo-mutants: the near suites, then the others; each within three times what the
+# unmutated tree took. A suite that stops at that limit is said in runs.log and counts as failed.
+if [ "$1" != test ]; then exec "$REAL_CARGO" "$@"; fi
+a=(); for x in "$@"; do case "$x" in --package=*) ;; *) a+=("$x");; esac; done
+P="-p gatk-cli -p gatk-tools -p gatk-engine"
+case " $* " in *" --no-run "*) exec "$REAL_CARGO" "${a[@]}" $P $MUT_NEAR $MUT_REST;; esac
+for part in near rest; do
+  if [ $part = near ]; then t=$MUT_NEAR; else t=$MUT_REST; fi
+  [ -n "$t" ] || continue
+  s=$OUT/time.$part; limit=3000; [ -f $s ] && limit=$(( 3 * $(cat $s) + 60 ))
+  b=$(date +%s); timeout -k 5 $limit "$REAL_CARGO" "${a[@]}" $P $t; rc=$?; e=$(( $(date +%s) - b ))
+  [ -f $s ] || echo $e > $s
+  echo "$part rc=$rc ${e}s of $limit $(git diff --stat -- crates | head -1)" >> $OUT/runs.log
+  [ $rc = 0 ] || exit $rc
+done
