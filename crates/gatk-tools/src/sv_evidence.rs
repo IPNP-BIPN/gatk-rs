@@ -141,7 +141,7 @@ fn aligned_bases(record: &BamRecord) -> i64 {
 /// `isEvidence`.
 fn is_evidence(record: &BamRecord, arguments: &MetadataArguments) -> bool {
     is_mapped(record)
-        && record.mapping_quality >= arguments.min_evidence_mapq
+        && i32::from(record.mapping_quality) >= arguments.min_evidence_mapq
         && aligned_bases(record) >= arguments.min_evidence_match_length
         && record.flags & SECONDARY == 0
 }
@@ -622,7 +622,7 @@ pub fn after_collect(
                 &one.location,
                 !read.forward,
                 metadata,
-                i32::from(arguments.min_evidence_mapq),
+                arguments.min_evidence_mapq,
             )?;
         }
     }
@@ -1099,7 +1099,7 @@ pub fn evidence(
 ) -> Result<Vec<Evidence>, EvidenceError> {
     let mut finder = KsWindowFinder::new(metadata, *arguments);
     let mut lines = Vec::new();
-    let min_mapq = i32::from(arguments.min_evidence_mapq);
+    let min_mapq = arguments.min_evidence_mapq;
     for record in records {
         let record = record.borrow();
         if !is_mapped(record) || metadata.ignore_cross_contig(record.reference_index) {

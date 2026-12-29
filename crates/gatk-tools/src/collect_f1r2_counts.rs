@@ -557,7 +557,10 @@ impl Collector {
             .into_iter()
             .map(|context| {
                 let index = context_index(context.as_bytes()).expect("three of the four bases");
-                let count = |depth: i32| refs.get(depth as usize).map_or(0, |sites| sites[index]);
+                let count = |depth: i32| {
+                    refs.get(depth.max(0) as usize)
+                        .map_or(0, |sites| sites[index])
+                };
                 histogram(&context, count, self.args.max_depth)
             })
             .collect()
@@ -587,13 +590,16 @@ impl Collector {
     }
 }
 
-/// One prefilled histogram: every bin from one to `max_depth`, with its count.
+/// One prefilled histogram: every bin from one to `max_depth`, with its count. A maximum under one
+/// prefills nothing, and is then the one bin that every site is counted in.
 fn histogram(label: &str, count: impl Fn(i32) -> i64, max_depth: i32) -> Histogram {
+    let alone = (max_depth < 1 && count(max_depth) > 0).then_some(max_depth);
     Histogram {
         bin_label: BIN_NAME.to_string(),
         value_label: label.to_string(),
         key_class: "java.lang.Integer".to_string(),
         bins: (1..=max_depth)
+            .chain(alone)
             .map(|depth| (depth.to_string(), count(depth) as f64))
             .collect(),
     }

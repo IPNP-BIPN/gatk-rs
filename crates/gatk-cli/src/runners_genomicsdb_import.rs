@@ -666,11 +666,12 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             }
         }
     }
-    let batch_size = number(parser, "batch-size");
-    let mut batch_size = if batch_size == 0 {
+    let asked_batch = number(parser, "batch-size");
+    // The native importer takes every sample for a batch under one, its rows end before they start.
+    let mut batch_size = if asked_batch <= 0 {
         samples.len()
     } else {
-        batch_size as usize
+        asked_batch as usize
     };
     let consolidated = flag(parser, "consolidate");
     if consolidated && !incremental {
@@ -846,6 +847,26 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         ));
     }
     let opened = open_samples(&samples)?;
+    // `lb + batchSize - 1` in Java's `int`, under the first row: the native loader then has room for
+    // one sample's stream, and a second one is past the end of the array that lists them.
+    let last_of_batch = (first_row as i32).wrapping_add(asked_batch).wrapping_sub(1);
+    if asked_batch < 0 && i64::from(last_of_batch) < first_row && samples.len() > 1 {
+        if bypass {
+            return Err(limitation(
+                "GATK imports the first sample alone under a negative --batch-size with \
+                 --bypass-feature-reader, and says nothing of the others.",
+            ));
+        }
+        return Err(Thrown::non_user(
+            "java.lang.ArrayIndexOutOfBoundsException",
+            "Index 3 out of bounds for length 3",
+        ));
+    }
+    if number_or(parser, "genomicsdb-segment-size", 1) == 0 {
+        return Err(limitation(
+            "GATK's native importer ends the whole process under --genomicsdb-segment-size 0.",
+        ));
+    }
     let mut counter = 0u64;
     let mut last_stamp = 0u128;
     let last_row = first_row + samples.len() as i64 - 1;

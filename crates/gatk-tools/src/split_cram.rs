@@ -160,9 +160,7 @@ pub enum Place {
 }
 
 /// `doWork`'s two loops, asked about one container at a time.
-///
-/// shortcut: a threshold of zero or less, with which the reference writes empty shards until the
-/// disk is full, is a threshold of one here; nothing to upgrade unless it learns to refuse it.
+/// The threshold is one or more: under it the reference takes no container into any shard.
 pub struct Cuts {
     shard_records: i64,
     max_output_count: i32,
@@ -184,7 +182,7 @@ impl Cuts {
 
     /// Where the next container goes, which declares `records` records.
     pub fn place(&mut self, records: i32) -> Place {
-        let full = self.records >= self.shard_records.max(1);
+        let full = self.records >= self.shard_records;
         let place = if self.shard > 0 && !full {
             Place::Continues
         } else if self.shard > 0 && self.max_output_count != 0 && self.max_output_count <= 1 {

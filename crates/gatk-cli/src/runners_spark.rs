@@ -1823,7 +1823,7 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
     })?;
     let arguments_read = sv_evidence::EvidenceArguments {
         metadata: MetadataArguments {
-            min_evidence_mapq: number_or(parser, "min-evidence-mapq", 20) as u8,
+            min_evidence_mapq: number_or(parser, "min-evidence-mapq", 20),
             min_evidence_match_length: i64::from(number_or(
                 parser,
                 "min-evidence-match-length",
@@ -1834,8 +1834,7 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
                 "allowed-short-fragment-overhang",
                 10,
             ),
-            max_tracked_fragment_length: number_or(parser, "max-tracked-fragment-length", 2000)
-                as usize,
+            max_tracked_fragment_length: number_or(parser, "max-tracked-fragment-length", 2000),
         },
         high_depth_coverage_peak_factor: number_or(parser, "high-depth-coverage-peak-factor", 7),
         high_depth_coverage_factor: number_or(parser, "high-depth-coverage-factor", 3),
@@ -1996,10 +1995,10 @@ fn breakpoint_arguments(parser: &Parser) -> Result<sv_breakpoints::Arguments, Th
     Ok(sv_breakpoints::Arguments {
         evidence: sv_evidence::EvidenceArguments {
             metadata: MetadataArguments {
-                min_evidence_mapq: int("min-evidence-mapq", 20) as u8,
+                min_evidence_mapq: int("min-evidence-mapq", 20),
                 min_evidence_match_length: i64::from(int("min-evidence-match-length", 45)),
                 allowed_short_fragment_overhang: int("allowed-short-fragment-overhang", 10),
-                max_tracked_fragment_length: int("max-tracked-fragment-length", 2000) as usize,
+                max_tracked_fragment_length: int("max-tracked-fragment-length", 2000),
             },
             high_depth_coverage_peak_factor: int("high-depth-coverage-peak-factor", 7),
             high_depth_coverage_factor: int("high-depth-coverage-factor", 3),
@@ -2592,6 +2591,9 @@ fn sv_metadata_failure(failure: gatk_tools::read_metadata::MetadataFailure) -> T
         MetadataFailure::Unpaired => evidence_task_failure(
             "java.lang.IllegalStateException: Cannot get mate information for an unpaired read",
         ),
+        MetadataFailure::NegativeTrackedLength => evidence_task_failure(
+            "java.lang.IllegalArgumentException: maxTrackedValue must be non-negative",
+        ),
         MetadataFailure::NoReads => Thrown::non_user("java.lang.ArithmeticException", "/ by zero"),
         MetadataFailure::Order(error) => Thrown::user(format!("{error}")),
     }
@@ -2695,7 +2697,7 @@ pub(super) fn reads_traversal_error(error: ReadsError) -> Thrown {
 }
 
 /// `SparkHadoopWriter.write` over a failure of its job: the task's exception stays in the log.
-fn write_job(thrown: Thrown) -> Thrown {
+pub(super) fn write_job(thrown: Thrown) -> Thrown {
     // A decode's own refusal is what the run would end with otherwise.
     let thrown = reads_input::take_decode_refusal().unwrap_or(thrown);
     let Some((_, cause)) = failed_stage(&thrown) else {
@@ -3949,23 +3951,38 @@ pub fn pathseq_filter_spark(parser: &Parser) -> Outcome {
         (&source, &intervals, &filter_reads),
         &contigs,
         &arguments,
-        |_| |read, _, _| (0, read as u32),
+        |counts| {
+            move |read, from, _| {
+                let partition = if read < counts.paired { 0 } else { from };
+                (partition as u32, read as u32)
+            }
+        },
     )?;
 
     let mut cleared = header.clone();
     cleared.sequences.clear();
     let counts = filtered.counts;
-    let mut reads = filtered.reads.map(pathseq_spooled);
+    let mut reads = filtered.reads;
     if counts.paired > 0 {
         cleared.set_sort_order("queryname");
         let output = argument(parser, "paired-output").ok_or_else(null_spark_tool_output)?;
-        let paired = reads.by_ref().take(counts.paired);
+        let paired = reads.by_ref().take(counts.paired).map(pathseq_spooled);
         write_spark_sorted(parser, &cleared, paired, &output, None)?;
     }
     if counts.unpaired > 0 {
         cleared.set_sort_order("unsorted");
         let output = argument(parser, "unpaired-output").ok_or_else(null_spark_tool_output)?;
-        write_spark_sorted(parser, &cleared, reads, &output, None)?;
+        refuse_spark_cram_3_0(parser, &output)?;
+        let (cleared, sort_order) = disq_header(&cleared);
+        // Nothing sorts them: each partition writes its own.
+        let parts = reads.map(|read| {
+            let partition = read.as_ref().map_or(0, |read| read.place.0 as usize);
+            Ok((partition, Some(pathseq_spooled(read)?.into())))
+        });
+        let parts = std::iter::once(Ok((0, None)))
+            .chain(parts)
+            .chain(std::iter::once(Ok((arguments.partitions - 1, None))));
+        write_spark_partitions(parser, &cleared, sort_order.as_deref(), parts, &output)?;
     }
     Ok(None)
 }
@@ -6520,17 +6537,30 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
                 "No valid reads found in input file.",
             ));
         }
-        let text = inserts.as_ref().map_err(|message| {
-            let task = stage + 1;
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage {task}.0 (TID {task})");
-            Thrown::non_user("org.apache.spark.SparkException", message.clone())
-        })?;
+        let refused = |error: &_| insert_size_refusal(error, stage + 1);
+        let text = inserts.as_ref().map_err(refused)?;
         if let Some(text) = text {
             write_multiple_metrics(&format!("{base}.insertSizeMetrics.txt"), text)?;
         }
         stage += 2;
     }
     Ok(None)
+}
+
+/// What the collector ends with, its tasks being those of stage `task`.
+fn insert_size_refusal(error: &gatk_tools::spark_metrics::InsertSizeError, task: i32) -> Thrown {
+    use gatk_tools::spark_metrics::InsertSizeError;
+    match error {
+        InsertSizeError::Read(message) => {
+            eprintln!("ERROR Executor - Exception in task 0.0 in stage {task}.0 (TID {task})");
+            Thrown::non_user("org.apache.spark.SparkException", message.clone())
+        }
+        InsertSizeError::EmptyCategory => Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"java.util.Map$Entry.getValue()\" because the return value of \
+             \"java.util.NavigableMap.lastEntry()\" is null",
+        ),
+    }
 }
 
 fn write_multiple_metrics(output: &str, text: &str) -> Result<(), Thrown> {
@@ -6578,11 +6608,8 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
             "No valid reads found in input file.",
         ));
     }
-    let text = folded.map_err(|message| {
-        // `isEmpty` is stage 0, and `mapPartitions` the stage after it.
-        eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
-        Thrown::non_user("org.apache.spark.SparkException", message)
-    })?;
+    // `isEmpty` is stage 0, and `mapPartitions` the stage after it.
+    let text = folded.map_err(|error| insert_size_refusal(&error, 1))?;
     if let Some(text) = text {
         save_spark_metrics(parser, &text)?;
         // `writeHistogramPDF`: `new File(histogramPlotFile)`, then the script on the metrics.

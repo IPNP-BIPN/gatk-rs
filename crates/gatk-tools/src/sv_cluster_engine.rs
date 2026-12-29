@@ -461,7 +461,7 @@ fn copy_state(genotype: Option<&Genotype>, matched: Option<&Genotype>) -> Result
 
 /// `SVClusterLinkage.hasSampleOverlap`.
 pub fn has_sample_overlap(a: &Member, b: &Member, minimum: f64) -> Result<bool, EngineError> {
-    if minimum <= 0.0 {
+    if minimum <= 0.0 || minimum.is_nan() {
         return Ok(true);
     }
     if a.call.sv_type == SvType::Cnv || b.call.sv_type == SvType::Cnv {

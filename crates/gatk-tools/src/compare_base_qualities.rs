@@ -48,6 +48,8 @@ pub enum CompareError {
     DifferentCounts,
     /// Two reads whose quality arrays are different lengths.
     RaggedQualities(usize, usize),
+    /// A quality, or the bin of one, that is no row of the matrix.
+    OutOfBounds(i8),
     /// `--round-down-quantized` without `--static-quantized-quals`.
     RoundDownAlone,
     /// `--throw-on-diff` and the matrix has an off-diagonal entry, after the report, given here,
@@ -68,6 +70,9 @@ impl CompareError {
             CompareError::RaggedQualities(first, second) => format!(
                 "The length of the quality scores are not the same for read {first},{second}"
             ),
+            CompareError::OutOfBounds(index) => {
+                format!("Index {index} out of bounds for length {DIMENSION}")
+            }
             CompareError::RoundDownAlone => {
                 "Argument round-down-quantized has a bad value: true. This option can only be used \
                  if static-quantized-quals is also used."
@@ -108,9 +113,31 @@ impl CompareMatrix {
         if first.len() != second.len() {
             return Err(CompareError::RaggedQualities(first.len(), second.len()));
         }
+        let within = |quality: &u8| usize::from(*quality) < DIMENSION;
+        // The bins are the caller's to choose, so each is looked at only where one is out of range.
+        if !(first.iter().all(within) && second.iter().all(within))
+            || !self.bin[..DIMENSION].iter().all(within)
+        {
+            self.refuse_out_of_bounds(first, second)?;
+        }
         let lanes: &mut [Counts; 4] = self.lanes.as_mut_slice().try_into().expect("four lanes");
         for (at, (&a, &b)) in first.iter().zip(second).enumerate() {
             lanes[at % 4][a as usize][b as usize] += 1;
+        }
+        Ok(())
+    }
+
+    /// What `mat[first][second]++` then `binnedMat[bin[first]][bin[second]]++` index past, base by
+    /// base.
+    fn refuse_out_of_bounds(&self, first: &[u8], second: &[u8]) -> Result<(), CompareError> {
+        let row = |quality: u8| match usize::from(quality) < DIMENSION {
+            true => Ok(usize::from(quality)),
+            false => Err(CompareError::OutOfBounds(quality as i8)),
+        };
+        for (a, b) in first.iter().zip(second) {
+            let (a, b) = (row(*a)?, row(*b)?);
+            row(self.bin[a])?;
+            row(self.bin[b])?;
         }
         Ok(())
     }

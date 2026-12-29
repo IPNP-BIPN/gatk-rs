@@ -43,17 +43,17 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 
 /// `maxTrackedFragmentLength`, which `CalcMetadataSpark` fixes.
-pub const MAX_TRACKED_FRAGMENT_LENGTH: usize = 10000;
+pub const MAX_TRACKED_FRAGMENT_LENGTH: i32 = 10000;
 
 /// `FindBreakpointEvidenceSparkArgumentCollection`'s defaults: `CalcMetadataSpark` builds one and
 /// sets nothing.
 /// `SVReadFilter`'s arguments and the histogram's size, whose defaults are `CalcMetadataSpark`'s.
 #[derive(Debug, Clone, Copy)]
 pub struct MetadataArguments {
-    pub min_evidence_mapq: u8,
+    pub min_evidence_mapq: i32,
     pub min_evidence_match_length: i64,
     pub allowed_short_fragment_overhang: i32,
-    pub max_tracked_fragment_length: usize,
+    pub max_tracked_fragment_length: i32,
 }
 
 impl Default for MetadataArguments {
@@ -102,6 +102,8 @@ const MIN_COVERAGE: f32 = 10.0;
 pub enum MetadataFailure {
     /// `mateIsUnmapped` on an unpaired read, inside the task.
     Unpaired,
+    /// `new IntHistogram(maxTrackedFragmentLength)` for a library's first read, inside the task.
+    NegativeTrackedLength,
     /// `nReadBases / nReads` with no mapped primary read.
     NoReads,
     Order(HashOrderError),
@@ -275,7 +277,7 @@ fn is_template_length_testable(
     record: &BamRecord,
     arguments: &MetadataArguments,
 ) -> Result<bool, MetadataFailure> {
-    if record.mapping_quality < arguments.min_evidence_mapq
+    if i32::from(record.mapping_quality) < arguments.min_evidence_mapq
         || aligned_bases(record) < arguments.min_evidence_match_length
     {
         return Ok(false);
@@ -520,10 +522,12 @@ impl<'a> MetadataBuilder<'a> {
             });
             let testable = is_template_length_testable(record, arguments)?;
             if !raw.contains_key(&library) {
+                let tracked = usize::try_from(arguments.max_tracked_fragment_length)
+                    .map_err(|_| MetadataFailure::NegativeTrackedLength)?;
                 raw.insert(
                     library.clone(),
                     RawStatistics {
-                        fragment_sizes: vec![0; arguments.max_tracked_fragment_length + 2],
+                        fragment_sizes: vec![0; tracked + 2],
                         observations: 0,
                         reads: 0,
                         bases: 0,

@@ -389,6 +389,19 @@ public class EdgesDump {
             }
         }
 
+        // What each of the caller's own checks refuses, inside the job or before it.
+        for (final String mode : List.of("", " --strict", " -ERC GVCF")) {
+            for (final String bound : List.of("--allele-informative-reads-overlap-margin -1", "--max-alternate-alleles 0",
+                    "--max-genotype-count 0", "--max-mnp-distance -1", "--min-dangling-branch-length -1",
+                    "--num-pruning-samples 0", "--phred-scaled-global-read-mismapping-rate 0",
+                    "--standard-min-confidence-threshold-for-calling -1", "--active-probability-threshold -1",
+                    "--max-prob-propagation-distance -1")) {
+                add("spark-refused" + (mode + " " + bound).replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
+                        + " -I {I}/gaps.bam -L chr1:1001-2100 -O {O}.vcf --create-output-variant-index false"
+                        + " --spark-master local[1]" + mode + " " + bound);
+            }
+        }
+
         // Two intervals that touch, which stay two.
         for (final String mode : List.of("", " --strict", " --shuffle", " --strict --shuffle")) {
             add("spark-touching" + mode.replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta -I {I}/gaps.bam"
@@ -741,16 +754,7 @@ public class EdgesDump {
         Utils.resetRandomGenerator();
         try {
             final Object returned = new Main().instanceMain(line.toArray(new String[0]));
-            // The part files of a folder, without Hadoop's checksums, as files beside it.
-            final Path folder = out.resolve("o");
-            if (Files.isDirectory(folder)) {
-                for (final Path file : Files.list(folder).toList()) {
-                    if (!file.getFileName().toString().startsWith(".")) {
-                        Files.move(file, out.resolve("o-" + file.getFileName()));
-                    }
-                }
-                ReferenceFilesDump.remove(folder);
-            }
+            ReferenceFilesDump.flatten(out);
             answer = "ok " + ReferenceFilesDump.written(out, DIR) + " "
                     + ReferenceQueryDump.escape(String.valueOf(returned).replace(out.toString(), "<out>"));
         } catch (final Throwable e) {

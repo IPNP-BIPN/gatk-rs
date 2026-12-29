@@ -284,6 +284,12 @@ public class GenomicsDBImportDump {
         ws("three-samples", "-V", a, "-V", b, "-V", c, "-L", "chr1", "-L", "chr2");
         ws("batches", "-V", a, "-V", b, "-V", c, "-V", d, "-L", "chr1", "-L", "chr2:1-3000", "--batch-size", "3");
         ws("one-per-batch", "-V", a, "-V", b, "-L", "chr3", "-L", "chr1:1-10", "--batch-size", "1");
+        // One sample is the whole of a batch under one; of several, GATK's importer runs out of columns.
+        for (final String size : new String[] {"-1", "-2"}) {
+            ws("batch-of" + size + "-one-sample", "-V", a, "-L", "chr1", "--batch-size", size);
+            ws("batch-of" + size + "-two-samples", "-V", a, "-V", b, "-L", "chr1", "--batch-size", size);
+            ws("batch-of" + size + "-three-samples", "-V", a, "-V", b, "-V", c, "-L", "chr1", "--batch-size", size, "--consolidate");
+        }
         ws("across-the-begin", "-V", a, "-V", b, "-V", c, "-V", d, "-L", "chr1:150-1500", "--batch-size", "2");
         ws("single-column", "-V", a, "-V", b, "-V", c, "-V", d, "-L", "chr1:151-151", "-L", "chr1:202-205");
         ws("only-a-spanning-block", "-V", d, "-L", "chr1:2000-2100");

@@ -6,6 +6,7 @@
 use super::*;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::pair_hmm_likelihood_engine::PairHmmImplementation;
+use gatk_tools::haplotype_collapsing::{needs_collapsing, HaplotypeCollapsing};
 
 /// A read's unclipped start and end, soft and hard clips both counted.
 fn unclipped_span(read: &BamRecord) -> (i32, i32) {
@@ -223,8 +224,8 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             .and_then(|group| group.attributes.get("SM").map(str::to_string))
             .unwrap_or_else(|| "null".to_string())
     };
-    let cigar_of = |read: &BamRecord| -> Vec<hbvr::CigarElement> {
-        read.cigar
+    let elements_of = |cigar: &htsjdk_bam::cigar::Cigar| -> Vec<hbvr::CigarElement> {
+        cigar
             .elements
             .iter()
             .map(|element| hbvr::CigarElement {
@@ -233,6 +234,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             })
             .collect()
     };
+    let cigar_of = |read: &BamRecord| elements_of(&read.cigar);
     let read_end =
         |read: &BamRecord| read.alignment_start + read.cigar.reference_length() as i32 - 1;
 
@@ -292,47 +294,60 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             };
             let ref_bases = reference.query(&span.contig, span.start, span.end);
 
-            if collapse_hmer_size > 0
-                && gatk_tools::haplotype_collapsing::needs_collapsing(
-                    &ref_bases,
-                    collapse_hmer_size,
-                )
-            {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "--flow-assembly-collapse-hmer-size over a reference with so long a \
-                     homopolymer is not ported for this tool. This message is the port's own and \
-                     not GATK's.",
-                ));
+            // The records as haplotypes, put back to the reference's hmer lengths where it has a
+            // homopolymer that long.
+            let mut processed = Vec::with_capacity(members.len());
+            for member in &members {
+                let mut haplotype = Haplotype::new(&member.read_bases, false)
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
+                haplotype.set_genome_location(span_interval.clone());
+                haplotype.set_cigar(&member.cigar).map_err(|_| {
+                    Thrown::non_user(PORT_FAILURE, "a haplotype and its CIGAR disagree")
+                })?;
+                processed.push(haplotype);
+            }
+            if collapse_hmer_size > 0 && needs_collapsing(&ref_bases, collapse_hmer_size) {
+                let collapsing = HaplotypeCollapsing {
+                    hmer_size_threshold: collapse_hmer_size,
+                    partial_mode: flag(parser, "flow-assembly-collapse-partial-mode"),
+                    full_ref: ref_bases.clone(),
+                    ref_loc: span_interval.clone(),
+                    parameters: haplotype_caller::smith_waterman_arguments(parser).1,
+                };
+                processed = collapsing
+                    .uncollapse_hmers_in_haplotypes(
+                        &processed,
+                        true,
+                        Some(&ref_bases),
+                        &gatk_engine::smith_waterman::SmithWatermanJavaAligner,
+                    )
+                    .map_err(|error| engine_refusal(&error))?;
             }
 
             // The haplotypes, deduplicated by bases as the allele list keeps them.
             let mut distinct: Vec<Haplotype> = Vec::new();
             let mut index_of_member: Vec<usize> = Vec::new();
-            for member in &members {
-                let mut haplotype = Haplotype::new(&member.read_bases, false)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
-                let at = match distinct.iter().position(|known| *known == haplotype) {
-                    Some(at) => at,
-                    None => {
-                        haplotype.set_genome_location(span_interval.clone());
-                        haplotype.set_cigar(&member.cigar).map_err(|_| {
-                            Thrown::non_user(PORT_FAILURE, "a haplotype and its CIGAR disagree")
-                        })?;
-                        distinct.push(haplotype);
-                        distinct.len() - 1
-                    }
-                };
-                index_of_member.push(at);
+            for haplotype in &processed {
+                let known = distinct.iter().position(|known| known == haplotype);
+                index_of_member.push(known.unwrap_or_else(|| {
+                    distinct.push(haplotype.clone());
+                    distinct.len() - 1
+                }));
             }
 
             // simplifiedAssignGenotypeLikelihood.
-            let mut maps = Vec::with_capacity(members.len());
-            for member in &members {
+            if max_mnp_distance < 0 {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    "maxMnpDistance may not be negative.",
+                ));
+            }
+            let mut maps = Vec::with_capacity(processed.len());
+            for haplotype in &processed {
                 maps.push(
                     hbvr::event_map(
-                        &member.read_bases,
-                        &cigar_of(member),
+                        &haplotype.bases(),
+                        &elements_of(haplotype.cigar().expect("a haplotype's CIGAR is set")),
                         &ref_bases,
                         span.start,
                         max_mnp_distance,

@@ -1190,7 +1190,7 @@ pub(crate) fn uncollapse(
     let original: Vec<Haplotype> = (0..likelihoods.number_of_alleles())
         .filter_map(|index| likelihoods.get_allele(index).cloned())
         .collect();
-    let uncollapsed = engine.uncollapse_hmers_in_haplotypes(&original, aligner)?;
+    let uncollapsed = engine.uncollapse_hmers_in_haplotypes(&original, false, None, aligner)?;
     let groups = crate::haplotype_collapsing::identical_by_sequence(&uncollapsed)?;
     let new_to_old: Vec<(Haplotype, Vec<Haplotype>)> = groups
         .iter()
