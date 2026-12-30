@@ -1192,13 +1192,16 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if !filter(&read) || (spark && !is_loaded(&read)) {
             return Ok(None);
         }
-        // `makePostReadFilterTransformer`: DRAGEN's mapping quality swap, after the filters.
-        if transform_mapping_quality && !spark {
-            gatk_engine::dragen_genotypes::transform_mapping_quality(&mut read).map_err(
-                |message| Thrown::non_user("java.lang.IllegalArgumentException", message),
-            )?;
-        }
         Ok(Some(read))
+    };
+    // DRAGEN's mapping quality swap.
+    let transform = |read: &mut htsjdk_bam::record::BamRecord| -> Result<(), Thrown> {
+        if transform_mapping_quality && !spark {
+            gatk_engine::dragen_genotypes::transform_mapping_quality(read).map_err(|message| {
+                Thrown::non_user("java.lang.IllegalArgumentException", message)
+            })?;
+        }
+        Ok(())
     };
     // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
     // it, as does a line of a side file: its class is kept here.
@@ -2083,7 +2086,9 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )
         };
         if !spark || source.has_index() {
-            super::walk_queried(parser, &source, &header, &prepare, &refused, false, call)
+            super::walk_queried(
+                parser, &source, &header, &prepare, &transform, &refused, false, call,
+            )
         } else {
             call(&WalkerReads::held(&unindexed, &header))
         }
@@ -2094,6 +2099,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     drop((random, debug_files));
     // A failure mid-traversal still writes what came before it, and the writer's own refusal of
     // those records, raised as it closes, is what the run reports.
+    let mut in_the_job = false;
     let failure = match called {
         Ok(()) => None,
         // Before the VCF writer exists: the run ends with nothing more written.
@@ -2123,17 +2129,12 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             }
             let read = refused.take();
             // What the reading refused is a task's failure already.
-            let in_the_job = spark && read.is_none() && error.class != PORT_LIMITATION;
-            Some(if spark && error.class == MALFORMED_READ {
+            let malformed = spark && error.class == MALFORMED_READ;
+            in_the_job = spark && read.is_none() && !malformed;
+            Some(if malformed {
                 malformed_in_a_task(strict && !pipeline, &error.message)
             } else {
-                let thrown = super::walk_failure(read, &error.class, error.message);
-                match in_the_job {
-                    true => {
-                        super::spark_runners::write_job(super::spark_runners::task_failed(thrown))
-                    }
-                    false => thrown,
-                }
+                super::walk_failure(read, &error.class, error.message)
             })
         }
     };
@@ -2154,7 +2155,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         if spark {
             let text = write_vcf_strict_or_lenient(false, &debug_header, queue.written())?;
             leave_unclosed(parser, path, &text)?;
-            return finish_on_spark(parser, streamed, failure);
+            return finish_on_spark(parser, streamed, failure, in_the_job);
         }
         let text = write_vcf_strict_or_lenient(false, &debug_header, &queue.records())?;
         super::write_variant_file(
@@ -2173,20 +2174,30 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         )?;
     }
     if spark {
-        return finish_on_spark(parser, streamed, failure);
+        return finish_on_spark(parser, streamed, failure, in_the_job);
     }
     // The writer is closed whether or not the traversal failed, so what came before is written.
     streamed.finish()?;
     failure.map_or(Ok(None), Err)
 }
 
-/// The end of a Spark run: the calls committed unless a task failed.
+/// The end of a Spark run: the calls committed unless a task failed, `in_the_job` that writes them
+/// or before it. The log has only the failure that ends the run.
 fn finish_on_spark(
     parser: &Parser,
     mut streamed: StreamedVcf<'_>,
     failure: Option<Thrown>,
+    in_the_job: bool,
 ) -> Result<Option<String>, Thrown> {
-    streamed.close()?;
+    let ended = |thrown: Thrown, in_the_job: bool| match in_the_job {
+        true if thrown.exception != PORT_LIMITATION => {
+            super::spark_runners::failed_as_written(thrown)
+        }
+        _ => thrown,
+    };
+    // Of what closing meets, the encoder's refusal of a call is the writer's.
+    let encoded = streamed.combiner.is_ok() && streamed.combining.is_none();
+    (streamed.close()).map_err(|refusal| ended(refusal, encoded))?;
     // The engine opens it first, and nothing closes it.
     if let Some(path) = argument(parser, "bam-output") {
         std::fs::write(&path, b"").map_err(|error| {
@@ -2195,7 +2206,7 @@ fn finish_on_spark(
     }
     // A task that fails writes nothing the job commits.
     if let Some(failure) = failure {
-        return Err(failure);
+        return Err(ended(failure, in_the_job));
     }
     streamed.finish().map(|()| None)
 }

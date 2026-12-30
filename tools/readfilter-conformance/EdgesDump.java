@@ -8,7 +8,7 @@
  *   tool <case>\t<its command line, {I} being the folder and {O} the output>
  *   run <case>\t<ok, with the MD5 of what a text output holds, and what the tool returned | class:message>
  *
- * Usage: EdgesDump
+ * Usage: EdgesDump, or one with -Dedges=<a regular expression> for the runs it names
  */
 import htsjdk.samtools.util.BlockCompressedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -89,6 +89,52 @@ public class EdgesDump {
                 add("genotype-" + kind + "past-" + past,
                         "GenotypeGVCFs -R {I}/whole.fasta -V {I}/" + kind + "past-" + past + ".vcf -O {O}.vcf");
             }
+        }
+
+        // A ploidy of nought, which only the choice among too many alternates asks to be more, and a bound of nought.
+        for (final String more : List.of("--sample-ploidy 0", "--sample-ploidy 0 --max-alternate-alleles 1",
+                "--sample-ploidy 0 --max-alternate-alleles 2", "--max-alternate-alleles 0", "--max-alternate-alleles 1",
+                "--standard-min-confidence-threshold-for-calling -1")) {
+            for (final String input : List.of("far-call", "near-blocks")) {
+                add("genotype-few-" + input + "-" + more.replace(' ', '-'), "GenotypeGVCFs -R {I}/whole.fasta -V {I}/" + input
+                        + ".vcf -O {O}.vcf --include-non-variant-sites -L chr1:195-205 -L chr1:229995-230005 -L chr1:349995-350005 " + more);
+            }
+        }
+
+        // The same bound over somatic calls, which cut their alternates by a limit of their own.
+        text("somatic.vcf", GVCF.replace("##contig=<ID=chr1", "##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"f\">\n"
+                + "##FORMAT=<ID=TLOD,Number=A,Type=Float,Description=\"t\">\n##contig=<ID=chr1") + "chr1\t200\t.\t" + one.charAt(199) + "\t"
+                + "CGTA".charAt("ACGT".indexOf(one.charAt(199))) + "," + "GTAC".charAt("ACGT".indexOf(one.charAt(199)))
+                + ",<NON_REF>\t.\t.\tDP=30\tGT:AD:AF:DP:TLOD\t0/1/2:10,10,10,0:0.33,0.33,0.01:30:20.5,30.5,-1.5\n");
+        ReferenceFilesDump.index(DIR.resolve("in/somatic.vcf"));
+        for (final int most : new int[] {-1, 0, 1, 2, 3}) {
+            add("genotype-somatic-" + most, "GenotypeGVCFs -R {I}/whole.fasta -V {I}/somatic.vcf -O {O}.vcf --input-is-somatic"
+                    + " --max-alternate-alleles " + most);
+        }
+
+        // An annotation of so small a spread that it is refused, and that has one of 1 at the next attempt.
+        final List<String> spread = new ArrayList<>();
+        final List<List<String>> sites = List.of(new ArrayList<>(), new ArrayList<>());
+        for (int at = 0; at < VariantRecalibratorDump.VARIANTS; at++) {
+            final String[] fields = VariantRecalibratorDump.variant(at);
+            fields[7] += String.format(";TINY=%.6f", 1 + at * 29 % 17 * 1e-6);
+            spread.add(String.join("\t", fields));
+            if (at % 3 != 0) {
+                fields[7] = ".";
+                sites.get(at % 3 - 1).add(String.join("\t", fields));
+            }
+        }
+        final Map<String, List<String>> scored = Map.of("spread", spread, "trained", sites.get(0), "true", sites.get(1));
+        for (final var file : scored.entrySet()) {
+            text(file.getKey() + ".vcf", VariantRecalibratorDump.vcf(file.getValue()).replace("##INFO=<ID=MQ,",
+                    "##INFO=<ID=TINY,Number=1,Type=Float,Description=\"Small\">\n##INFO=<ID=MQ,"));
+            ReferenceFilesDump.index(DIR.resolve("in/" + file.getKey() + ".vcf"));
+        }
+        for (final int attempts : new int[] {1, 2, 3}) {
+            add("attempts-" + attempts, "VariantRecalibrator -V {I}/spread.vcf --resource:tr,known=false,training=true,truth=false,prior=15.0"
+                    + " {I}/trained.vcf --resource:tv,known=true,training=false,truth=true,prior=12.0 {I}/true.vcf -an QD -an MQ -an TINY"
+                    + " -mode SNP --max-gaussians 2 --minimum-bad-variants 30 --bad-lod-score-cutoff 5.0 -O {O}.vcf"
+                    + " --tranches-file {O}.tranches --max-attempts " + attempts);
         }
 
         // The header's read filters.
@@ -352,13 +398,27 @@ public class EdgesDump {
                     + " --read-validation-stringency SILENT --disable-tool-default-read-filters");
         }
 
+        // Recalibration tables that are none, by what refuses them.
+        text("none.recal", "chr1\t10\t20\n");
+        text("bare.recal", "#:GATKReport.v1.1:0\n");
+        text("cut.recal", "#:GATKReport.v1.1:5\n#:GATKTable:2:17:%s:%s:;\n");
+        text("old.recal", "#:GATKReport.v0.1:1\n");
+        for (final String name : List.of("none", "bare", "cut", "old")) {
+            for (final String tool : List.of("ApplyBQSR", "ApplyBQSRSpark --spark-master local[1]")) {
+                add("recal-" + name + "-" + tool.split(" ")[0], tool + " -I {I}/reads.bam -O {O}.bam --bqsr-recal-file {I}/" + name
+                        + ".recal");
+            }
+        }
+
         // The callers' own bounds.
         for (final String bound : List.of("--base-quality-score-threshold 6", "--base-quality-score-threshold 5",
                 "--sample-ploidy 0", "--sample-ploidy 1", "--indel-size-to-eliminate-in-ref-model 0",
                 "--allele-informative-reads-overlap-margin 0", "--alm-path {O}.alm --alm-interval chr1:nowhere",
                 "--alm-path {O}.alm --alm-interval chr1:300-200", "--alm-path {O}.alm --alm-interval chr1:0-200",
                 "--alm-path {O}.alm --alm-interval chr1:200-", "--alm-path {O}.alm --alm-interval chr1:150+",
-                "--alm-path {O}.alm --alm-interval chr1:1,50-2,00")) {
+                "--alm-path {O}.alm --alm-interval chr1:1,50-2,00",
+                "--alm-path {O}.alm --alm-interval chr1:1", "--alm-path {O}.alm --alm-interval chr1:203-203",
+                "--alm-path {O}.alm --alm-interval chr1:0")) {
             add("caller-" + bound.replace(' ', '_'),
                     "HaplotypeCaller -R {I}/whole.fasta -I {I}/reads.bam -L chr1:150-300 -O {O}.vcf " + bound);
         }
@@ -408,6 +468,227 @@ public class EdgesDump {
                 add("spark-no-flow-order-" + input + mode.replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
                         + " -I {I}/" + input + ".bam -L chr1:1001-2100 -O {O}.vcf --create-output-variant-index false"
                         + " --likelihood-calculation-engine FlowBased --spark-master local[1]" + mode);
+            }
+        }
+
+        // The two of those checks that only the strict mode makes, and not of a shuffle of no read.
+        for (final String mode : List.of(" --strict", " --strict --shuffle")) {
+            for (final String input : List.of("gaps", "unread")) {
+                for (final String bound : List.of("--active-probability-threshold -1", "--active-probability-threshold 0",
+                        "--max-prob-propagation-distance -1", "--max-prob-propagation-distance 0")) {
+                    add("spark-activity-" + input + (mode + " " + bound).replace(' ', '-'), "HaplotypeCallerSpark -R {I}/whole.fasta"
+                            + " -I {I}/" + input + ".bam -L " + (input.equals("gaps") ? "chr1:1001-2100" : "chr2")
+                            + " -O {O}.vcf --create-output-variant-index false --spark-master local[1]" + mode + " " + bound);
+                }
+            }
+        }
+
+        // The haplotypes' BAM with its MD5, and with reads whose ends are clipped for their quality.
+        final StringBuilder dull = new StringBuilder(header.replace("SM:t", "SM:s"));
+        halves("chr1", one, variants, 1001, 2101).lines().forEach(read -> dull.append(read.replaceFirst("I{50}", "##" + "I".repeat(44) + "####"))
+                .append('\n'));
+        sam("dull", dull.toString());
+        for (final String more : List.of("", " --create-output-bam-md5", " --soft-clip-low-quality-ends")) {
+            final String rest = " -R {I}/whole.fasta -I {I}/dull.bam -L chr1:1001-2100 -O {O}.vcf --create-output-variant-index false"
+                    + " --bam-output {O}.bam" + more;
+            add("haplotypes" + more.replace(' ', '-'), "HaplotypeCaller" + rest);
+            add("spark-haplotypes" + more.replace(' ', '-'), "HaplotypeCallerSpark --spark-master local[1]" + rest);
+        }
+
+        // Which regions are called before a read that is refused.
+        for (final String at : List.of("1650 100", "1651 100", "1652 100", "1653 100", "1663 200", "1664 200", "1665 200", "1666 200")) {
+            final int refused = Integer.parseInt(at.substring(0, 4));
+            final StringBuilder taken = new StringBuilder(header.replace("SM:t", "SM:s"));
+            final StringBuilder other = new StringBuilder(one);
+            for (int locus = 1001; locus < 2200; locus++) {
+                if (variants.test(locus)) {
+                    other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                }
+            }
+            for (int start = 1001; start <= refused + 20; start++) {
+                final String read = read("h" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a");
+                taken.append(start == refused ? read.replaceFirst("\t0\t", "\t8\t") : read);
+            }
+            final String name = "refused-at-" + refused;
+            sam(name, taken.toString());
+            for (final String most : List.of("50", "0")) {
+                add(name + "-" + at.substring(5) + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                        + " --create-output-variant-index false --read-validation-stringency STRICT --debug-assembly-region-state"
+                        + " {O}.state --max-reads-per-alignment-start " + most + " --assembly-region-padding " + at.substring(5));
+            }
+        }
+
+        // The same by what is done to a read once the filters have kept it, which looks at no read ahead.
+        for (int refused = 1645; refused <= 1654; refused++) {
+            final StringBuilder other = new StringBuilder(one);
+            for (int locus = 1001; locus < 2200; locus++) {
+                if (variants.test(locus)) {
+                    other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                }
+            }
+            final StringBuilder taken = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start <= refused + 20; start++) {
+                final String read = read("h" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a");
+                taken.append(start == refused ? read.replace("\n", "\tXQ:i:300\n") : read);
+            }
+            final String name = "refused-at-xq-" + refused;
+            sam(name, taken.toString());
+            for (final String most : List.of("50", "0")) {
+                add(name + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                        + " --create-output-variant-index false --debug-assembly-region-state {O}.state"
+                        + " --transform-dragen-mapping-quality --max-reads-per-alignment-start " + most);
+            }
+        }
+
+        // A read that cannot be piled up, and past it one that cannot be read: which of them ends the run.
+        for (final int gap : new int[] {1, 2, 49, 50, 51, 99, 100, 101, 199, 200, 201, 299, 300, 301, 399, 400, 401}) {
+            final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start <= 1420 + gap; start++) {
+                final String read = read("b" + start, "chr1", start, one, "a");
+                both.append(start == 1400 + gap ? read.replaceFirst("\t0\t", "\t8\t") : read);
+                if (start == 1400) {
+                    both.append(read.replace("\t50M\t", "\t2D50M\t"));
+                }
+            }
+            sam("both-" + gap, both.toString());
+            for (final String most : List.of("50", "0")) {
+                add("both-" + gap + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/both-" + gap + ".bam -O {O}.vcf"
+                        + " --create-output-variant-index false --read-validation-stringency STRICT --debug-assembly-region-state"
+                        + " {O}.state --disable-tool-default-read-filters true --max-reads-per-alignment-start " + most);
+            }
+        }
+
+        // The same a few bases apart, with one, two or three reads at each start.
+        for (int copies = 1; copies <= 3; copies++) {
+            for (final boolean ahead : new boolean[] {true, false}) {
+                for (int gap = 1; gap <= 8; gap++) {
+                    final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
+                    for (int start = 1001; start < 1400 + gap; start++) {
+                        final String read = read("n" + start, "chr1", start, one, "a");
+                        final String bad = read.replace("\t50M\t", "\t2D50M\t");
+                        both.append(start == 1400 ? ahead ? bad + read : read + bad : read.repeat(copies));
+                    }
+                    both.append(read("refused", "chr1", 1400 + gap, one, "a").replaceFirst("\t0\t", "\t8\t"));
+                    final String name = "both-near-" + copies + ahead + gap;
+                    sam(name, both.toString());
+                    for (final String most : List.of("50", "0")) {
+                        add(name + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                                + " --create-output-variant-index false --read-validation-stringency STRICT"
+                                + " --disable-tool-default-read-filters true --max-reads-per-alignment-start " + most);
+                    }
+                }
+            }
+        }
+        // The same with a read, or its mate, on a contig beyond the header's: the file is one block, so its index holds.
+        for (final String kind : List.of("read", "mate")) {
+            for (int gap = 3; gap <= 9; gap++) {
+                final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
+                for (int start = 1381; start < 1400 + gap; start++) {
+                    final String read = read("n" + start, "chr1", start, one, "a");
+                    both.append(start == 1400 ? read + read.replace("\t50M\t", "\t2D50M\t") : read);
+                }
+                both.append(read("beyond", "chr1", 1400 + gap, one, "a"));
+                final String name = "both-beyond-" + kind + gap;
+                sam(name, both.toString());
+                final byte[] file = Files.readAllBytes(DIR.resolve("in/" + name + ".bam"));
+                final byte[] bytes = ReferenceFilesDump.inflated(file, file.length);
+                final int at = new String(bytes, StandardCharsets.ISO_8859_1).indexOf("beyond\0");
+                java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(at - (kind.equals("read") ? 32 : 12), 7);
+                Files.write(DIR.resolve("in/" + name + ".bam"), blocks(bytes));
+                for (final String most : List.of("50", "0")) {
+                    add(name + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                            + " --create-output-variant-index false --disable-tool-default-read-filters true"
+                            + " --max-reads-per-alignment-start " + most);
+                }
+            }
+        }
+        // The regions called before a refused read, by the reads at each start and one that a filter takes out.
+        for (final String kind : List.of("2", "3", "filtered")) {
+            for (int refused = 1649; refused <= 1656; refused++) {
+                final StringBuilder other = new StringBuilder(one);
+                for (int locus = 1001; locus < 2200; locus++) {
+                    if (variants.test(locus)) {
+                        other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                    }
+                }
+                final StringBuilder taken = new StringBuilder(header.replace("SM:t", "SM:s"));
+                for (int start = 1001; start < refused; start++) {
+                    final String read = read("h" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a");
+                    taken.append(kind.equals("filtered") ? read : read.repeat(Integer.parseInt(kind)));
+                }
+                if (kind.equals("filtered")) {
+                    taken.append(read("out", "chr1", refused, one, "a").replaceFirst("\t0\t", "\t1024\t"));
+                }
+                taken.append(read("refused", "chr1", refused, one, "a").replaceFirst("\t0\t", "\t8\t"));
+                final String name = "refused-at-" + kind + "-" + refused;
+                sam(name, taken.toString());
+                for (final String most : List.of("50", "1", "0")) {
+                    add(name + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                            + " --create-output-variant-index false --read-validation-stringency STRICT --debug-assembly-region-state"
+                            + " {O}.state --max-reads-per-alignment-start " + most);
+                }
+            }
+        }
+
+        // The same past the last locus asked for, in the padding.
+        for (final String kind : List.of("2", "3")) {
+            for (final int end : new int[] {1560, 1600, 1640, 1645, 1646, 1647, 1648, 1649}) {
+                for (final String most : List.of("50", "0")) {
+                    add("refused-at-" + kind + "-past-" + end + "-" + most, CASES.get("refused-at-" + kind + "-1649-" + most) + " -L chr1:1001-" + end);
+                }
+            }
+        }
+        // Reads that start where a window of 10,000 loci ends, whose first base is all that tells of a variant.
+        for (int start = 10_999; start <= 11_002; start++) {
+            final StringBuilder window = new StringBuilder(header.replace("SM:t", "SM:s"));
+            final StringBuilder other = new StringBuilder(one);
+            other.setCharAt(start - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(start - 1))));
+            for (int at = start - 60; at <= start + 60; at += 4) {
+                window.append(read("w" + at, "chr1", at, one, "a"));
+                if (at == start) {
+                    for (int i = 0; i < 12; i++) {
+                        window.append(read("v" + i, "chr1", at, other.toString(), "a"));
+                    }
+                }
+            }
+            sam("window-" + start, window.toString());
+            final String rest = " -R {I}/whole.fasta -I {I}/window-" + start + ".bam -L chr1:1001-12000 -O {O}.vcf --create-output-variant-index false"
+                    + " --assembly-region-out {O}.igv";
+            for (final String most : List.of("50", "0")) {
+                add("window-" + start + "-" + most, "HaplotypeCaller" + rest + " --debug-assembly-region-state {O}.state --max-reads-per-alignment-start " + most);
+            }
+            for (final String stride : List.of("1", "5", "20")) {
+                add("window-" + start + "-stride-" + stride, "Mutect2" + rest + " --downsampling-stride " + stride);
+            }
+        }
+
+        // Draws of the downsampler where the region before them is just called, or just not.
+        final java.util.Random random = new java.util.Random(20261217L);
+        final StringBuilder drawn = new StringBuilder();
+        for (int at = 0; at < HcDrawOrderDump.LENGTH; at++) {
+            drawn.append("ACGT".charAt(random.nextInt(4)));
+        }
+        text("drawn.fasta", ReferenceFilesDump.wrapped("chr1", drawn.toString()));
+        text("drawn.fasta.fai", "chr1\t4000\t6\t60\t61\n");
+        text("drawn.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4000\n");
+        for (int at = 1277; at <= 1280; at++) {
+            final List<String[]> rows = new ArrayList<>();
+            for (int start = 1, count = 0; start <= 3901; start += 2, count++) {
+                if (!HcDrawOrderDump.thinned(start) && (start < at - 88 || start >= at || start == (at - 41 | 1))) {
+                    rows.add(HcDrawOrderDump.row(start, "r" + count, count % 2 == 0 ? 0 : 16,
+                            HcDrawOrderDump.read(drawn.toString(), start, -1), count));
+                }
+            }
+            for (int i = 0; i < 60; i++) {
+                rows.add(HcDrawOrderDump.row(at, "s" + i, 0, HcDrawOrderDump.read(drawn.toString(), at, i % 2 == 0 ? at + 50 : -1), i));
+            }
+            rows.sort(java.util.Comparator.comparingInt(row -> Integer.parseInt(row[0])));
+            sam("drawn-" + at, "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:4000\n@RG\tID:rg1\tSM:s1\n"
+                    + rows.stream().map(row -> row[1] + "\n").collect(java.util.stream.Collectors.joining()));
+            add("drawn-" + at, "HaplotypeCaller -R {I}/drawn.fasta -I {I}/drawn-" + at + ".bam -O {O}.vcf"
+                    + " --create-output-variant-index false");
+            for (final int end : new int[] {1150, 1200, 1230, 1240, 1250, 1260, 1270}) {
+                add("drawn-" + at + "-after-" + end, CASES.get("drawn-" + at) + " -L chr1:1-" + end + " -L chr1:1300-1900");
             }
         }
 
@@ -684,12 +965,18 @@ public class EdgesDump {
             add("segments-" + fraction, "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/segments.vcf"
                     + " --pedigree {I}/calls.ped -O {O}.vcf --defragmentation-padding-fraction " + fraction);
         }
+        for (final String fraction : List.of("-1", "0", "0.5", "1", "1.1", "NaN")) {
+            add("segments-overlap-" + fraction, "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/segments.vcf"
+                    + " --pedigree {I}/calls.ped -O {O}.vcf --min-sample-set-fraction-overlap " + fraction);
+        }
         // A record it refuses, first, in the middle and last: the walker names the one after it.
         final String middle = "chr1\t2101\t.\t" + one.charAt(2100) + "\t<DEL>\t.\t.\tEND=3000\tGT:CN:QS\t0/0/1:1:100\n";
         final String[] records = segments.substring(calls.length()).split("(?<=\n)");
-        for (final var order : Map.of("first", List.of(middle, records[2], records[3]),
-                "middle", List.of(records[0], middle, records[2], records[3]),
-                "last", List.of(records[0], middle), "alone", List.of(middle)).entrySet()) {
+        // A list: `Map.of` has another order in each JVM, and the cases are compared in theirs.
+        for (final var order : List.of(Map.entry("middle", List.of(records[0], middle, records[2], records[3])),
+                Map.entry("last", List.of(records[0], middle)),
+                Map.entry("first", List.of(middle, records[2], records[3])),
+                Map.entry("alone", List.of(middle)))) {
             text("refused-" + order.getKey() + ".vcf", calls + String.join("", order.getValue()));
             ReferenceFilesDump.index(DIR.resolve("in/refused-" + order.getKey() + ".vcf"));
             add("segments-refused-" + order.getKey(), "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/refused-"
@@ -739,12 +1026,277 @@ public class EdgesDump {
             add("splice-" + kind[0], "SplitNCigarReads -R {I}/whole.fasta -I {I}/splice-" + kind[0] + ".bam -O {O}.bam");
         }
 
+        // Fewer than ten partitions, of which Spark gives one to the lighter of two groups it draws.
+        for (final int size : new int[] {7000, 8000, 12_000, 15_000}) {
+            for (int reducers = 2; reducers <= 6; reducers++) {
+                add("spark-pileup-few-" + size + "-" + reducers, "PileupSpark -R {I}/whole.fasta -I {I}/parts.bam -O {O}"
+                        + " --spark-master local[1] --bam-partition-size " + size + " --num-reducers " + reducers);
+            }
+        }
+
+        // Pairs on both sides of reads that have none, over several partitions, and the parts of reads with none.
+        final String many = bases(80_000, 11);
+        final StringBuilder mixed = new StringBuilder(header.replace("SO:coordinate", "SO:unsorted"));
+        for (int at = 0; at < 800; at++) {
+            final boolean alone = at >= 200 && at < 600;
+            mixed.append(String.format("%s%03d\t%d\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\tRG:Z:a%n", alone ? "u" : "p", alone ? at : at / 2,
+                    alone ? 4 : at % 2 == 0 ? 77 : 141, many.substring(at * 100, at * 100 + 100), "I".repeat(100)));
+        }
+        sam("mixed", mixed.toString());
+        for (final int pieces : new int[] {1, 2, 4, 7}) {
+            add("mixed-" + pieces, "PathSeqFilterSpark -R {I}/whole.fasta -I {I}/mixed.bam --paired-output {O}.p.bam"
+                    + " --unpaired-output {O}.u.bam --spark-master local[1] --bam-partition-size "
+                    + (Files.size(DIR.resolve("in/mixed.bam")) / pieces + 1));
+            add("loose-sharded-" + pieces, "PathSeqFilterSpark -R {I}/whole.fasta -I {I}/loose.bam --paired-output {O}.p.bam"
+                    + " --unpaired-output {O} --sharded-output true --spark-master local[1] --bam-partition-size "
+                    + (Files.size(DIR.resolve("in/loose.bam")) / pieces + 1));
+        }
+        // So few that the first of several partitions has none of the reads alone.
+        for (final String name : List.of("a", "b", "c", "d", "e")) {
+            final StringBuilder few = new StringBuilder(header.replace("SO:coordinate", "SO:unsorted"));
+            for (int at = 0; at < 6; at++) {
+                few.append(String.format("%s%d\t%d\t*\t0\t0\t*\t*\t0\t0\t%s\t%s\tRG:Z:a%n", name, at < 4 ? at / 2 : at,
+                        at >= 4 ? 4 : at % 2 == 0 ? 77 : 141, many.substring(at * 100, at * 100 + 100), "I".repeat(100)));
+            }
+            sam("few-" + name, few.toString());
+            add("few-" + name, "PathSeqFilterSpark -R {I}/whole.fasta -I {I}/few-" + name + ".bam --paired-output {O}.p.bam"
+                    + " --unpaired-output {O}.u.bam --sharded-output true --spark-master local[1] --bam-partition-size "
+                    + (Files.size(DIR.resolve("in/few-" + name + ".bam")) / 4 + 1));
+        }
+        // A text read in several splits and written as one.
+        add("loose-text", "PrintReadsSpark -I {I}/loose.sam -O {O}.sam --spark-master local[1] --bam-partition-size "
+                + (Files.size(DIR.resolve("in/loose.sam")) / 4 + 1));
+
+        // Reads that share a name, a place and their flags, in another order than that of their hits.
+        final StringBuilder hits = new StringBuilder(header);
+        for (final int hit : new int[] {3, 1, 2}) {
+            hits.append(read("h", "chr1", 101, one, "a").replace("h\t0", "h\t256").replace("RG:Z:a", "RG:Z:a\tHI:i:" + hit));
+        }
+        hits.append(read("h", "chr1", 501, one, "a"));
+        sam("hits", hits.toString());
+        add("hits", "MarkDuplicatesSpark -I {I}/hits.bam -O {O}.bam --spark-master local[1]");
+
+        // Pairs whose first ends are at one place, by the place of their second.
+        for (final int[] mates : new int[][] {{301, 401}, {401, 301}, {301, 301}}) {
+            final StringBuilder tied = new StringBuilder(header.replace("SO:coordinate", "SO:duplicate"));
+            for (int at = 0; at < 2; at++) {
+                tied.append(read("p" + at, "chr1", 101, one, "a").replace("\t0\tchr1", "\t99\tchr1")
+                        .replace("\t*\t0\t0\t", "\t=\t" + mates[at] + "\t" + (mates[at] - 51) + "\t").replace("RG:Z:a", "MC:Z:50M\tRG:Z:a"));
+            }
+            final String name = "duplicate-order-" + mates[0] + "-" + mates[1];
+            text(name + ".sam", tied.toString());
+            add(name, "PrintReads -I {I}/" + name + ".sam -O {O}.bam --create-output-bam-index false");
+        }
+
+        // Qualities past 93, which only the bytes of a BAM can hold, on either side of a comparison.
+        for (final int quality : new int[] {40, 94, 200}) {
+            try (final var in = htsjdk.samtools.SamReaderFactory.makeDefault().open(DIR.resolve("in/reads.bam"));
+                 final var out = new htsjdk.samtools.SAMFileWriterFactory()
+                         .makeBAMWriter(in.getFileHeader(), true, DIR.resolve("in/quality-" + quality + ".bam"))) {
+                in.forEach(read -> {
+                    final byte[] qualities = read.getBaseQualities().clone();
+                    qualities[7] = (byte) quality;
+                    read.setBaseQualities(qualities);
+                    out.addAlignment(read);
+                });
+            }
+        }
+        for (final String pair : List.of("40 94", "94 40", "94 94", "40 200", "200 40")) {
+            add("qualities-" + pair.replace(' ', '-'), "CompareBaseQualities {I}/quality-" + pair.replace(" ", ".bam {I}/quality-")
+                    + ".bam -O {O}.txt");
+        }
+
+        // Runs of one base called one too long, by qualities worse than those of their `t0` tag.
+        final StringBuilder flows = new StringBuilder(header.replace("PL:ILLUMINA", "PL:ULTIMA\tFO:TGCATGCATGCA"));
+        for (int at = 0; at < 15; at++) {
+            final int start = 1001 + at * 3;
+            final StringBuilder called = new StringBuilder(one.substring(start - 1, start + 99));
+            called.setCharAt(1050 - start, "CGTA".charAt("ACGT".indexOf(one.charAt(1049))));
+            flows.append(String.format("f%02d\t0\tchr1\t%d\t60\t100M\t*\t0\t0\t%s\t%s\tRG:Z:a\ttp:B:c%s\tt0:Z:%s%n", at, start, called,
+                    "+5".repeat(50), ",-1,0".repeat(50), "5?".repeat(50)));
+        }
+        sam("flows", flows.toString());
+        // Reads over a base that they have not, whose quality in the reference model is the one no table has.
+        final StringBuilder gapped = new StringBuilder(header.replace("PL:ILLUMINA", "PL:ULTIMA\tFO:TGCATGCATGCA"));
+        for (int start = 1001; start < 1041; start += 2) {
+            gapped.append(String.format("g%d\t0\tchr1\t%d\t60\t%dM1D%dM\t*\t0\t0\t%s\t%s\tRG:Z:a\ttp:B:c%s%n", start, start, 1060 - start,
+                    start - 960, one.substring(start - 1, 1059) + one.substring(1060, start + 100), "I".repeat(100), ",0".repeat(100)));
+        }
+        sam("gapped", gapped.toString());
+        for (final int lowest : new int[] {0, 1, 10}) {
+            for (final String engine : List.of("PairHMM", "FlowBased")) {
+                add("deletion-quality-" + lowest + "-" + engine, "HaplotypeCaller -R {I}/whole.fasta -I {I}/gapped.bam -L chr1:1001-1160"
+                        + " -O {O}.vcf --reference-model-deletion-quality -1 --min-base-quality-score " + lowest
+                        + " --likelihood-calculation-engine " + engine);
+            }
+        }
+        // No flow order, of a sample with reads and of one ahead of it without.
+        for (final String input : List.of("gaps", "unread")) {
+            for (final String engine : List.of("FlowBased", "FlowBasedHMM")) {
+                add("no-flow-order-" + input + "-" + engine, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + input
+                        + ".bam -L chr1:1001-2100 -O {O}.vcf --likelihood-calculation-engine " + engine);
+            }
+        }
+
+        // Haplotypes over two long runs of one base, the first of them where the span starts or just after.
+        final StringBuilder runs = new StringBuilder(one.substring(0, 600));
+        runs.replace(199, 207, "CAAAAAAA").replace(207, 208, "G").replace(229, 237, "TCCCCCCA");
+        final String changed = runs.substring(0, 249) + "CGTA".charAt("ACGT".indexOf(runs.charAt(249))) + runs.substring(250);
+        text("runs.fasta", ReferenceFilesDump.wrapped("chr1", runs.toString()));
+        text("runs.fasta.fai", "chr1\t600\t6\t60\t61\n");
+        text("runs.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:600\n");
+        final String over = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n@RG\tID:a\tSM:s\tLB:one\tPL:ILLUMINA\n";
+        final StringBuilder covering = new StringBuilder(over);
+        for (int start = 205; start < 248; start += 3) {
+            covering.append(read("c" + start, "chr1", start, start % 2 == 0 ? runs.toString() : changed, "a"));
+        }
+        sam("runs", covering.toString());
+        text("runs-calls.vcf", GVCF.replace("length=" + LONG, "length=600").replace("##contig=<ID=chr2,length=500>\n", "") + "chr1\t250\t.\t" + runs.charAt(249) + "\t" + changed.charAt(249) + "\t100\tPASS\t.\tGT\t0/1\n");
+        ReferenceFilesDump.index(DIR.resolve("in/runs-calls.vcf"));
+        // A base less of the second run, by how long a run is collapsed.
+        final StringBuilder fewer = new StringBuilder(over);
+        for (int start = 182; start < 230; start++) {
+            fewer.append("f" + start + "\t0\tchr1\t" + start + "\t60\t" + (231 - start) + "M1D" + (start - 181) + "M\t*\t0\t0\t"
+                    + runs.substring(start - 1, 230) + runs.substring(231, start + 50) + "\t" + "I".repeat(50) + "\tRG:Z:a\n");
+        }
+        sam("runs-fewer", fewer.toString());
+        for (final String tool : List.of("HaplotypeCaller", "Mutect2")) {
+            for (final String size : List.of("0", "4", "5", "6", "7", "12", "4 --flow-assembly-collapse-partial-mode")) {
+                add("runs-fewer-" + tool + "-" + size.replace(' ', '-'), tool + " -R {I}/runs.fasta -I {I}/runs-fewer.bam -O {O}.vcf"
+                        + " --create-output-variant-index false --flow-assembly-collapse-hmer-size " + size);
+            }
+        }
+        // Reads at both ends of a contig, whose loci have no base on one side.
+        final StringBuilder ends = new StringBuilder(over);
+        for (int at = 0; at < 6; at++) {
+            ends.append(read("e" + at, "chr1", 1, at % 2 == 0 ? runs.toString() : changed, "a"));
+        }
+        for (int at = 0; at < 6; at++) {
+            ends.append(read("z" + at, "chr1", 551, at % 2 == 0 ? runs.toString() : changed, "a"));
+        }
+        sam("runs-ends", ends.toString());
+        add("runs-ends", "Mutect2 -R {I}/runs.fasta -I {I}/runs-ends.bam -O {O}.vcf --create-output-variant-index false --f1r2-tar-gz {O}.tar.gz");
+        add("runs-ends-pileup", CASES.get("runs-ends") + " --pileup-detection");
+        for (final String size : List.of("0", "5", "7", "12")) {
+            add("runs-fewer-bamout-" + size, CASES.get("runs-fewer-Mutect2-" + size) + " --bam-output {O}.bam");
+        }
+        for (final String fraction : List.of("0", "0.1", "0.5")) {
+            add("somatic-blocks-" + fraction, "Mutect2 -R {I}/runs.fasta -I {I}/runs.bam -O {O}.vcf --create-output-variant-index false"
+                    + " -ERC GVCF --minimum-allele-fraction " + fraction);
+        }
+        // Reads with another base that also differ elsewhere, by what a tag tells of it.
+        for (final String tag : List.of("", "NM:i:0", "NM:i:30", "MZ:i:200", "MZ:i:0")) {
+            final StringBuilder differing = new StringBuilder(over);
+            for (int start = 205; start < 248; start += 3) {
+                final StringBuilder bases = new StringBuilder(start % 2 == 0 ? runs.toString() : changed);
+                for (int at = start; start % 2 == 1 && at < start + 50; at += 9 + start % 4) {
+                    bases.setCharAt(at, "CGTA".charAt("ACGT".indexOf(bases.charAt(at))));
+                }
+                differing.append(read("d" + start, "chr1", start, bases.toString(), "a").replace("\n", (tag.isEmpty() ? "" : "\t" + tag) + "\n"));
+            }
+            final String name = "differing" + tag.replace(':', '-');
+            sam(name, differing.toString());
+            for (final String tool : List.of("HaplotypeCaller", "Mutect2")) {
+                add(name + "-" + tool, tool + " -R {I}/runs.fasta -I {I}/" + name + ".bam -O {O}.vcf --create-output-variant-index false"
+                        + " --pileup-detection --bam-output {O}.bam");
+            }
+        }
+        // Clips that are the other strand of the reference at the far end of the fragment.
+        final StringBuilder looped = new StringBuilder(over);
+        final String ahead = reversed(runs.substring(389, 439));
+        final String behind = reversed(runs.substring(299, 349));
+        for (int at = 0; at < 12; at++) {
+            looped.append("p" + at + "\t99\tchr1\t300\t60\t50S50M\t=\t" + 395 + "\t145\t" + ahead + runs.substring(299, 349)
+                    + "\t" + "I".repeat(100) + "\tRG:Z:a\n");
+        }
+        for (int at = 0; at < 12; at++) {
+            looped.append("p" + at + "\t147\tchr1\t395\t60\t50M50S\t=\t300\t-145\t" + runs.substring(394, 444) + behind
+                    + "\t" + "I".repeat(100) + "\tRG:Z:a\n");
+        }
+        sam("looped", looped.toString());
+        for (final String more : List.of("", " --ignore-itr-artifacts")) {
+            add("looped" + more.replace(' ', '-'), "Mutect2 -R {I}/runs.fasta -I {I}/looped.bam -O {O}.vcf --create-output-variant-index false"
+                    + " --bam-output {O}.bam -ERC BP_RESOLUTION" + more);
+        }
+        // Shards of no record, which end where the count of shards does.
+        new Main().instanceMain(new String[] {"PrintReads", "-R", DIR.resolve("in/runs.fasta").toString(), "-I",
+                DIR.resolve("in/runs.bam").toString(), "-O", DIR.resolve("in/runs.cram").toString()});
+        for (final String count : List.of("-2", "-1", "1")) {
+            add("empty-shards-" + count, "SplitCRAM -I {I}/runs.cram -O {O}-%04d.cram --shard-records 0 --shard-max-output-count " + count);
+        }
+
+        // What a resource holds of a site.
+        final String[] site = call("chr1", one, 230_000).split("\t");
+        final String other = call("chr1", one, 264_000).split("\t")[4];
+        text("known.vcf", GVCF.replace("##contig=<ID=chr1", "##FILTER=<ID=low,Description=\"l\">\n##FILTER=<ID=far,Description=\"f\">\n##contig=<ID=chr1")
+                + String.join("\t", "chr1", "230000", "rs9", site[3], site[4], "50", "low;far", "DP=7", "GT", "0/1") + "\n"
+                + String.join("\t", "chr1", "264000", ".", call("chr1", one, 264_000).split("\t")[3], other, "50", "PASS", "DP=9", "GT", "0/1") + "\n");
+        ReferenceFilesDump.index(DIR.resolve("in/known.vcf"));
+        for (final String more : List.of("", " --resource-allele-concordance")) {
+            add("expressions" + more.replace(' ', '-'), "VariantAnnotator -R {I}/whole.fasta -V {I}/near-calls.vcf --resource:known {I}/known.vcf"
+                    + " -E known.ID -E known.ALT -E known.FILTER -E known.DP -E known.AF -O {O}.vcf --create-output-variant-index false" + more);
+        }
+
+        // A progress of every zeroth record.
+        gvcf("later-calls", call("chr1", one, 300_000));
+        gvcf("spread-calls", near + call("chr1", one, 350_000));
+        text("their-calls.vcf", Files.readString(DIR.resolve("in/later-calls.vcf")).replace("FORMAT\ts\n", "FORMAT\tt\n"));
+        for (final String shards : List.of("near later", "later near", "spread later", "near their")) {
+            final String[] names = shards.split(" ");
+            add("gather-zeroth-" + String.join("-", names), "GatherVcfsCloud -I {I}/" + names[0] + "-calls.vcf -I {I}/" + names[1]
+                    + "-calls.vcf -O {O}.vcf --progress-logger-frequency 0");
+        }
+
+        // Two files, or two records of one, that tell of another reference base at a place.
+        final String as = one.charAt(499) == 'A' ? "C" : "A";
+        final String hom = "chr1\t500\t.\t%1$s\t%1$sT,<NON_REF>\t.\t.\tDP=30\tGT:DP:GQ:PL\t0/1:30:60:60,0,60,90,90,90\n";
+        gvcf("base-one", hom.formatted(one.charAt(499)));
+        text("base-two.vcf", (GVCF + hom.formatted(as)).replace("FORMAT\ts\n", "FORMAT\tt\n"));
+        ReferenceFilesDump.index(DIR.resolve("in/base-two.vcf"));
+        gvcf("base-both", hom.formatted(one.charAt(499)) + hom.formatted(as));
+        add("bases-combined", "CombineGVCFs -R {I}/whole.fasta -V {I}/base-one.vcf -V {I}/base-two.vcf -O {O}.vcf");
+        for (final String tool : List.of("CombineGVCFs", "GenotypeGVCFs", "ReblockGVCF")) {
+            add("bases-both-" + tool, tool + " -R {I}/whole.fasta -V {I}/base-both.vcf -O {O}.vcf");
+            add("no-non-ref-" + tool, tool + " -R {I}/whole.fasta -V {I}/known.vcf -O {O}.vcf");
+        }
+        for (final int start : new int[] {190, 200, 201}) {
+            final StringBuilder haplotypes = new StringBuilder(over);
+            for (final String bases : List.of(runs.toString(), changed)) {
+                haplotypes.append("HC_").append(haplotypes.length()).append("\t0\tchr1\t").append(start).append("\t60\t100M\t*\t0\t0\t")
+                        .append(bases, start - 1, start + 99).append('\t').append("I".repeat(100)).append("\tRG:Z:a\n");
+            }
+            sam("runs-" + start, haplotypes.toString());
+            for (final String mode : List.of("0", "3", "4", "5", "6", "4 --flow-assembly-collapse-partial-mode")) {
+                add("recaller-" + start + "-" + mode.replace(' ', '-'), "HaplotypeBasedVariantRecaller -R {I}/runs.fasta -I {I}/runs.bam"
+                        + " --alleles-file-vcf {I}/runs-calls.vcf --haplotypes-file-bam {I}/runs-" + start + ".bam --matrix-file-csv {O}.csv"
+                        + " --flow-assembly-collapse-hmer-size " + mode);
+            }
+        }
+        for (final String more : List.of("", " --flow-use-t0-tag", " --flow-fill-empty-bins-value 0.0001",
+                " --flow-use-t0-tag --flow-fill-empty-bins-value 0.0001")) {
+            add("flows" + more.replace(' ', '-'), "FlowFeatureMapper -R {I}/whole.fasta -I {I}/flows.bam -O {O}.vcf"
+                    + " --create-output-variant-index false" + more);
+        }
+
+        // A read, or its mate, on a contig that the header has not.
+        for (final String kind : List.of("read", "mate")) {
+            final String stray = read("s", kind.equals("read") ? "chr9" : "chr1", 101, one, "a");
+            text("stray-" + kind + ".sam", header.replace("SO:coordinate", "SO:unsorted")
+                    + (kind.equals("read") ? stray : stray.replace("\t0\tchr1", "\t1\tchr1").replace("\t*\t0\t0\t", "\tchr9\t301\t0\t")));
+            for (final String tool : List.of("PrintReadsSpark", "PrintReadsSpark --read-filter GoodCigarReadFilter", "RevertSamSpark",
+                    "MarkDuplicatesSpark", "SortSamSpark")) {
+                add("stray-" + kind + "-" + tool.replace(' ', '_'), tool + " -I {I}/stray-" + kind + ".sam -O {O}.bam --spark-master local[1]");
+            }
+        }
+
         for (final var file : Files.list(DIR.resolve("in")).sorted().toList()) {
             System.out.println("file " + file.getFileName() + "=" + Base64.getEncoder().encodeToString(Files.readAllBytes(file)));
         }
         CASES.forEach((name, line) -> System.out.println("tool " + name + "\t" + line));
         for (final String name : CASES.keySet()) {
-            run(name);
+            if (name.matches(System.getProperty("edges", ".*"))) {
+                run(name);
+            }
         }
     }
 
@@ -771,7 +1323,7 @@ public class EdgesDump {
                     // What a failed task threw, without the host it ran on or the stack under it.
                     + ReferenceQueryDump.escape(String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>")
                             .replaceAll("(?s)\\([0-9a-f]+ (executor driver\\): [^\\n]*).*", "(host $1"));
-            if (name.startsWith("caller-")) {
+            if (name.matches("(caller|refused-at|both)-.*")) {
                 System.out.println("left " + name + "\t" + ReferenceFilesDump.written(out, DIR));
             }
         }
@@ -914,6 +1466,10 @@ public class EdgesDump {
         return header.toByteArray();
     }
 
+    static String reversed(final String bases) {
+        return htsjdk.samtools.util.SequenceUtil.reverseComplement(bases);
+    }
+
     static byte[] joined(final byte[] one, final byte[] two) {
         final byte[] both = java.util.Arrays.copyOf(one, one.length + two.length);
         System.arraycopy(two, 0, both, one.length, two.length);
@@ -921,9 +1477,13 @@ public class EdgesDump {
     }
 
     static byte[] blocks(final String text) throws Exception {
+        return blocks(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static byte[] blocks(final byte[] text) throws Exception {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (final BlockCompressedOutputStream out = new BlockCompressedOutputStream(bytes, (Path) null)) {
-            out.write(text.getBytes(StandardCharsets.UTF_8));
+            out.write(text);
         }
         return bytes.toByteArray();
     }

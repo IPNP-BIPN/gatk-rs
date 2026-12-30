@@ -119,6 +119,11 @@ public class RampsEndToEndDump {
         run(dir, "post-filter-on-wide", bam, fasta, false, List.of(
                 "--on-ramp-type", "POST_FILTER_ON", "--on-ramp-file", preFilter,
                 "-L", "chr1:1000-1500"));
+        // The region the ramp holds, where the paddings asked for would trim another.
+        run(dir, "post-filter-on-padding", bam, fasta, false, List.of(
+                "--on-ramp-type", "POST_FILTER_ON", "--on-ramp-file", preFilter,
+                "-L", "chr1:1150-1350", "--padding-around-snps", "2", "--padding-around-indels", "3",
+                "--padding-around-strs", "4"));
         run(dir, "no-on-ramp-file", bam, fasta, false, List.of(
                 "--on-ramp-type", "POST_FILTER_ON"));
         run(dir, "on-after-off", bam, fasta, false, List.of(

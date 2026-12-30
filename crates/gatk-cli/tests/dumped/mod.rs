@@ -23,12 +23,22 @@ pub fn unescaped(text: &str) -> String {
 /// What the dump digests of the text outputs: their lines but for the headers'.
 pub fn written(out: &Path, root: &str) -> String {
     // The part files of a folder are files beside it.
-    let folder = out.join("o");
-    if folder.is_dir() {
-        for part in std::fs::read_dir(&folder).expect("a folder") {
-            let part = part.expect("a part");
-            let name = part.file_name().into_string().expect("a name");
-            std::fs::rename(part.path(), out.join(format!("o-{name}"))).expect("a move");
+    let listed = |folder: &Path| -> Vec<_> {
+        let entries = std::fs::read_dir(folder).expect("a folder");
+        entries
+            .map(|entry| entry.expect("an entry").path())
+            .collect()
+    };
+    let name = |path: &Path| {
+        path.file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned()
+    };
+    for folder in listed(out).into_iter().filter(|path| path.is_dir()) {
+        for part in listed(&folder) {
+            let beside = format!("{}-{}", name(&folder), name(&part));
+            std::fs::rename(&part, out.join(beside)).expect("a move");
         }
         std::fs::remove_dir(&folder).expect("an empty folder");
     }
@@ -195,7 +205,10 @@ pub fn differs(
         return Some(format!("{label}: {exit} for no end\n  port {stderr}"));
     }
     let (class, message) = expected.split_once(':').expect("a class");
-    let message = unescaped(message).replace("<dir>", root);
+    // Each run here has a folder of its own, for the one all the dump's share.
+    let message = unescaped(message)
+        .replace("<dir>/out/", &format!("{}/", out.display()))
+        .replace("<dir>", root);
     let status = match class {
         _ if class.starts_with("org.broadinstitute.barclay.argparser.CommandLine") => 1,
         _ if class.contains("UserException") => 2,
@@ -223,6 +236,15 @@ pub fn differs(
     // The job that writes ends with no word of its cause, which only the log has.
     let last = |start| stderr.lines().rfind(|line: &&str| line.contains(start));
     let aborted = last("SparkException: ").is_some_and(|line| line.ends_with("Job aborted."));
+    // The callers fail as the writer pulls their calls: it logs what was thrown, then the executor
+    // does. GATK's own log has that order in each of these runs.
+    let of_a_caller = ["HaplotypeCallerSpark", "ReadsPipelineSpark"].contains(&&*arguments[0]);
+    let error = |line: &&str| line.contains("Exception") || line.starts_with("ERROR");
+    let late = stderr
+        .lines()
+        .find(error)
+        .is_some_and(|line| line.starts_with("ERROR"));
+    let logged = logged && !(of_a_caller && message == "Job aborted." && late);
     let named = logged && !(in_a_task && aborted) && (status != 3 || stderr.contains(class));
     (exit != status || !named || !stderr.contains(message.trim_end())).then(|| {
         format!("{label}: {exit} for {status}\n  GATK {class}: {message}\n  port {stderr}")

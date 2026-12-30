@@ -852,3 +852,24 @@ mod clustered_tests {
         assert_eq!(filters(2, 0.0, &[]), vec!["FREQ"]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cohort without its `.tbi` is refused in the port's own words, and one that has it is read.
+    #[test]
+    fn a_cohort_is_read_where_its_index_is() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("cohort.vcf");
+        let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\t<DEL>\t.\t.\t.\n";
+        std::fs::write(&path, vcf).expect("a cohort");
+        let path = path.to_str().expect("a path");
+        let refused = clustered_cohort(path).expect_err("no index");
+        assert_eq!(refused.exception, PORT_LIMITATION);
+        std::fs::write(format!("{path}.tbi"), "").expect("an index");
+        let records = clustered_cohort(path).expect("a cohort");
+        assert_eq!((records.len(), records[0].start), (1, 10));
+    }
+}

@@ -308,15 +308,13 @@ fn a_second_sample_is_only_reached_through_the_alt_table_branch() {
 #[test]
 fn the_depth_cap_is_applied_before_the_count() {
     let text = golden();
-    check(
-        &text,
-        "max-depth-two",
-        &["alpha"],
-        Args {
-            max_depth: 2,
+    for (label, max_depth) in [("max-depth-one", 1), ("max-depth-two", 2)] {
+        let args = Args {
+            max_depth,
             ..Args::default()
-        },
-    );
+        };
+        check(&text, label, &["alpha"], args);
+    }
 }
 
 #[test]

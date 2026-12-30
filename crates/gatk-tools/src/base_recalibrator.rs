@@ -65,27 +65,6 @@ pub enum BaseRecalibratorError {
     Sites(Thrown),
 }
 
-impl BaseRecalibratorError {
-    /// The Java class the reference throws.
-    pub fn java_class(&self) -> &'static str {
-        match self {
-            BaseRecalibratorError::Engine(error) => error.java_class(),
-            BaseRecalibratorError::Reads(_) => {
-                "org.broadinstitute.hellbender.exceptions.UserException"
-            }
-            BaseRecalibratorError::Sites(refusal) => refusal.exception,
-        }
-    }
-
-    pub fn message(&self) -> String {
-        match self {
-            BaseRecalibratorError::Engine(error) => error.message(),
-            BaseRecalibratorError::Reads(error) => format!("{error}"),
-            BaseRecalibratorError::Sites(refusal) => refusal.message.clone().unwrap_or_default(),
-        }
-    }
-}
-
 /// Adds the sites a query of `contig:start-end` finds.
 pub type SitesOver<'a> = dyn FnMut(&str, i32, i32, &mut Vec<(i32, i32)>) -> Result<(), Thrown> + 'a;
 

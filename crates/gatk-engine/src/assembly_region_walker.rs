@@ -853,22 +853,26 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         if self.order.get().1 {
             return Err(WalkerError::Unsorted);
         }
+        let mut drawn_from = self.stream.last[0];
         if let Some(error) = self.failed.take() {
             // The loci before the read whose taking in has the refused one read are walked first:
             // the last handed out, or the one before it, as for the draws of a downsampler.
             // shortcut: where that read is in the window before, that one was walked to its end.
-            let from = self.stream.last[usize::from(!self.stream.downsamples)];
-            let Some(from) = from.filter(|from| *from > first) else {
+            let Some(from) = self.stream.last[usize::from(!self.stream.downsamples)] else {
                 return Err(WalkerError::Reads(error));
             };
             self.failed = Some(error);
+            drawn_from = Some(from);
             loci.retain(|interval| interval.start < from);
             for interval in &mut loci {
                 interval.end = interval.end.min(from - 1);
             }
-            let taken_in = (self.gathered.iter())
-                .take_while(|read| read_utils::start(read) < from)
-                .count();
+            let taken_in = match from > first {
+                true => (self.gathered.iter())
+                    .take_while(|read| read_utils::start(read) < from)
+                    .count(),
+                false => 0,
+            };
             self.gathered.truncate(taken_in);
             last = from - 1;
         }
@@ -918,7 +922,7 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             bounds: (first, last),
             carried: std::mem::replace(&mut self.carried, shared.len()),
             reads: std::mem::replace(&mut self.gathered, shared),
-            drawn_from: self.stream.last[0],
+            drawn_from,
         }))
     }
 

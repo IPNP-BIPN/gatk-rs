@@ -875,7 +875,16 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             },
         )
     };
-    let called = super::walk_queried(parser, &source, &header, &prepare, &refused, clip_itr, call);
+    let called = super::walk_queried(
+        parser,
+        &source,
+        &header,
+        &prepare,
+        &|_| Ok(()),
+        &refused,
+        clip_itr,
+        call,
+    );
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
         let empty = htsjdk_vcf::header::VcfHeader {

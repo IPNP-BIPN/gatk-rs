@@ -769,7 +769,7 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         return Ok(Some("false".to_string()));
     }
     let mut last_error = None;
-    for attempt in 1..=settings.max_attempts {
+    for _ in 1..=settings.max_attempts {
         match train_and_write(
             parser,
             &settings,
@@ -793,12 +793,7 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
                 // `onTraversalSuccess` returns `true`, which `Main` prints.
                 return Ok(Some("true".to_string()));
             }
-            Err(error) => {
-                if attempt >= settings.max_attempts {
-                    return Err(error);
-                }
-                last_error = Some(error);
-            }
+            Err(error) => last_error = Some(error),
         }
     }
     Err(last_error.unwrap_or_else(|| Thrown::non_user(PORT_FAILURE, "no attempt was made")))

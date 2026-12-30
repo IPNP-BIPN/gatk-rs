@@ -814,4 +814,11 @@ mod tests {
     fn a_base_outside_the_flow_order_trips_the_period_guard() {
         assert_eq!(base_array_to_key(b"X", "TGCA"), None);
     }
+
+    /// `flowNumber % period` is asked of the first base, so a read of none has its key.
+    #[test]
+    fn an_order_without_a_flow_stops_at_the_first_base() {
+        assert_eq!(base_array_to_key(b"N", ""), None);
+        assert_eq!(base_array_to_key(b"", ""), Some(vec![]));
+    }
 }

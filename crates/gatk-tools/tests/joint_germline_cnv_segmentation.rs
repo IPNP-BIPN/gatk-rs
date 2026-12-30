@@ -161,7 +161,7 @@ fn the_defragmenter_matches_the_golden() {
                 .filter(|segment| segment.contig == contig)
                 .cloned()
                 .collect();
-            for record in defragment(&on_contig, padding, 0.0, CONTIG_LENGTH) {
+            for record in defragment(&on_contig, padding, CONTIG_LENGTH) {
                 produced.push((record.contig, record.start, record.end));
             }
         }

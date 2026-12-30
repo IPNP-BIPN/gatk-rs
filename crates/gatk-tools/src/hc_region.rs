@@ -1831,3 +1831,22 @@ mod tests {
         assert!(copies_failed > 10, "{copies_failed}");
     }
 }
+
+#[cfg(test)]
+mod class_tests {
+    use super::qualified_class;
+
+    #[test]
+    fn a_class_without_a_package_is_one_of_java_lang() {
+        for (named, full) in [
+            (
+                "IllegalArgumentException",
+                "java.lang.IllegalArgumentException",
+            ),
+            ("java.io.IOException", "java.io.IOException"),
+            ("a::B", "a::B"),
+        ] {
+            assert_eq!(qualified_class(named), full);
+        }
+    }
+}

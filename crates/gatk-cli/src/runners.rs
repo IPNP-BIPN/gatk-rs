@@ -583,22 +583,30 @@ pub(crate) fn pedigree_arguments(
 /// An `AssemblyRegionWalker`'s transformers and filters over one read: the read they keep, if any.
 type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + Sync + 'a;
 
+/// `makePostReadFilterTransformer`, over a read that the filters kept.
+type TransformKept<'a> = dyn Fn(&mut BamRecord) -> Result<(), Thrown> + Sync + 'a;
+
 /// `ReadsPathDataSource.setTraversalBounds`' refusal.
 const NOT_INDEXED: &str =
     "Traversal by intervals was requested but some input files are not indexed.";
 
 /// `walk` over an `AssemblyRegionWalker`'s reads: a shard's straight from the file, through
-/// `prepare`, read ahead of the walk and walked a window at a time, their order checked under
-/// `strict_order`. A read `prepare` refuses ends the shard's stream, and the refusal itself, with its
-/// class, is left in `refused` for the runner to report.
+/// `prepare` then `transform`, read ahead of the walk and walked a window at a time, their order
+/// checked under `strict_order`. A read either refuses ends the shard's stream, and the refusal
+/// itself, with its class, is left in `refused` for the runner to report.
+///
+/// `ReadFilteringIterator` gives a read once it has the next one it keeps: what cannot be read or
+/// prepared takes the read before it along, and what `transform` refuses does not.
 ///
 /// The walker bounds its reads to each shard whether or not `-L` was given, so with an input that
 /// has no index the first shard is refused.
+#[allow(clippy::too_many_arguments)]
 fn walk_queried<O>(
     parser: &Parser,
     source: &ReadsDataSource,
     header: &SamHeader,
     prepare: &PrepareRead<'_>,
+    transform: &TransformKept<'_>,
     refused: &std::cell::RefCell<Option<Thrown>>,
     strict_order: bool,
     walk: impl FnOnce(&gatk_engine::assembly_region_walker::WalkerReads<'_>) -> O,
@@ -616,17 +624,23 @@ fn walk_queried<O>(
             Err(error) => return Box::new(std::iter::once(Err(reads_traversal_error(error)))),
         };
         let shard = shard.clone();
-        Box::new(
-            records
-                .map(move |read| prepare(read.map_err(reads_traversal_error)?))
-                .filter_map(Result::transpose)
-                .filter(move |read| {
-                    // The query hands over an unmapped read by its record's place.
-                    read.as_ref().map_or(true, |read| {
-                        gatk_engine::read::is_unmapped(read) || overlaps_shard(read, &shard, header)
-                    })
-                }),
-        )
+        let mut kept = records
+            .map(move |read| prepare(read.map_err(reads_traversal_error)?))
+            .filter_map(Result::transpose)
+            .filter(move |read| {
+                // The query hands over an unmapped read by its record's place.
+                read.as_ref().map_or(true, |read| {
+                    gatk_engine::read::is_unmapped(read) || overlaps_shard(read, &shard, header)
+                })
+            })
+            .peekable();
+        Box::new(std::iter::from_fn(move || {
+            let mut read = kept.next()?;
+            if read.is_ok() {
+                read = kept.next_if(Result::is_err).unwrap_or(read);
+            }
+            Some(read.and_then(|mut read| transform(&mut read).map(|()| read)))
+        }))
     };
     gatk_tools::in_order::read_ahead(read, |query| {
         walk(&WalkerReads {
