@@ -207,10 +207,7 @@ fn every_recalibration_table_is_the_reference_line_for_line() {
                 window,
             )
             .unwrap_or_else(|error| {
-                panic!(
-                    "{label} on {workers} threads, window {window}: {}",
-                    error.message()
-                )
+                panic!("{label} on {workers} threads, window {window}: {error:?}")
             });
 
             let theirs = unescape(expected);

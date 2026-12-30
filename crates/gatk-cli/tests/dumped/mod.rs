@@ -23,12 +23,22 @@ pub fn unescaped(text: &str) -> String {
 /// What the dump digests of the text outputs: their lines but for the headers'.
 pub fn written(out: &Path, root: &str) -> String {
     // The part files of a folder are files beside it.
-    let folder = out.join("o");
-    if folder.is_dir() {
-        for part in std::fs::read_dir(&folder).expect("a folder") {
-            let part = part.expect("a part");
-            let name = part.file_name().into_string().expect("a name");
-            std::fs::rename(part.path(), out.join(format!("o-{name}"))).expect("a move");
+    let listed = |folder: &Path| -> Vec<_> {
+        let entries = std::fs::read_dir(folder).expect("a folder");
+        entries
+            .map(|entry| entry.expect("an entry").path())
+            .collect()
+    };
+    let name = |path: &Path| {
+        path.file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned()
+    };
+    for folder in listed(out).into_iter().filter(|path| path.is_dir()) {
+        for part in listed(&folder) {
+            let beside = format!("{}-{}", name(&folder), name(&part));
+            std::fs::rename(&part, out.join(beside)).expect("a move");
         }
         std::fs::remove_dir(&folder).expect("an empty folder");
     }
@@ -195,7 +205,10 @@ pub fn differs(
         return Some(format!("{label}: {exit} for no end\n  port {stderr}"));
     }
     let (class, message) = expected.split_once(':').expect("a class");
-    let message = unescaped(message).replace("<dir>", root);
+    // Each run here has a folder of its own, for the one all the dump's share.
+    let message = unescaped(message)
+        .replace("<dir>/out/", &format!("{}/", out.display()))
+        .replace("<dir>", root);
     let status = match class {
         _ if class.starts_with("org.broadinstitute.barclay.argparser.CommandLine") => 1,
         _ if class.contains("UserException") => 2,

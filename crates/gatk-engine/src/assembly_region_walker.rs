@@ -511,7 +511,9 @@ impl Window {
 /// The shard's stream through the downsampler, a batch at a time, which can stop before a batch
 /// whose downsampling draws from the generator.
 struct Gated<'r> {
-    input: std::iter::Peekable<ReadStream<'r>>,
+    input: ReadStream<'r>,
+    /// What was read of the input ahead of the batch being made.
+    ahead: std::collections::VecDeque<Result<BamRecord, String>>,
     out: std::collections::VecDeque<BamRecord>,
     /// A batch that draws, stopped before until [`RegionWalk::draw`].
     held_back: Option<Vec<BamRecord>>,
@@ -531,6 +533,19 @@ enum Pulled {
 }
 
 impl Gated<'_> {
+    /// What the input gives `at` items from here, which stays to be taken.
+    fn peek(&mut self, at: usize) -> Option<&Result<BamRecord, String>> {
+        while self.ahead.len() <= at {
+            let next = self.input.next()?;
+            self.ahead.push_back(next);
+        }
+        self.ahead.get(at)
+    }
+
+    fn take(&mut self) -> Result<BamRecord, String> {
+        self.ahead.pop_front().expect("just peeked")
+    }
+
     fn pull(
         &mut self,
         bound: i32,
@@ -550,34 +565,26 @@ impl Gated<'_> {
             if let Some(batch) = &self.held_back {
                 return Pulled::Draws(read_utils::start(&batch[0]));
             }
-            match self.input.peek() {
+            match self.peek(0) {
                 None => return Pulled::Beyond,
                 Some(Ok(read)) if read_utils::start(read) > bound => return Pulled::Beyond,
                 Some(Ok(_)) => {}
                 Some(Err(_)) => {
-                    let error = self.input.next().expect("just peeked");
-                    return Pulled::Failed(error.expect_err("just peeked"));
+                    return Pulled::Failed(self.take().expect_err("just peeked"));
                 }
             }
-            let mut batch = vec![self
-                .input
-                .next()
-                .expect("just peeked")
-                .expect("just peeked")];
-            while let Some(Ok(next)) = self.input.peek() {
+            let mut batch = vec![self.take().expect("just peeked")];
+            while let Some(Ok(next)) = self.peek(0) {
                 let previous = batch.last().expect("a batch starts with a read");
                 if (downsampler.new_batch)(&batch[0], previous, next) {
                     break;
                 }
-                batch.push(
-                    self.input
-                        .next()
-                        .expect("just peeked")
-                        .expect("just peeked"),
-                );
+                batch.push(self.take().expect("just peeked"));
             }
-            if self.downsamples && matches!(self.input.peek(), Some(Err(_))) {
-                // The downsampler hands out nothing of a batch it has not seen the end of.
+            // The downsampler hands out nothing of a batch before it takes in a read of the next one,
+            // and the read filter ahead of it gives that read once it has the one after.
+            let refused = |next: Option<&Result<_, _>>| matches!(next, Some(Err(_)));
+            if self.downsamples && (refused(self.peek(0)) || refused(self.peek(1))) {
                 continue;
             }
             if stop_at_draws {
@@ -802,7 +809,8 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
         ShardWalk {
             windows,
             stream: Gated {
-                input: input.peekable(),
+                input,
+                ahead: Default::default(),
                 out: Default::default(),
                 held_back: None,
                 last: [None, None],
@@ -854,11 +862,10 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             return Err(WalkerError::Unsorted);
         }
         if let Some(error) = self.failed.take() {
-            // The loci before the read whose taking in has the refused one read are walked first:
-            // the last handed out, or the one before it, as for the draws of a downsampler.
+            // `PeekableIterator` holds the last read handed out and meets the refused one as it gives
+            // the read before it: the loci before that one are walked first.
             // shortcut: where that read is in the window before, that one was walked to its end.
-            let from = self.stream.last[usize::from(!self.stream.downsamples)];
-            let Some(from) = from.filter(|from| *from > first) else {
+            let Some(from) = self.stream.last[0] else {
                 return Err(WalkerError::Reads(error));
             };
             self.failed = Some(error);
@@ -866,9 +873,12 @@ impl<'a, 'r> ShardWalk<'a, 'r> {
             for interval in &mut loci {
                 interval.end = interval.end.min(from - 1);
             }
-            let taken_in = (self.gathered.iter())
-                .take_while(|read| read_utils::start(read) < from)
-                .count();
+            let taken_in = match from > first {
+                true => (self.gathered.iter())
+                    .take_while(|read| read_utils::start(read) < from)
+                    .count(),
+                false => 0,
+            };
             self.gathered.truncate(taken_in);
             last = from - 1;
         }

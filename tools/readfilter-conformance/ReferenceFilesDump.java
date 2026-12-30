@@ -306,11 +306,10 @@ public class ReferenceFilesDump {
 
     /** The part files of a folder, without Hadoop's checksums, as files beside it. */
     static void flatten(final Path out) throws Exception {
-        final Path folder = out.resolve("o");
-        if (Files.isDirectory(folder)) {
+        for (final Path folder : Files.list(out).filter(Files::isDirectory).toList()) {
             for (final Path file : Files.list(folder).toList()) {
                 if (!file.getFileName().toString().startsWith(".")) {
-                    Files.move(file, out.resolve("o-" + file.getFileName()));
+                    Files.move(file, out.resolve(folder.getFileName() + "-" + file.getFileName()));
                 }
             }
             remove(folder);

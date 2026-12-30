@@ -132,6 +132,7 @@ public class CollectF1R2CountsDump {
         run(dir, "two-samples", pair, fasta, 4);
 
         // A depth cap low enough to be reached, and one high enough not to be.
+        run(dir, "max-depth-one", single, fasta, 1);
         run(dir, "max-depth-two", single, fasta, 2);
         // One under which every depth is the cap itself, a bin no histogram was prefilled with.
         run(dir, "max-depth-nought", single, fasta, 0);

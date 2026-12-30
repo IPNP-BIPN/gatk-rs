@@ -7764,7 +7764,11 @@ fn write_joined<T>(
     let written = gatk_tools::sam_output::write_file(path, place, write)
         .and_then(|written| written.map_err(failed));
     if let (Err(_), Some(made)) = (&written, made) {
-        let _ = std::fs::remove_dir_all(made);
+        // Never what another put there since: only a folder that is empty goes.
+        let ours = path.ancestors().skip(1);
+        for dir in ours.take_while(|dir| dir.starts_with(made)) {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
     written
 }

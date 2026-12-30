@@ -447,4 +447,9 @@ mod tests {
         let fasta = format!(">chr1\n{}\n", "ACGTTGCA".repeat(20));
         assert_eq!(build_image(fasta.as_bytes()).unwrap().len(), 1551);
     }
+    #[test]
+    fn an_ambiguous_base_that_is_white_space_is_what_bwa_stops_at() {
+        let refused = build_image(b">chr1\nACGT\x0bACGT\n").unwrap_err();
+        assert!(refused.message().contains("ambiguous base is white space"));
+    }
 }

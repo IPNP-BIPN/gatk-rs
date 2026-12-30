@@ -1133,3 +1133,23 @@ pub fn generate_pd_haplotypes(
     print(debug, || format!("Returning {count} to the HMM"));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_named_as_a_java_list_is() {
+        let event = |start, to: &[u8]| {
+            let allele = |bases: &[u8], first| Allele::create(bases, first).expect("an allele");
+            Event::new("chr1", start, allele(b"A", true), allele(to, false)).expect("an event")
+        };
+        let snp = "[Event @ chr1:7, A*->C, null]";
+        assert_eq!(event_list(&[]), "[]");
+        assert_eq!(event_list(&[event(7, b"C")]), format!("[{snp}]"));
+        assert_eq!(
+            event_list(&[event(7, b"C"), event(9, b"G")]),
+            format!("[{snp}, [Event @ chr1:9, A*->G, null]]")
+        );
+    }
+}

@@ -737,11 +737,12 @@ fn a_read_that_starts_with_a_deletion_is_malformed() {
 }
 
 /// A walk by region takes its reads in as its loci come: one that cannot be read is met after the
-/// loci before it, and ends nothing that an earlier read ended.
+/// loci before it, and ends nothing that an earlier read ended. GATK reads ahead, so it takes
+/// seven reads between the two: `edges` holds the distances, both-beyond-mate7-50 and -mate8-50.
 #[test]
 fn the_first_of_two_damaged_reads_ends_a_walk_by_region() {
     let read = |start, cigar| matching(start, cigar, 10, "RG:Z:g1")[SHORT.len()..].to_string();
-    let good: String = (200..500).step_by(50).map(|at| read(at, "10M")).collect();
+    let good: String = (200..500).step_by(40).map(|at| read(at, "10M")).collect();
     let sam = SHORT.to_string() + &read(120, "2D10M") + &good + &read(550, "10M");
     // A mate beyond the dictionary: the index still leads to the read.
     let beyond = |read: &mut BamRecord| {
@@ -1862,6 +1863,22 @@ fn a_spark_tool_makes_the_folder_of_its_reads() {
         assert!(std::path::Path::new(&output).exists(), "{name}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that fails takes away the folders it made, and no other, were it empty.
+#[test]
+fn a_failed_write_leaves_the_folders_that_were_there() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1") + "not a read\n";
+    let dir = scratch("failed");
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).expect("a folder");
+    let output = empty.join("no/such/o.bam").to_string_lossy().to_string();
+    let args = ["PrintReadsSpark", "-I", "{in}", "-O", &output];
+    let (status, stderr, _) = run("failed", &sam, &args);
+    let left = std::fs::read_dir(&empty).map(Iterator::count);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(status, 0, "{stderr}");
+    assert_eq!(left.ok(), Some(0), "{stderr}");
 }
 
 /// `BucketUtils.createFile` makes no folder: a file that cannot be created is a user's error.

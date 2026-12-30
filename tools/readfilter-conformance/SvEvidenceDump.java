@@ -554,6 +554,7 @@ public class SvEvidenceDump {
                 "--min-coherent-evidence-coverage-ratio", "0.02");
         find("find-mapq", "reads.bam", "--min-evidence-mapq", "61");
         find("find-match-length", "reads.bam", "--min-evidence-match-length", "140");
+        find("find-match-length-whole", "reads.bam", "--min-evidence-match-length", "150");
         find("find-overhang", "reads.bam", "--allowed-short-fragment-overhang", "0");
         find("find-fragment", "reads.bam", "--max-tracked-fragment-length", "300");
         find("find-depth", "reads.bam", "--high-depth-coverage-peak-factor", "1", "--high-depth-coverage-factor", "1");

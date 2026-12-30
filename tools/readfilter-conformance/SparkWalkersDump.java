@@ -234,7 +234,7 @@ public class SparkWalkersDump {
                 "sv_cpx_no_dictionary.vcf", "sv_cpx_no_dictionary_one.vcf", "sv_cpx_sparse.vcf",
                 "sv_cpx_bad_segment.vcf", "sv_cpx_whole_contig.vcf", "sv_cpx_bad_length.vcf",
                 "bwa.fasta", "bwa.fasta.fai", "bwa.dict", "bwa.fasta.img", "bwa_named.img", "bwa_not_image.img",
-                "rp_known.vcf", "rp_known.vcf.idx", "rp_reads.bam", "rp_single.bam", "ps_microbe.img", "ps_microbe.dict", "ps_host.img", "ps_taxa.db", "bwa_no_image.fasta", "bwa_no_image.fasta.fai", "bwa_no_image.dict", "bwa_reads.bam",
+                "rp_known.vcf", "rp_known.vcf.idx", "rp_reads.bam", "rp_single.bam", "ps_mixed.bam", "ps_microbe.img", "ps_microbe.dict", "ps_host.img", "ps_taxa.db", "bwa_no_image.fasta", "bwa_no_image.fasta.fai", "bwa_no_image.dict", "bwa_reads.bam",
                 "bwa_reads_unsorted.bam", "bwa_reads_no_group.bam", "bwa_reads_dictionary.bam",
                 "bwa_reads_other_dictionary.bam", "bwa_empty.bam", "bwa_iupac.bam", "bwa_no_sequence.bam",
                 "bwa_odd.bam", "bwa_names.bam", "bwa_no_qualities.bam"}) {
@@ -1517,6 +1517,7 @@ public class SparkWalkersDump {
                 {"psp-unsorted", unsorted},
                 {"psp-batches", reads, "--pipeline-reads-per-partition", "100", "--skip-quality-filters", "true"},
                 {"psp-batches-three", reads, "--pipeline-reads-per-partition", "256", "--skip-quality-filters", "true"},
+                {"psp-batches-mixed", DIR.resolve("ps_mixed.bam").toString(), "--pipeline-reads-per-partition", "100", "--skip-quality-filters", "true"},
                 {"psp-output-partition", reads, "--readsPerPartitionOutput", "100"},
                 {"psp-seed", reads, "--microbe-min-seed-length", "40"},
                 {"psp-score", reads, "--bwa-score-threshold", "90"},
@@ -1774,6 +1775,19 @@ public class SparkWalkersDump {
         try (SAMFileWriter writer = new SAMFileWriterFactory().makeBAMWriter(singles, true, dir.resolve("rp_single.bam"))) {
             for (int i = 0; i != 60; ++i) {
                 writer.addAlignment(bwaRead(singles, String.format("s%03d", i), 4, pairs.get(i)[0].substring(0, 60), true));
+            }
+        }
+        // Pairs, then reads alone, which the pipeline cuts into batches of their own: the order they are
+        // written in, no header sorting them.
+        final SAMFileHeader batches = singles.clone();
+        batches.setSortOrder(SAMFileHeader.SortOrder.unsorted);
+        try (SAMFileWriter writer = new SAMFileWriterFactory().makeBAMWriter(batches, true, dir.resolve("ps_mixed.bam"))) {
+            for (int i = 0; i != 300; ++i) {
+                final String name = String.format("s%03d", i);
+                writer.addAlignment(bwaRead(batches, name, i < 60 ? 77 : 4, pairs.get(i)[0], true));
+                if (i < 60) {
+                    writer.addAlignment(bwaRead(batches, name, 141, pairs.get(i)[1], true));
+                }
             }
         }
         Files.writeString(dir.resolve("ps_taxa.catalog"), "a\tNOTHING.1\tc\td\te\tf\t562\th\n", StandardCharsets.UTF_8);
