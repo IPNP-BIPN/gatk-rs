@@ -434,6 +434,32 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
 mod tests {
     use super::genomicsdb_path;
 
+    /// A contig without a base has no last one to answer with past its end.
+    #[test]
+    fn a_contig_without_bases_or_unknown_is_n() {
+        use gatk_tools::gvcf_blocks::ReferenceBase;
+        let dir = tempfile::tempdir().unwrap();
+        let fasta = dir.path().join("r.fasta");
+        std::fs::write(&fasta, ">a\nACGT\n>empty\n").unwrap();
+        std::fs::write(
+            dir.path().join("r.fasta.fai"),
+            "a\t4\t3\t4\t5\nempty\t0\t15\t0\t0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("r.dict"),
+            "@HD\tVN:1.6\n@SQ\tSN:a\tLN:4\n@SQ\tSN:empty\tLN:0\n",
+        )
+        .unwrap();
+        let mut bases =
+            super::Bases(gatk_engine::reference::ReferenceFileSource::open(&fasta).unwrap());
+        assert_eq!([2, 9].map(|at| bases.base("a", at)), [b'C', b'T']);
+        assert_eq!(
+            ["empty", "lacking"].map(|contig| bases.base(contig, 1)),
+            [b'N'; 2]
+        );
+    }
+
     #[test]
     fn genomicsdb_uris_resolve_as_ioutils_does() {
         assert_eq!(genomicsdb_path("gendb://ws").as_deref(), Some("ws"));

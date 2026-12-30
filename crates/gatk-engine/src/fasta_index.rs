@@ -214,6 +214,68 @@ pub fn is_block_compressed(path: &std::path::Path) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
+    fn read_from(
+        file: &[u8],
+        sizes: (i64, i64),
+        start: i64,
+        stop: i64,
+    ) -> Result<Vec<u8>, JavaException> {
+        let entry = Entry {
+            contig: "c".to_string(),
+            size: stop,
+            location: 0,
+            bases_per_line: sizes.0,
+            bytes_per_line: sizes.1,
+        };
+        let mut out = Vec::new();
+        let mut read = |into: &mut [u8], at: i64| {
+            let left = &file[(at as usize).min(file.len())..];
+            let held = left.len().min(into.len());
+            into[..held].copy_from_slice(&left[..held]);
+            Ok(held as i64)
+        };
+        subsequence(&entry, start, stop, &mut read, &mut |bases| {
+            out.extend_from_slice(bases)
+        })?;
+        Ok(out)
+    }
+
+    /// Wherever the first buffer ends in a line, the second goes on from the next base; but where it
+    /// ends within a terminator of two bytes htsjdk skips one too few or one too many, and the bases
+    /// after are off by one (run on GATK 4.7.0.0's `IndexedFastaSequenceFile`).
+    #[test]
+    fn a_second_buffer_goes_on_as_htsjdk_s_does() {
+        let bases: Vec<u8> = (0..140_100u64)
+            .map(|at| b"ACGT"[(at * at / 7 % 4) as usize])
+            .collect();
+        let wrong = |end: &str| {
+            let lines = bases.chunks(60);
+            let file: Vec<u8> = lines
+                .flat_map(|line| [line, end.as_bytes()].concat())
+                .collect();
+            let of = |start: i64| {
+                let sizes = (60, 60 + end.len() as i64);
+                let read = read_from(&file, sizes, start, start + 139_999).unwrap();
+                let pairs = || read.iter().zip(&bases[start as usize - 1..]);
+                let first = pairs().position(|(ours, true_one)| ours != true_one)?;
+                let count = pairs().filter(|(ours, true_one)| ours != true_one).count();
+                Some((start, count, first, read[first]))
+            };
+            (1..=62).filter_map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(wrong("\n"), []);
+        let off = [(57, 9461, 126_844, b'\n'), (58, 9460, 126_843, b'T')];
+        assert_eq!(wrong("\r\n"), off);
+    }
+
+    /// `ByteBuffer` takes a limit and a position of 0, and refuses only what is below.
+    #[test]
+    fn a_buffer_is_moved_back_to_its_start_and_no_further() {
+        let refusal = |start, stop| read_from(&[b'A'; 40], (5, 2), start, stop).unwrap_err();
+        assert_eq!(refusal(1, 3).message.unwrap(), "newPosition < 0: (-3 < 0)");
+        assert_eq!(refusal(3, 12).class, "java.nio.BufferOverflowException");
+    }
+
     /// A set of them is read by GATK given the memory: the refusal is of the length alone.
     #[test]
     fn only_a_contig_longer_than_an_array_can_be_is_out_of_memory() {

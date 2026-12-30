@@ -141,6 +141,7 @@ fn walk(
     let (mut seen, mut called) = (Vec::new(), Vec::new());
     let shards = make_read_shards(intervals, args.assembly_region_padding, &header).unwrap();
     let downsampler = Downsampler {
+        exists: true,
         new_batch: &new_batch,
         run: &run,
     };

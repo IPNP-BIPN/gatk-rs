@@ -342,6 +342,7 @@ fn call_variants_with(
         )
     };
     let downsampler = Downsampler {
+        exists: true,
         new_batch: &new_batch,
         run: &run,
     };

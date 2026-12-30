@@ -348,6 +348,10 @@ piled up in the middle of a contig:
 - the same with `--disable-tool-default-read-filters true`, a read that starts with a deletion: 1 record
   (`chr1:1-4500`) and 0.
 - without `-ERC GVCF`, the same two reads: the same records, 5 and 0.
+- variants can be lost too, where the read that cannot be piled up comes after them in the same window: a
+  read that ends in a deletion (`50M1D`) at `chr1:1469`, after two intervals' worth of calls: 9 records in
+  GATK, the last at `chr1:1310`, and none in the port. Of 192 random inputs run by both, 189 left the same
+  and 3 lost records this way.
 
 **The partially determined PairHMM, `--use-pdhmm`, by default.** `--dragen-pd-pair-hmm-implementation
 FASTEST_AVAILABLE` runs the Java kernel in the port. GATK takes GKL's where the CPU has AVX2 or AVX-512

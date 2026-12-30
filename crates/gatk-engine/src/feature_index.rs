@@ -269,3 +269,30 @@ pub fn refusal(path: &str) -> Result<(), JavaException> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is wrong with the file's end is told by the first read that needs it, not by the one that
+    /// ends there.
+    #[test]
+    fn the_damage_is_told_by_the_read_that_goes_past_the_end() {
+        let damage = thrown("java.io.IOException", "cut".to_string());
+        let mut text = Lenient {
+            text: &[1, 0, 0, 0, 2, 0],
+            damage: Some(damage.clone()),
+            at: 0,
+        };
+        assert_eq!(text.integer(), Ok(1));
+        assert_eq!(text.bytes(), Ok([2u8, 0]));
+        assert_eq!(text.integer(), Err(damage));
+        assert_eq!(text.integer(), Ok(0));
+        // A count a little past the end is taken, and read as zeros.
+        assert_eq!(text.worth(1 << 20, 4), Ok(1 << 20));
+        assert_eq!(
+            text.worth((1 << 20) + 1, 4).unwrap_err().class,
+            PORT_LIMITATION
+        );
+    }
+}

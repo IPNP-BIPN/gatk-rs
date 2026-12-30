@@ -564,6 +564,7 @@ fn call_variants_into<T: Send>(
         }
     };
     let downsampler = Downsampler {
+        exists: needs_downsampler(&arguments.region),
         new_batch: &new_batch,
         run: &run,
     };
