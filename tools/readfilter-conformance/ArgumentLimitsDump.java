@@ -67,7 +67,7 @@ public class ArgumentLimitsDump {
         // With the count of the bases, that its codec asks for.
         final Path pileup = DIR.resolve("in/pileup.pileup");
         Files.writeString(pileup, Files.readString(pileup).replaceFirst("(\\w) (\\w) I", "$1 1 $2 I"));
-        new Main().instanceMain(new String[] {"IndexFeatureFile", "-I", pileup.toString()});
+        ReferenceFilesDump.index(pileup);
         files();
         runs(args);
     }

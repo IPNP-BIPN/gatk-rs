@@ -236,6 +236,15 @@ pub fn differs(
     // The job that writes ends with no word of its cause, which only the log has.
     let last = |start| stderr.lines().rfind(|line: &&str| line.contains(start));
     let aborted = last("SparkException: ").is_some_and(|line| line.ends_with("Job aborted."));
+    // The callers fail as the writer pulls their calls: it logs what was thrown, then the executor
+    // does. GATK's own log has that order in each of these runs.
+    let of_a_caller = ["HaplotypeCallerSpark", "ReadsPipelineSpark"].contains(&&*arguments[0]);
+    let error = |line: &&str| line.contains("Exception") || line.starts_with("ERROR");
+    let late = stderr
+        .lines()
+        .find(error)
+        .is_some_and(|line| line.starts_with("ERROR"));
+    let logged = logged && !(of_a_caller && message == "Job aborted." && late);
     let named = logged && !(in_a_task && aborted) && (status != 3 || stderr.contains(class));
     (exit != status || !named || !stderr.contains(message.trim_end())).then(|| {
         format!("{label}: {exit} for {status}\n  GATK {class}: {message}\n  port {stderr}")

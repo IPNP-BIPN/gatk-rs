@@ -43,3 +43,37 @@ fn each_edge_is_answered_as_gatk_does() {
         wrong.join("\n")
     );
 }
+
+/// Where the writer refuses a call and a later region fails too, the job ends by the call: GATK
+/// 4.7.0.0 logs it first, says nothing of the region, and ends with the job's own words.
+#[test]
+fn a_call_that_cannot_be_written_ends_a_spark_job_before_a_later_region() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/edges.txt.gz");
+    let dir = tempfile::tempdir().expect("a folder");
+    let input = dir.path().join("in");
+    dumped::read(&gatk_corpus::read_golden(&data), &input);
+    let path = |name: &str| input.join(name).to_string_lossy().into_owned();
+    let line = "HaplotypeCallerSpark -L chr1:1001-2100 --create-output-variant-index false \
+                --spark-master local[1] -ERC BP_RESOLUTION -AX DepthPerAlleleBySample";
+    for engine in ["PairHMM", "FlowBased"] {
+        let ended = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+            .args(line.split_whitespace())
+            .args(["--likelihood-calculation-engine", engine])
+            .args(["-R", &path("whole.fasta"), "-I", &path("gaps.bam")])
+            .args(["-O", &path("o.vcf")])
+            .output()
+            .expect("a run");
+        let stderr = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(ended.status.code(), Some(3), "{stderr}");
+        let mut errors = stderr.lines().filter(|line| line.contains("Exception"));
+        let first = errors.next().unwrap_or_default();
+        let key = "java.lang.IllegalStateException: Key AD found in VariantContext field FORMAT";
+        assert!(first.starts_with(key), "{engine}: {stderr}");
+        assert!(!stderr.contains("must be flow based"), "{stderr}");
+        let last = errors.next_back().unwrap_or_default();
+        assert_eq!(
+            last, "org.apache.spark.SparkException: Job aborted.",
+            "{engine}: {stderr}"
+        );
+    }
+}

@@ -116,11 +116,16 @@ fn scan(golden: &Path) -> Vec<(Kind, Found)> {
             let kind = if start == b"H4sIBA" {
                 Some(Kind::Bgzf)
             } else if start == b"QkFJAQ" {
-                Some(if line[..i].ends_with(".cram.bai\t") {
-                    Kind::CramBai
-                } else {
-                    Kind::Bai
-                })
+                Some(
+                    if [".cram.bai\t", ".cram.bai="]
+                        .iter()
+                        .any(|end| line[..i].ends_with(end))
+                    {
+                        Kind::CramBai
+                    } else {
+                        Kind::Bai
+                    },
+                )
             } else {
                 None
             };
@@ -1231,12 +1236,6 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "csi-contigs-",
         "indexes that count other contigs than they hold (-1 and 3), on purpose; GATK's answer \
          to each is in the golden",
-    ),
-    (
-        "bai query: edges.txt.gz:",
-        "gaps.cram.bai:",
-        "the index of a CRAM, whose offsets are not those of the BAM beside it; which index a Spark \
-         tool takes is in the golden",
     ),
     (
         "bai: edges.txt.gz:",

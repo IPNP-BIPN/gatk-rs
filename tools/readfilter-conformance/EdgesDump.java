@@ -518,6 +518,28 @@ public class EdgesDump {
             }
         }
 
+        // The same by what is done to a read once the filters have kept it, which looks at no read ahead.
+        for (int refused = 1645; refused <= 1654; refused++) {
+            final StringBuilder other = new StringBuilder(one);
+            for (int locus = 1001; locus < 2200; locus++) {
+                if (variants.test(locus)) {
+                    other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                }
+            }
+            final StringBuilder taken = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start <= refused + 20; start++) {
+                final String read = read("h" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a");
+                taken.append(start == refused ? read.replace("\n", "\tXQ:i:300\n") : read);
+            }
+            final String name = "refused-at-xq-" + refused;
+            sam(name, taken.toString());
+            for (final String most : List.of("50", "0")) {
+                add(name + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                        + " --create-output-variant-index false --debug-assembly-region-state {O}.state"
+                        + " --transform-dragen-mapping-quality --max-reads-per-alignment-start " + most);
+            }
+        }
+
         // A read that cannot be piled up, and past it one that cannot be read: which of them ends the run.
         for (final int gap : new int[] {1, 2, 49, 50, 51, 99, 100, 101, 199, 200, 201, 299, 300, 301, 399, 400, 401}) {
             final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
@@ -950,9 +972,11 @@ public class EdgesDump {
         // A record it refuses, first, in the middle and last: the walker names the one after it.
         final String middle = "chr1\t2101\t.\t" + one.charAt(2100) + "\t<DEL>\t.\t.\tEND=3000\tGT:CN:QS\t0/0/1:1:100\n";
         final String[] records = segments.substring(calls.length()).split("(?<=\n)");
-        for (final var order : Map.of("first", List.of(middle, records[2], records[3]),
-                "middle", List.of(records[0], middle, records[2], records[3]),
-                "last", List.of(records[0], middle), "alone", List.of(middle)).entrySet()) {
+        // A list: `Map.of` has another order in each JVM, and the cases are compared in theirs.
+        for (final var order : List.of(Map.entry("middle", List.of(records[0], middle, records[2], records[3])),
+                Map.entry("last", List.of(records[0], middle)),
+                Map.entry("first", List.of(middle, records[2], records[3])),
+                Map.entry("alone", List.of(middle)))) {
             text("refused-" + order.getKey() + ".vcf", calls + String.join("", order.getValue()));
             ReferenceFilesDump.index(DIR.resolve("in/refused-" + order.getKey() + ".vcf"));
             add("segments-refused-" + order.getKey(), "JointGermlineCNVSegmentation -R {I}/whole.fasta -V {I}/refused-"

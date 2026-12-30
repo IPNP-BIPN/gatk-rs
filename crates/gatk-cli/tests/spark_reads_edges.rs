@@ -1881,6 +1881,21 @@ fn a_failed_write_leaves_the_folders_that_were_there() {
     assert_eq!(left.ok(), Some(0), "{stderr}");
 }
 
+/// Nor one that was there, were the way to it through a folder that the write made.
+#[test]
+fn a_failed_write_leaves_a_folder_reached_through_one_it_made() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1") + "not a read\n";
+    let dir = scratch("failed-through");
+    std::fs::create_dir_all(dir.join("old")).expect("a folder");
+    let output = dir.join("new/../old/o.bam").to_string_lossy().to_string();
+    let args = ["PrintReadsSpark", "-I", "{in}", "-O", &output];
+    let (status, stderr, _) = run("failed-through", &sam, &args);
+    let left = ["old", "new"].map(|name| dir.join(name).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(status, 0, "{stderr}");
+    assert_eq!(left, [true, false], "{stderr}");
+}
+
 /// `BucketUtils.createFile` makes no folder: a file that cannot be created is a user's error.
 #[test]
 fn a_metrics_file_in_no_folder_is_a_users_error() {

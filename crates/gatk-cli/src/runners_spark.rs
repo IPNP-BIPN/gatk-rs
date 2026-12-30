@@ -2673,6 +2673,17 @@ pub(super) fn write_job(thrown: Thrown) -> Thrown {
     job_aborted(&cause)
 }
 
+/// [`write_job`] over what was thrown as the writer pulled what it writes: the writer logs it, and
+/// only then the executor.
+pub(super) fn failed_as_written(cause: Thrown) -> Thrown {
+    let failed = task_failed(cause);
+    let cause = |message: &String| message.strip_prefix(TASK_FAILED).map(str::to_string);
+    if let Some(cause) = failed.message.as_ref().and_then(cause) {
+        eprintln!("{cause}");
+    }
+    write_job(failed)
+}
+
 /// What the driver throws over a failure in the job that writes, `cause` staying in the log.
 pub(super) fn job_aborted(cause: &str) -> Thrown {
     eprintln!("ERROR Utils - Aborting task\n{cause}");
@@ -7754,19 +7765,24 @@ fn write_joined<T>(
     }
     let failed = |error: std::io::Error| write_failure(output, error.to_string());
     let missing = |dir: &&std::path::Path| !dir.as_os_str().is_empty() && !dir.exists();
-    let above = path.ancestors().skip(1);
-    let made = above.take_while(missing).last();
-    if made.is_some() {
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .map_err(failed)?;
-    }
-    let written = gatk_tools::sam_output::write_file(path, place, write)
-        .and_then(|written| written.map_err(failed));
-    if let (Err(_), Some(made)) = (&written, made) {
+    let mut above: Vec<_> = path.ancestors().skip(1).take_while(missing).collect();
+    above.reverse();
+    let mut made = Vec::new();
+    let folders = above.into_iter().try_for_each(|dir| {
+        // Through a `..`, one made just before can have brought this one into being.
+        if !dir.is_dir() {
+            std::fs::create_dir(dir)?;
+            made.push(dir);
+        }
+        Ok(())
+    });
+    let written = folders.map_err(failed).and_then(|()| {
+        gatk_tools::sam_output::write_file(path, place, write)
+            .and_then(|written| written.map_err(failed))
+    });
+    if written.is_err() {
         // Never what another put there since: only a folder that is empty goes.
-        let ours = path.ancestors().skip(1);
-        for dir in ours.take_while(|dir| dir.starts_with(made)) {
+        for dir in made.iter().rev() {
             let _ = std::fs::remove_dir(dir);
         }
     }
