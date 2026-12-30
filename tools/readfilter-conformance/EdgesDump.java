@@ -632,9 +632,133 @@ public class EdgesDump {
 
         // The same past the last locus asked for, in the padding.
         for (final String kind : List.of("2", "3")) {
-            for (final int end : new int[] {1560, 1600, 1640, 1645, 1646, 1647, 1648, 1649}) {
+            for (final int end : new int[] {1560, 1600, 1640, 1644, 1645, 1646, 1647, 1648, 1649}) {
                 for (final String most : List.of("50", "0")) {
                     add("refused-at-" + kind + "-past-" + end + "-" + most, CASES.get("refused-at-" + kind + "-1649-" + most) + " -L chr1:1001-" + end);
+                }
+            }
+        }
+        // The same by Mutect2, whose downsampler is there even with no limit.
+        for (int refused = 1645; refused <= 1656; refused++) {
+            final StringBuilder other = new StringBuilder(one);
+            for (int locus = 1001; locus < 2200; locus++) {
+                if (variants.test(locus)) {
+                    other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                }
+            }
+            final StringBuilder taken = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start < refused; start++) {
+                taken.append(read("m" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a"));
+            }
+            taken.append(read("refused", "chr1", refused, one, "a").replaceFirst("\t0\t", "\t8\t"));
+            final String name = "refused-mutect-" + refused;
+            sam(name, taken.toString());
+            for (final String most : List.of("50", "0")) {
+                add(name + "-" + most, "Mutect2 -R {I}/whole.fasta -I {I}/" + name + ".bam -O {O}.vcf"
+                        + " --create-output-variant-index false --read-validation-stringency STRICT --assembly-region-out"
+                        + " {O}.igv --max-reads-per-alignment-start " + most);
+            }
+        }
+
+        // Regions whose next covered locus is outside the intervals: past the last one, or between two.
+        for (final int refused : new int[] {2010, 2011, 2012, 2013, 2014, 2040}) {
+            final StringBuilder other = new StringBuilder(one);
+            for (int locus = 1001; locus < 2200; locus++) {
+                if (variants.test(locus)) {
+                    other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                }
+            }
+            final StringBuilder taken = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start <= 1200; start++) {
+                taken.append(read("h" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a"));
+            }
+            for (int start = 2010; start < refused; start++) {
+                taken.append(read("p" + start, "chr1", start, one, "a"));
+            }
+            taken.append(read("refused", "chr1", refused, one, "a").replaceFirst("\t0\t", "\t8\t"));
+            final String name = "refused-outside-" + refused;
+            sam(name, taken.toString());
+            for (final String rest : List.of(" -L chr1:1001-2000", " -L chr1:1001-2000 -L chr1:2101-2400", " -L chr1:1001-1249 -L chr1:2101-2400",
+                    " -L chr1:1001-1400 -L chr1:1950-2005 -L chr1:2101-2400")) {
+                for (final String most : List.of("50", "0")) {
+                    add(name + rest.replace(" -L chr1:", "-").replace(' ', '-') + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name
+                            + ".bam -O {O}.vcf --create-output-variant-index false --read-validation-stringency STRICT"
+                            + " --debug-assembly-region-state {O}.state --max-reads-per-alignment-start " + most + rest);
+                }
+            }
+        }
+
+        // A read that cannot be piled up outside the intervals, and one past it that cannot be read.
+        for (final int gap : new int[] {1, 2, 3, 4, 20}) {
+            for (final String bad : List.of("2D50M", "50M2D")) {
+                final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
+                for (int start = 1001; start < 1400 + gap; start++) {
+                    final String read = read("o" + start, "chr1", start, one, "a");
+                    both.append(start == 1400 ? read.replace("\t50M\t", "\t" + bad + "\t") : read);
+                }
+                both.append(read("refused", "chr1", 1400 + gap, one, "a").replaceFirst("\t0\t", "\t8\t"));
+                final String name = "both-outside-" + bad + "-" + gap;
+                sam(name, both.toString());
+                for (final String rest : List.of(" -L chr1:1001-1350", " -L chr1:1001-1350 -L chr1:1500-1600", " -L chr1:1001-1398", " -L chr1:1001-1350 -L chr1:1401-1600")) {
+                    for (final String most : List.of("50", "0")) {
+                        add(name + rest.replace(" -L chr1:", "-").replace(' ', '-') + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name
+                                + ".bam -O {O}.vcf --create-output-variant-index false --read-validation-stringency STRICT"
+                                + " --disable-tool-default-read-filters true --max-reads-per-alignment-start " + most + rest);
+                    }
+                }
+            }
+        }
+        // A read whose end cannot be piled up, about where the locus iterator stops for one that cannot be read.
+        for (int bad = 1342; bad <= 1346; bad++) {
+            final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start < 1400; start++) {
+                final String read = read("n" + start, "chr1", start, one, "a");
+                both.append(start == bad ? read.replace("\t50M\t", "\t50M1D\t") : read);
+            }
+            both.append(read("refused", "chr1", 1400, one, "a").replaceFirst("\t0\t", "\t8\t"));
+            final String name = "both-end-" + bad;
+            sam(name, both.toString());
+            for (final int end : new int[] {1300, 1600}) {
+                for (final String most : List.of("50", "0")) {
+                    add(name + "-" + end + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name
+                            + ".bam -O {O}.vcf --create-output-variant-index false --read-validation-stringency STRICT"
+                            + " --disable-tool-default-read-filters true --max-reads-per-alignment-start " + most + " -L chr1:1001-" + end);
+                }
+            }
+        }
+        // A read that ends in a deletion between two intervals.
+        {
+            final StringBuilder ends = new StringBuilder(header.replace("SM:t", "SM:s"));
+            for (int start = 1001; start < 1400; start++) {
+                final String read = read("e" + start, "chr1", start, one, "a");
+                ends.append(start == 1330 ? read.replace("\t50M\t", "\t50M2D\t") : read);
+            }
+            sam("ends-between", ends.toString());
+            for (final String rest : List.of(" -L chr1:1001-1350 -L chr1:1500-1600", " -L chr1:1001-1350 -L chr1:1382-1600", " -L chr1:1001-1350")) {
+                add("ends-between" + rest.replace(" -L chr1:", "-").replace(' ', '-'), "HaplotypeCaller -R {I}/whole.fasta -I {I}/ends-between.bam"
+                        + " -O {O}.vcf --create-output-variant-index false --disable-tool-default-read-filters true" + rest);
+            }
+        }
+
+        // The same two reads about the end of a window of 10,000 loci.
+        for (int bad = 10_998; bad <= 11_002; bad++) {
+            for (int gap = 1; gap <= 7; gap += gap == 4 ? 3 : 1) {
+                final StringBuilder both = new StringBuilder(header.replace("SM:t", "SM:s"));
+                final StringBuilder other = new StringBuilder(one);
+                for (int locus = 10_401; locus < 11_100; locus += 60) {
+                    other.setCharAt(locus - 1, "CGTA".charAt("ACGT".indexOf(one.charAt(locus - 1))));
+                }
+                for (int start = 10_301; start < bad + gap; start++) {
+                    final String read = read("w" + start, "chr1", start, start % 2 == 0 ? one : other.toString(), "a");
+                    both.append(start == bad ? read.replace("\t50M\t", "\t2D50M\t") : read);
+                }
+                both.append(read("refused", "chr1", bad + gap, one, "a").replaceFirst("\t0\t", "\t8\t"));
+                final String name = "both-window-" + bad + "-" + gap;
+                sam(name, both.toString());
+                for (final String most : List.of("50", "0")) {
+                    add(name + "-" + most, "HaplotypeCaller -R {I}/whole.fasta -I {I}/" + name + ".bam -L chr1:1001-12000 -O {O}.vcf"
+                            + " --create-output-variant-index false --read-validation-stringency STRICT --debug-assembly-region-state {O}.state"
+                            + " --disable-tool-default-read-filters true --max-reads-per-alignment-start " + most);
                 }
             }
         }
@@ -689,6 +813,7 @@ public class EdgesDump {
                     + " --create-output-variant-index false");
             for (final int end : new int[] {1150, 1200, 1230, 1240, 1250, 1260, 1270}) {
                 add("drawn-" + at + "-after-" + end, CASES.get("drawn-" + at) + " -L chr1:1-" + end + " -L chr1:1300-1900");
+                add("drawn-" + at + "-past-" + end, CASES.get("drawn-" + at) + " -L chr1:1-" + end);
             }
         }
 
@@ -1323,7 +1448,7 @@ public class EdgesDump {
                     // What a failed task threw, without the host it ran on or the stack under it.
                     + ReferenceQueryDump.escape(String.valueOf(e.getMessage()).replace(DIR.toString(), "<dir>")
                             .replaceAll("(?s)\\([0-9a-f]+ (executor driver\\): [^\\n]*).*", "(host $1"));
-            if (name.matches("(caller|refused-at|both)-.*")) {
+            if (name.matches("(caller|refused|both)-.*")) {
                 System.out.println("left " + name + "\t" + ReferenceFilesDump.written(out, DIR));
             }
         }

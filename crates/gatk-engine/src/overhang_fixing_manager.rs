@@ -788,6 +788,26 @@ mod tests {
         OverhangArguments::default()
     }
 
+    /// `setRead` asks for no location of a read that is unmapped, whatever its cigar, nor of a mapped
+    /// one that takes no reference, whose contig the reference may then lack.
+    #[test]
+    fn an_unmapped_read_or_one_without_reference_has_no_location() {
+        let mut header = SamHeader::default();
+        (header.sequences).push(htsjdk_bam::header::SequenceRecord::new("chr1", 1000));
+        let read = |flags, cigar| BamRecord {
+            flags,
+            reference_index: 0,
+            alignment_start: 100,
+            cigar: htsjdk_bam::text_parse::parse_cigar(cigar).unwrap(),
+            read_bases: vec![b'A'; 50],
+            ..BamRecord::default()
+        };
+        let lacking = ["chr1".to_string()];
+        assert_eq!(unclipped(&read(0, "10S40M"), &header, &[]), Some((90, 139)));
+        assert_eq!(unclipped(&read(4, "10S40M"), &header, &lacking), None);
+        assert_eq!(unclipped(&read(0, "50I"), &header, &lacking), None);
+    }
+
     #[test]
     fn the_span_gate_is_strict_and_halves_downwards() {
         let read = b"ACGTACGTAC";

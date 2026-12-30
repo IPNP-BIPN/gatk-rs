@@ -14,11 +14,11 @@ fn each_edge_is_answered_as_gatk_does() {
     let root = dir.path().canonicalize().expect("a folder");
     let input = root.join("in");
     let (cases, runs) = dumped::read(&golden, &input);
-    assert!(runs.len() >= 1085, "{} runs", runs.len());
+    assert!(runs.len() >= 1478, "{} runs", runs.len());
     let left: std::collections::HashMap<_, _> = (golden.lines())
         .filter_map(|row| row.strip_prefix("left ")?.split_once('\t'))
         .collect();
-    assert!(left.len() >= 254, "{left:?}");
+    assert!(left.len() >= 532, "{left:?}");
 
     let wrong: Vec<String> = (runs.par_iter().enumerate())
         .filter_map(|(at, (case, expected))| {

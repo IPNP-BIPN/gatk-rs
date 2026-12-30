@@ -612,6 +612,7 @@ mod tests {
         let shard = [SimpleInterval::new("chr1", 1, 20_000).unwrap()];
         let shards = make_read_shards(&shard, 100, &header).unwrap();
         let downsampler = Downsampler {
+            exists: true,
             new_batch: &|_, previous, next| previous.alignment_start != next.alignment_start,
             run: &|reads, random| positional_downsample_with(reads, 3, random, false),
         };
