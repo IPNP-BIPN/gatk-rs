@@ -546,7 +546,7 @@ def read_output(out_dir, row_args=()):
         if name.endswith((".vcf.gz", ".vcf.bgz")) and raw[:2] == b"\x1f\x8b":
             # A block compressed VCF whose header holds the run's wall clock: its blocks cannot be
             # compared, so the text is, with the date masked. One without a date stays binary.
-            text = gzip.decompress(raw).decode("utf-8", "replace")
+            text = inflated(raw).decode("utf-8", "replace")
             if COMMAND_LINE_DATE.search(text) and note("start-time"):
                 digest = hashlib.sha256(without_start_time(text).encode()).hexdigest()
                 parts.append(f"{name}: BGZF TEXT sha256={digest} (command line date masked)")
@@ -691,6 +691,13 @@ def md5_of_compressed(path, raw):
     return f"MD5 of {hashed.name} {'matches it' if right else 'DOES NOT MATCH IT'}{text[32:] if right else ''}"
 
 
+def inflated(raw):
+    """`gzip.decompress`, which in CI's Python 3.14.4 copies what is left of the file at each member."""
+    import io
+
+    return gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
+
+
 def bgzf_block_starts(raw):
     """Each BGZF block's address mapped to where its text starts once inflated, plus the end."""
     starts, at, text = {}, 0, 0
@@ -721,7 +728,7 @@ def bgzf_content(path, raw):
             stem = stem[: -len(extension)]
             candidates = [path.with_name(stem), path.with_name(f"{stem}.bam")]
             indexed = next((c for c in candidates if c.is_file()), None)
-            body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
+            body = inflated(raw) if raw[:4] == BGZF_MAGIC else raw
             if indexed is None:
                 return f"INDEX CONTENT sha256={hashlib.sha256(body).hexdigest()} (inflated; indexes an input)"
             whole = indexed.read_bytes()
@@ -742,7 +749,7 @@ def bgzf_content(path, raw):
             # are judged inflated, the tail as written.
             end = max(bgzf_block_starts(raw))
             try:
-                body = gzip.decompress(raw[:end]) + raw[end:]
+                body = inflated(raw[:end]) + raw[end:]
             except (gzip.BadGzipFile, EOFError):
                 return None  # a truncated block: judged as the bytes it is
             return (f"BGZF CONTENT sha256={hashlib.sha256(body).hexdigest()} bytes={len(body)} "
@@ -758,7 +765,7 @@ def command_line_dates(raw):
     after it moves with it; `resolved_index` takes the date's own length out.
     """
     dates = [(m.end(2) - 1, m.end(2) - 1 - m.end(1)) for m in COMMAND_LINE_DATE.finditer(
-        gzip.decompress(raw).decode("latin-1"))]
+        inflated(raw).decode("latin-1"))]
     return dates if dates and note("start-time") else []
 
 
@@ -883,12 +890,11 @@ def book_keeping_numbered(raw, tiles):
     length, by name, which gives how long that tail is. A list belongs to a file all of whose
     streams it names. None when it belongs to none, or when a file is left that no list names.
     """
-    import gzip
 
     if "__coords.tdb" not in tiles:
         return None
     try:
-        plain = gzip.decompress(raw)
+        plain = inflated(raw)
     except (OSError, EOFError, zlib.error):
         return None
     var = [tiles[leaf] for leaf in sorted(tiles) if leaf.endswith("_var.tdb")]
@@ -1057,9 +1063,8 @@ def traversals_unordered(raw):
     orientation, and its sequence reverse-complemented. The lesser of the two spellings stands for
     both. A FASTA record's `_t<n>` counter follows the order, so it is replaced by `_t*`.
     """
-    import gzip
 
-    data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+    data = inflated(raw) if raw[:2] == b"\x1f\x8b" else raw
     text = data.decode("utf-8")
     lines = text.split("\n")
     if lines and lines[0].startswith("H\t"):
@@ -1118,12 +1123,11 @@ def tar_gz_members(raw):
     already differ in the archive's bytes. What the tool decides is which members there are and
     what each holds, so that is what is compared.
     """
-    import gzip
     import io
     import tarfile
 
     try:
-        archive = tarfile.open(fileobj=io.BytesIO(gzip.decompress(raw)), mode="r:")
+        archive = tarfile.open(fileobj=io.BytesIO(inflated(raw)), mode="r:")
     except (OSError, tarfile.TarError) as error:
         digest = hashlib.sha256(raw).hexdigest()
         return f"BINARY sha256={digest} bytes={len(raw)} (not a tar.gz: {error})"

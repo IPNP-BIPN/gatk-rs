@@ -130,6 +130,17 @@ def bgzf_block(data, level):
             + body + zlib.crc32(data).to_bytes(4, "little") + len(data).to_bytes(4, "little"))
 
 
+# `gzip.decompress` in CI's Python 3.14.4 is quadratic in the blocks: 90 minutes of HaplotypeCaller's job at scale.
+assert "gzip.decompress(" not in (HERE / "run_array.py").read_text()
+blocks = bgzf_block(b"one\n", 2) + bgzf_block(b"two\n", 6) + eof
+assert run_array.inflated(blocks) == run_array.inflated(blocks + bytes(9)) == b"one\ntwo\n" and run_array.inflated(b"") == b""
+for damaged, error in ((blocks[:-30], EOFError), (blocks + b"tail", OSError)):
+    try:
+        run_array.inflated(damaged)
+        raise AssertionError("a damaged file was accepted")
+    except error:
+        pass
+
 with tempfile.TemporaryDirectory() as tmp:
     judged = []
     for level in (1, 9):
