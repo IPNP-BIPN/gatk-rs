@@ -710,6 +710,99 @@ def bgzf_block_starts(raw):
     return starts
 
 
+def tabix_bin(start, end):
+    """`GenomicIndexUtil.regionToBin`: the smallest bin that holds [start, end), counted from 0."""
+    for shift, first in ((14, 4681), (17, 585), (20, 73), (23, 9), (26, 1)):
+        if start >> shift == (end - 1) >> shift:
+            return first + (start >> shift)
+    return 0
+
+
+def recut_bins(path, names, moved, cuts):
+    """The bins htsjdk's `BinningIndexBuilder` gives the VCF at `path` for each list of block starts
+    in `cuts`, as `resolved_index` writes them, `linear` closing each contig's. Positions are `moved` back.
+    None for a record on a contig that is not in the index's `names`.
+
+    `Bin.addChunk` lengthens a bin's last chunk where the block it ends in is the one the record starts in.
+    """
+    answers = [[] for _ in cuts]
+    held = [{} for _ in cuts]
+    blocks = [0 for _ in cuts]
+    contig, seen, at = None, 0, -moved
+
+    def close():
+        for answer, bins in zip(answers, held):
+            answer.extend(sorted(f"bin {number} " + " ".join(f"{a}-{b}" for a, b, _ in chunks)
+                                 for number, chunks in bins.items()))
+            bins.clear()
+
+    with gzip.open(path, "rb") as lines:
+        for line in lines:
+            start, at = at, at + len(line)
+            if line.startswith(b"#"):
+                continue
+            chrom, pos, _, ref, _, _, _, info = line.split(b"\t", 8)[:8]
+            if chrom != contig:
+                close()
+                if chrom not in names:
+                    return None
+                number = names.index(chrom)
+                for answer in answers:
+                    answer.extend(["linear"] * (number - seen))
+                contig, seen = chrom, number
+            told = INFO_END.search(info)
+            begin = int(pos) - 1
+            number = tabix_bin(begin, int(told[1]) if told else begin + len(ref))
+            for side, cut in enumerate(cuts):
+                block = blocks[side]
+                while block + 1 < len(cut) and cut[block + 1] <= start:
+                    block += 1
+                chunks = held[side].setdefault(number, [])
+                joins = chunks and chunks[-1][2] == block
+                while block + 1 < len(cut) and cut[block + 1] <= at:
+                    block += 1
+                blocks[side] = block
+                if joins:
+                    chunks[-1][1:] = at, block
+                else:
+                    chunks.append([start, at, block])
+    close()
+    for answer in answers:
+        answer.extend(["linear"] * (len(names) - seen))
+    return answers
+
+
+def same_tabix_but_cuts(reference, port):
+    """Whether the port's `.tbi`, computed again with the reference's block cuts, is the reference's.
+
+    noodles cuts a block at 65,495 bytes of text and htsjdk at 65,498, and which chunks a bin joins
+    follows the cuts. So the bins computed from the port's VCF must be the port's with the port's cuts and
+    the reference's with the reference's, chunk for chunk, and all else in the two indexes the same.
+    """
+    sides = []
+    for path in (reference, port):
+        indexed = path.with_name(path.name.removesuffix(".tbi"))
+        if not indexed.name.endswith(".vcf.gz") or not indexed.is_file():
+            return False
+        whole, body = indexed.read_bytes(), path.read_bytes()
+        body = inflated(body) if body[:4] == BGZF_MAGIC else body
+        starts, dates = bgzf_block_starts(whole), command_line_dates(whole)
+        lines = resolved_index(".tbi", body, starts, dates).split("\n")
+        cuts = sorted({text - sum(length for end, length in dates if end <= text) for text in starts.values()})
+        size = int.from_bytes(body[32:36], "little")
+        sides.append({"cuts": cuts, "names": body[36:36 + size].split(b"\0")[:-1],
+                      "moved": sum(length for _, length in dates),
+                      "rest": [line for line in lines if not line.startswith("bin ")],
+                      "bins": [line.split(" ", 1)[0] if line.startswith("linear") else line
+                               for line in lines if line.startswith(("bin ", "linear"))]})
+    ours, theirs = sides[1], sides[0]
+    if ours["rest"] != theirs["rest"]:
+        return False
+    again = recut_bins(port.with_name(port.name.removesuffix(".tbi")), ours["names"], ours["moved"],
+                       [theirs["cuts"], ours["cuts"]])
+    return again == [theirs["bins"], ours["bins"]]
+
+
 def bgzf_content(path, raw):
     """A BGZF file or an index of one judged by what it holds (htsjdk-rs decision 0055).
 
@@ -1105,6 +1198,7 @@ STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
 # every MAF, with a space after the `##`. A date of an earlier year is not this run's: the tool copied
 # it from its input's header, and it is compared as written.
 THIS_YEAR = (datetime.now(timezone.utc) - timedelta(days=1)).year
+INFO_END = re.compile(rb"(?:^|;)END=(\d+)")
 COMMAND_LINE_DATE = re.compile(r'^(## ?GATKCommandLine=<.*?Date=")(?![^"]*\b(?:%s)\b)[^"]*(")'
                                % "|".join(map(str, range(2009, THIS_YEAR))), re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern

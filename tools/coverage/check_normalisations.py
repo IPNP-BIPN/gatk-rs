@@ -261,6 +261,52 @@ assert "virtual offsets resolved" in reference[0] and "start-time" in reference[
 assert reference[0] == dated_tabix(b"10:00 PM", True)[0] == dated_tabix(b"10:00 PM", False)[0]
 assert reference[0] != dated_tabix(b"9:00 PM", True, offset=1)[0]
 
+# noodles cuts a block at 65,495 bytes of text and htsjdk at 65,498, and htsjdk joins two chunks of a bin
+# where one block holds the end of the first and the start of the second: one text has two right indexes.
+# Each is right for its own cuts only, and an index wrong for them, on either side, still differs.
+def recut_tabix(folder, cut, bins, date=b"9:00 PM", linear=0):
+    """A VCF of two blocks, cut `cut` bytes into its second record, and a `.tbi` of `bins`, whose chunks
+    are (first record, last record)."""
+    head = b'##GATKCommandLine=<ID=X,Date="' + date + b'">\n#CHROM\n'
+    lines = [b"1\t%d\t.\tA\t<X>\t.\t.\t%s\n" % line for line in ((5, b"DP=1"), (6, b"DP=1;END=20000"), (7, b"END=7"))]
+    text = head + b"".join(lines)
+    at = [len(head) + sum(map(len, lines[:i])) for i in range(4)]
+    cut += at[1]
+    blocks = [bgzf_block(text[:cut], 6), bgzf_block(text[cut:], 6)]
+    virtual = lambda p: (p if p < cut else (len(blocks[0]) << 16) + p - cut).to_bytes(8, "little")  # noqa: E731
+    ints = lambda *values: b"".join(v.to_bytes(4, "little") for v in values)  # noqa: E731
+    index = b"TBI\1" + ints(1, 2, 1, 2, 0, 35, 0, 2) + b"1\0" + ints(len(bins))
+    for bin_id, chunks in bins.items():
+        index += ints(bin_id, len(chunks)) + b"".join(virtual(at[a]) + virtual(at[b + 1]) for a, b in chunks)
+    index += ints(2) + virtual(at[linear]) + virtual(at[1])
+    folder.mkdir(exist_ok=True)
+    (folder / "o.vcf.gz").write_bytes(b"".join(blocks))
+    (folder / "o.vcf.gz.tbi").write_bytes(bgzf_block(index, 6))
+    return folder / "o.vcf.gz.tbi"
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    parted, joined = {4681: [(0, 0), (2, 2)], 585: [(1, 1)]}, {4681: [(0, 2)], 585: [(1, 1)]}
+    # Within the second record's 31 bytes, or past them, where the first block holds the third one's start.
+    inside, after = 9, 45
+    same = lambda gatk, port: run_array.same_tabix_but_cuts(  # noqa: E731
+        recut_tabix(Path(tmp) / "gatk", *gatk), recut_tabix(Path(tmp) / "port", *port))
+    assert same((after, joined), (inside, parted)) and same((inside, parted), (after, joined))
+    assert same((after, joined), (inside, parted, b"10:00 PM"))
+    for wrong in ({4681: [(0, 2)], 585: [(1, 1)]}, {4681: [(0, 0)], 585: [(1, 1)]},
+                  {4681: [(0, 0), (2, 2)], 585: [(1, 2)]}, {4681: [(0, 0), (2, 2)]}):
+        assert not same((after, joined), (inside, wrong)), wrong
+    assert not same((after, parted), (inside, parted))
+    assert not same((after, joined), (inside, parted, b"9:00 PM", 1))
+    # What the scale run calls the two files.
+    sys.path.insert(0, str(HERE.parent / "speed"))
+    import bench  # noqa: E402
+    for port_bins, equal in ((parted, True), ({4681: [(0, 0)], 585: [(1, 1)]}, False)):
+        recut_tabix(Path(tmp) / "oracle", after, joined)
+        recut_tabix(Path(tmp) / "port", inside, port_bins)
+        files = bench.compare_step(Path(tmp))
+        assert {name: f["equal"] for name, f in files.items()} == {"o.vcf.gz": True, "o.vcf.gz.tbi": equal}, files
+
 # A measurement names the rows it was made on: another argument in one of them, or an entry written
 # before there was a digest whose count is another, is a measurement of an older array.
 with tempfile.TemporaryDirectory() as tmp:

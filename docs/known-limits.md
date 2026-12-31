@@ -463,6 +463,9 @@ with no write-time regression. noodles-bgzf also cuts its blocks at 65,495 bytes
 (measured on a GVCF of 2.2 MB, 36 blocks in both). `VariantStreamWriter` (htsjdk_bgzf with the GKL deflater, used by
 SelectVariants) writes GKL's bytes until the noodles migration moves it. Goldens and the scale
 run compare decompressed content, not compressed bytes.
+Which chunks a `.tbi` joins follows the block cuts too, so
+the scale run computes the port's index again with GATK's cuts and wants GATK's, chunk for chunk
+(`same_tabix_but_cuts`).
 
 ## Platforms
 

@@ -664,7 +664,8 @@ def compare_step(here):
             entry["equal"] = False
             entry["missing_on"] = "port" if a.exists() else "reference"
         else:
-            entry["equal"] = entry["oracle"] == entry["port"] or one_file(a) == one_file(b)
+            entry["equal"] = (entry["oracle"] == entry["port"] or one_file(a) == one_file(b)
+                              or name.endswith(".tbi") and run_array.same_tabix_but_cuts(a, b))
             if not entry["equal"]:
                 entry["first_difference"] = first_difference(a, b)
         files[name] = entry
