@@ -1494,7 +1494,9 @@ public class EdgesDump {
         if (told >= -1) {
             to.putInt(told);
             for (int contig = 1; contig <= written; contig++) {
-                to.put(("chr" + contig + "\0").getBytes(StandardCharsets.UTF_8)).putInt(400_000 + contig);
+                // One past those told is read as a count, for which GATK makes room: "chr2" would ask for 4 GB.
+                final String name = contig > told ? "\1\1\1\1" : "chr" + contig;
+                to.put((name + "\0").getBytes(StandardCharsets.UTF_8)).putInt(400_000 + contig);
             }
         }
         to.put(index, rest, index.length - rest);
