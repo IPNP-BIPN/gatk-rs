@@ -951,6 +951,25 @@ pub fn fit(
     })
 }
 
+/// An array of names as numpy prints one, a line of 75 characters at most.
+/// shortcut: a name that holds a quote or a control character is not escaped as `repr` would.
+fn numpy_text(names: &[String]) -> String {
+    let (mut out, mut width) = (String::from("["), 1);
+    for (at, name) in names.iter().enumerate() {
+        let word = name.chars().count() + 2;
+        if at > 0 && width + 1 + word > 74 {
+            out.push_str("\n ");
+            width = 1;
+        } else if at > 0 {
+            out.push(' ');
+            width += 1;
+        }
+        out.push_str(&format!("'{name}'"));
+        width += word;
+    }
+    out + "]"
+}
+
 /// `scorer_lambda`: the annotation names checked, the rows imputed, and `clf.score_samples`.
 pub fn score_samples(
     scorer: &Scorer,
@@ -959,9 +978,9 @@ pub fn score_samples(
 ) -> Result<Vec<f64>, String> {
     if annotation_names != scorer.annotation_names {
         return Err(format!(
-            "Input annotation names ({annotation_names:?}) must be identical to those used to \
-             train the scorer ({:?}).",
-            scorer.annotation_names
+            "Input annotation names ({}) must be identical to those used to train the scorer ({}).",
+            numpy_text(annotation_names),
+            numpy_text(&scorer.annotation_names)
         ));
     }
     let x = imputed_float32(rows, &scorer.statistics)?;
@@ -1052,5 +1071,21 @@ mod tests {
         let scores = score_samples(&forest.scorer(), &names, &rows).unwrap();
         assert!(scores.iter().all(|s| *s < 0.0 && *s > -1.0));
         assert!(score_samples(&forest.scorer(), &["A".to_string()], &rows).is_err());
+    }
+
+    /// Measured with the 1.26.2 of the 4.7.0.0 image.
+    #[test]
+    fn names_print_as_an_array_of_numpy_does() {
+        let names: Vec<String> = (0..20)
+            .map(|n| format!("ANN{n}_{}", "x".repeat(n % 7)))
+            .collect();
+        let expected = "['ANN0_' 'ANN1_x' 'ANN2_xx' 'ANN3_xxx' 'ANN4_xxxx' 'ANN5_xxxxx'\n \
+            'ANN6_xxxxxx' 'ANN7_' 'ANN8_x' 'ANN9_xx' 'ANN10_xxx' 'ANN11_xxxx'\n \
+            'ANN12_xxxxx' 'ANN13_xxxxxx' 'ANN14_' 'ANN15_x' 'ANN16_xx' 'ANN17_xxx'\n \
+            'ANN18_xxxx' 'ANN19_xxxxx']";
+        assert_eq!(numpy_text(&names), expected);
+        let long = "a".repeat(80);
+        let two = [long.clone(), "b".to_string()];
+        assert_eq!(numpy_text(&two), format!("['{long}'\n 'b']"));
     }
 }

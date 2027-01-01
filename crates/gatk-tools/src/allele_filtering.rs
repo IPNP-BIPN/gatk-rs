@@ -23,6 +23,7 @@
 //! marginalised matrix are a `HashMap`'s keys too, which decides which of them Mutect2's prior
 //! takes as the first.
 
+use gatk_engine::caller_errors::AsException;
 use std::collections::BTreeSet;
 
 use htsjdk_bam::record::BamRecord;
@@ -132,9 +133,7 @@ pub fn filter_alleles(
     for key in &keys {
         haplotype_allele_map.insert(key.clone(), ());
     }
-    haplotype_allele_map
-        .check()
-        .map_err(|e| format!("port limitation: {e:?}"))?;
+    haplotype_allele_map.check().map_err(|e| e.exception())?;
     let rows: Vec<usize> = haplotype_allele_map.keys().map(|k| k.index).collect();
     let mut columns: Vec<Event> = Vec::new();
     for &row in &rows {
@@ -252,9 +251,7 @@ pub fn filter_alleles(
     for key in eventual.keys() {
         subset.insert(key.clone(), ());
     }
-    subset
-        .check()
-        .map_err(|e| format!("port limitation: {e:?}"))?;
+    subset.check().map_err(|e| e.exception())?;
     let new_to_old: Vec<(Haplotype, Vec<Haplotype>)> = subset
         .keys()
         .map(|k| {
@@ -266,7 +263,7 @@ pub fn filter_alleles(
         .collect();
     let kept = likelihoods
         .marginalize(&new_to_old)
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.exception())?;
     let filtered_haplotype_count = (haplotypes.len() - new_to_old.len()) as i32;
     Ok(Filtered {
         likelihoods: kept,
@@ -295,7 +292,7 @@ impl Marginal {
         let alt_bases = alt.display_string().into_bytes();
         // `InverseAllele.of(alt, true)`: a reference allele, unequal to the alternate, hashed over
         // its own and the alternate's.
-        let inverse = Allele::create(&alt_bases, true).map_err(|e| format!("{e:?}"))?;
+        let inverse = Allele::create(&alt_bases, true).map_err(|e| e.exception())?;
         let alt_hash = allele_hash(&alt_bases, false);
         let inverse_hash = allele_hash(&alt_bases, true)
             .wrapping_mul(31)
@@ -312,7 +309,7 @@ impl Marginal {
             .collect();
         let order =
             gatk_engine::java_hash::hash_map_order(&[(0usize, alt_hash), (1usize, inverse_hash)])
-                .map_err(|e| format!("port limitation: {e:?}"))?;
+                .map_err(|e| e.exception())?;
         let mut new_to_old: Vec<(Allele, Vec<Haplotype>)> = Vec::new();
         for which in &order {
             if *which == 0 {
@@ -326,7 +323,7 @@ impl Marginal {
         Ok(Marginal {
             likelihoods: likelihoods
                 .marginalize(&new_to_old)
-                .map_err(|e| format!("{e:?}"))?,
+                .map_err(|e| e.exception())?,
             allele_index,
             inverse_index,
         })
@@ -389,14 +386,14 @@ impl Marginal {
                     0.0
                 } else {
                     crate::mutect2::log_evidence(&matrix, &pseudocounts(2))
-                        .map_err(|e| format!("{e:?}"))?
+                        .map_err(|e| e.exception())?
                 };
                 let without: Vec<Vec<f64>> = vec![matrix[self.inverse_index].clone()];
                 let with_out = if empty {
                     0.0
                 } else {
                     crate::mutect2::log_evidence(&without, &pseudocounts(1))
-                        .map_err(|e| format!("{e:?}"))?
+                        .map_err(|e| e.exception())?
                 };
                 Ok((10.0 * (-with_all + with_out)) as i32)
             }
@@ -492,7 +489,7 @@ fn write_interaction_graph(
     model: FilterModel,
 ) -> Result<(), String> {
     let haplotype_count = likelihoods.number_of_alleles();
-    let limitation = |e: gatk_engine::java_hash::HashOrderError| format!("port limitation: {e:?}");
+    let limitation = |e: gatk_engine::java_hash::HashOrderError| e.exception();
     // `alleleHaplotypeMap`: the group's alleles in the order the haplotypes first carry them.
     let mut carriers: JavaHashMap<EventKey, Vec<usize>> = JavaHashMap::new();
     for (h, haplotype_events) in events.iter().enumerate().take(haplotype_count) {

@@ -94,8 +94,8 @@ public class VariantAnnotatorDump {
                 site(3000, ".", "C", "A", "PASS", "AC=9;AF=0.45;NOTE=third")));
         final Path resourcePath = write(dir, "resource.vcf", resource);
         // The resource is QUERIED by interval, so it needs an index beside it.
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(resourcePath.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(resourcePath.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(resourcePath,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(resourcePath);
         System.out.printf("vcf\tresource=%s%n", ReferenceQueryDump.escape(resource));
 
         run(dir, "one-expression", inputPath, fasta,

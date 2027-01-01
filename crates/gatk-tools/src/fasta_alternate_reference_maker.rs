@@ -25,17 +25,20 @@
 //! inventing a base: `fasta-alternate-reference-maker`'s golden carries the exception, so this is
 //! measured behaviour and not a guess about intent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 
-use htsjdk_bam::fasta_writer::{FastaOutputs, FastaReferenceWriter};
-use htsjdk_vcf::variant::VariantContext;
+use htsjdk_bam::fasta_writer::FastaOutputs;
+use htsjdk_vcf::genotypes_context::GenotypeError;
+use htsjdk_vcf::variant::{Genotype, VariantContext};
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::IntervalArguments;
 use gatk_engine::reference::ReferenceFileSource;
 
-use crate::fasta_reference_maker::MakerError;
-use crate::reference_walker::{self};
+use crate::fasta_reference_maker::{self as maker, MakerError};
+use crate::fasta_writer::FastaWriter;
+use crate::reference_walker;
 
 /// `FastaAlternateReferenceMaker.EMPTY_BASE`, which is a space and not an empty string.
 pub const EMPTY_BASE: u8 = b' ';
@@ -195,18 +198,17 @@ fn iupac_base(alleles: &[String]) -> Vec<u8> {
 }
 
 /// The genotype of one sample, as this tool reads it.
-fn genotype_alleles(variant: &VariantContext, sample: &str) -> Option<Vec<String>> {
-    variant
-        .genotypes
-        .iter()
-        .find(|genotype| genotype.sample_name == sample)
-        .map(|genotype| {
-            genotype
-                .alleles
-                .iter()
-                .map(|allele| allele.base_string())
-                .collect()
-        })
+fn genotype_alleles(
+    variant: &VariantContext,
+    sample: &str,
+) -> Result<Option<Vec<String>>, GenotypeError> {
+    let genotypes = variant.genotypes.try_get()?;
+    let named = |genotype: &&Genotype| genotype.sample_name == sample;
+    Ok(genotypes.iter().find(named).map(|genotype| {
+        (genotype.alleles.iter())
+            .map(|allele| allele.base_string())
+            .collect()
+    }))
 }
 
 /// The arguments this tool adds to the maker's.
@@ -251,17 +253,99 @@ pub fn run(
     let resolved =
         reference_walker::traversal_intervals(intervals, &reference_walker::dictionary(reference))
             .map_err(|error| AlternateError::Maker(MakerError::Traversal(error)))?;
-    run_over(
+    check_arguments(arguments, samples).map_err(AlternateError::Argument)?;
+    let mut sites = Sites::default();
+    for variant in variants {
+        (sites.call(variant, arguments.iupac_sample.as_deref()))
+            .expect("genotypes parsed with their records");
+    }
+    for variant in arguments.mask.into_iter().flatten() {
+        sites.mask(variant);
+    }
+    let mut fasta = Vec::new();
+    let outputs = run_over(
         reference,
         &resolved,
         bases_per_line,
-        variants,
-        arguments,
-        samples,
-    )
+        &sites,
+        arguments.mask_priority,
+        &mut fasta,
+    )?;
+    Ok(FastaOutputs { fasta, ..outputs })
 }
 
-/// The same run over intervals somebody else resolved.
+/// What the called variants and the mask say of each locus, by contig and position.
+#[derive(Default)]
+pub struct Sites {
+    at: HashMap<String, BTreeMap<i32, Site>>,
+}
+
+#[derive(Default)]
+struct Site {
+    /// The first record there that the tool applies, in the file's order.
+    change: Option<Change>,
+    /// `isMasked`: any SNP of the mask there, filtered or not.
+    masked: bool,
+}
+
+enum Change {
+    /// The next bases go, not this one.
+    Delete(i32),
+    Write(Vec<u8>),
+    /// The alleles of the `--use-iupac-sample` genotype.
+    Genotype(Vec<String>),
+}
+
+impl Sites {
+    fn site(&mut self, variant: &VariantContext) -> &mut Site {
+        if !self.at.contains_key(&variant.contig) {
+            self.at.insert(variant.contig.clone(), BTreeMap::new());
+        }
+        let contig = self.at.get_mut(&variant.contig).expect("just inserted");
+        contig.entry(variant.start as i32).or_default()
+    }
+
+    /// The next record of `--variant`, refused when the genotype it is read for does not parse.
+    pub fn call(
+        &mut self,
+        variant: &VariantContext,
+        iupac_sample: Option<&str>,
+    ) -> Result<(), GenotypeError> {
+        if variant.is_filtered() {
+            return Ok(());
+        }
+        let change = if is_simple_deletion(variant) {
+            Change::Delete(variant.alleles[0].base_string().len() as i32 - 1)
+        } else if is_simple_insertion(variant) || is_snp(variant) {
+            // `getGenotype` returning null is a `Utils.nonNull` failure upstream; nothing in a
+            // decoded VCF reaches it, because every record carries every sample.
+            let genotype = match iupac_sample.filter(|_| !is_simple_insertion(variant)) {
+                Some(sample) => genotype_alleles(variant, sample)?,
+                None => None,
+            };
+            match genotype {
+                Some(alleles) => Change::Genotype(alleles),
+                None => Change::Write(
+                    first_concrete_alternate(variant)
+                        .map_or_else(|| vec![EMPTY_BASE], String::into_bytes),
+                ),
+            }
+        } else {
+            return Ok(());
+        };
+        self.site(variant).change.get_or_insert(change);
+        Ok(())
+    }
+
+    /// The next record of `--snp-mask`.
+    pub fn mask(&mut self, variant: &VariantContext) {
+        if is_snp(variant) {
+            self.site(variant).masked = true;
+        }
+    }
+}
+
+/// The same run over intervals somebody else resolved, the FASTA going to `out`.
 ///
 /// It exists for the reason [`crate::fasta_reference_maker::run_over`] does: a command line
 /// resolves `-L` against the BEST available dictionary, which a `--sequence-dictionary` outranks
@@ -270,185 +354,70 @@ pub fn run_over(
     reference: &mut ReferenceFileSource,
     intervals: &[SimpleInterval],
     bases_per_line: usize,
-    variants: &[VariantContext],
-    arguments: &AlternateArguments,
-    samples: &[String],
+    sites: &Sites,
+    mask_priority: bool,
+    out: impl Write,
 ) -> Result<FastaOutputs, AlternateError> {
-    // `onTraversalStart` calls `super.onTraversalStart()` FIRST, and the maker's builds the
-    // writer. So a width the writer refuses is refused before either of this tool's own checks,
-    // and -- the other way round -- a run refused by those checks has already opened its three
-    // files and leaves them behind.
-    let mut writer = FastaReferenceWriter::new(bases_per_line, true)
-        .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))?;
-
-    check_arguments(arguments, samples).map_err(AlternateError::Argument)?;
-
-    // Each base used to ask every record (64 M bases times the whole VCF on chr20). Records at one
-    // locus keep their file order, which decides which of them applies.
-    let mut at: HashMap<(&str, i32), Vec<&VariantContext>> = HashMap::new();
-    for variant in variants {
-        at.entry((variant.contig.as_str(), variant.start as i32))
-            .or_default()
-            .push(variant);
-    }
-    let masked: Option<HashSet<(&str, i32)>> = arguments.mask.map(|mask| {
-        mask.iter()
-            .map(|variant| (variant.contig.as_str(), variant.start as i32))
-            .collect()
-    });
-    let lookups = Lookups {
-        at: &at,
-        masked: masked.as_ref(),
-    };
-
-    let mut deletion_bases_remaining = 0i32;
-    let mut count = 0usize;
-    let mut last: Option<SimpleInterval> = None;
-    let mut start_position = 0;
-    let mut sequence: Vec<u8> = Vec::new();
-
-    reference_walker::for_each_applied(
-        reference,
-        intervals,
-        |locus: &SimpleInterval| locus.clone(),
-        |error| AlternateError::Maker(MakerError::Traversal(error)),
-        |call| {
-            let interval = call.window;
-            let bases = handle_position(
-                &interval,
-                call.bases[0],
-                &lookups,
-                arguments,
+    let mut writer = FastaWriter::new(out, bases_per_line).map_err(AlternateError::Maker)?;
+    let mut deletion_bases_remaining = 0;
+    for (index, sequence) in maker::sequences(intervals).enumerate() {
+        writer
+            .start(&(index + 1).to_string(), &maker::description(sequence))
+            .map_err(AlternateError::Maker)?;
+        reference_walker::for_each_run(reference, sequence, |contig, start, bases| {
+            append_run(
+                &mut writer,
+                sites.at.get(contig),
+                mask_priority,
                 &mut deletion_bases_remaining,
-            );
-
-            // `apply`: an empty answer advances the position without adding a base, which keeps the
-            // sequence unbroken across a deletion rather than starting a new one after it.
-            let new_sequence = match &last {
-                None => true,
-                Some(previous) => !within_distance_of(previous, &interval),
-            };
-            if new_sequence {
-                if last.is_some() {
-                    finalize(
-                        &mut writer,
-                        count,
-                        &last,
-                        start_position,
-                        &sequence,
-                        bases_per_line,
-                    )?;
-                }
-                count += 1;
-                start_position = interval.start;
-                sequence.clear();
-            }
-            last = Some(interval);
-            sequence.extend_from_slice(&bases);
-            Ok(())
-        },
-    )?;
-
-    if last.is_some() {
-        finalize(
-            &mut writer,
-            count,
-            &last,
-            start_position,
-            &sequence,
-            bases_per_line,
-        )?;
+                start,
+                bases,
+            )
+        })
+        .map_err(AlternateError::Maker)?;
     }
-
-    writer
-        .close()
-        .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))
+    writer.close().map_err(AlternateError::Maker)
 }
 
-/// `handlePosition`: what this locus contributes.
-/// The records and the mask, by (contig, start).
-struct Lookups<'a> {
-    at: &'a HashMap<(&'a str, i32), Vec<&'a VariantContext>>,
-    masked: Option<&'a HashSet<(&'a str, i32)>>,
-}
-
-fn handle_position(
-    interval: &SimpleInterval,
-    base: u8,
-    lookups: &Lookups,
-    arguments: &AlternateArguments,
+/// `handlePosition` at each locus of `bases`, the first of which is `start`. One that no record
+/// starts at contributes its own base, unless a deletion before it took it.
+fn append_run<W: Write>(
+    writer: &mut FastaWriter<W>,
+    sites: Option<&BTreeMap<i32, Site>>,
+    mask_priority: bool,
     deletion_bases_remaining: &mut i32,
-) -> Vec<u8> {
-    if *deletion_bases_remaining > 0 {
-        *deletion_bases_remaining -= 1;
-        return Vec::new();
-    }
-
-    if arguments.mask_priority && is_masked(interval, lookups.masked) {
-        return vec![b'N'];
-    }
-
-    let here = lookups.at.get(&(interval.contig.as_str(), interval.start));
-    for variant in here.into_iter().flatten() {
-        if variant.is_filtered() {
+    start: i32,
+    bases: &[u8],
+) -> Result<(), MakerError> {
+    let mut rest = bases;
+    let mut at = start;
+    let end = start + bases.len() as i32;
+    for (&position, site) in sites.into_iter().flat_map(|sites| sites.range(start..end)) {
+        let (before, from_here) = rest.split_at((position - at) as usize);
+        writer.append(undeleted(before, deletion_bases_remaining))?;
+        let (here, after) = from_here.split_at(1);
+        (rest, at) = (after, position + 1);
+        if undeleted(here, deletion_bases_remaining).is_empty() {
             continue;
         }
-        if is_simple_deletion(variant) {
-            // The next n bases go, not this one.
-            *deletion_bases_remaining = variant.alleles[0].base_string().len() as i32 - 1;
-            return vec![base];
-        }
-        if is_simple_insertion(variant) || is_snp(variant) {
-            let allele = first_concrete_alternate(variant).unwrap_or_else(|| {
-                String::from_utf8(vec![EMPTY_BASE]).expect("a space is a string")
-            });
-            if is_simple_insertion(variant) {
-                return allele.into_bytes();
+        match &site.change {
+            _ if site.masked && mask_priority => writer.append(b"N"),
+            Some(Change::Delete(following)) => {
+                *deletion_bases_remaining = *following;
+                writer.append(here)
             }
-            return match &arguments.iupac_sample {
-                Some(sample) => match genotype_alleles(variant, sample) {
-                    Some(alleles) => iupac_base(&alleles),
-                    // `getGenotype` returning null is a `Utils.nonNull` failure upstream; nothing
-                    // in a decoded VCF reaches it, because every record carries every sample.
-                    None => allele.into_bytes(),
-                },
-                None => allele.into_bytes(),
-            };
-        }
+            Some(Change::Write(allele)) => writer.append(allele),
+            Some(Change::Genotype(alleles)) => writer.append(&iupac_base(alleles)),
+            // The site is the mask's alone.
+            None => writer.append(b"N"),
+        }?;
     }
-
-    if !arguments.mask_priority && is_masked(interval, lookups.masked) {
-        return vec![b'N'];
-    }
-
-    vec![base]
+    writer.append(undeleted(rest, deletion_bases_remaining))
 }
 
-/// `isMasked`: any mask record starting at this locus, filtered or not.
-fn is_masked(interval: &SimpleInterval, masked: Option<&HashSet<(&str, i32)>>) -> bool {
-    masked.is_some_and(|masked| masked.contains(&(interval.contig.as_str(), interval.start)))
-}
-
-/// `finalizeSequence`, which is the maker's.
-fn finalize(
-    writer: &mut FastaReferenceWriter,
-    count: usize,
-    last: &Option<SimpleInterval>,
-    start_position: i32,
-    sequence: &[u8],
-    bases_per_line: usize,
-) -> Result<(), AlternateError> {
-    let last = last.as_ref().expect("a sequence is open");
-    let description = format!("{}:{}-{}", last.contig, start_position, last.end);
-    writer
-        .start_sequence_with(&count.to_string(), &description, bases_per_line)
-        .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))?;
-    writer
-        .append_bases(sequence)
-        .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))
-}
-
-/// `Locatable.withinDistanceOf(interval, 1)`.
-fn within_distance_of(left: &SimpleInterval, right: &SimpleInterval) -> bool {
-    left.contig == right.contig && left.start <= right.end + 1 && right.start <= left.end + 1
+/// `bases` less those the last deletion still takes.
+fn undeleted<'a>(bases: &'a [u8], deletion_bases_remaining: &mut i32) -> &'a [u8] {
+    let taken = bases.len().min(*deletion_bases_remaining as usize);
+    *deletion_bases_remaining -= taken as i32;
+    &bases[taken..]
 }

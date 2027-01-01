@@ -129,7 +129,7 @@ public class IndexFeatureFileDump {
     static Path writeCompressed(final Path dir, final String name, final String text)
             throws Exception {
         final Path file = dir.resolve(name);
-        try (BlockCompressedOutputStream out = new BlockCompressedOutputStream(file.toFile())) {
+        try (BlockCompressedOutputStream out = new BlockCompressedOutputStream(file.toString())) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
         }
         return file;

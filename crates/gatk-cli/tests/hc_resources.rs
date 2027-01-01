@@ -5,9 +5,10 @@
 //! and resource VCFs written from a first plain run's calls: `--dbsnp` alone, beside comparisons
 //! (untagged, tagged, the dbSNP file itself, and tagged `DB`, which is refused), in GVCF mode, and
 //! `--population-callset` in VCF, GVCF and base-pair-resolution mode, with and without reference
-//! samples assumed, and RampedHaplotypeCaller with all three. Each output is compared from its
-//! ##INFO and ##FORMAT lines to its last record; an untagged comparison is named by its absolute
-//! path, so the oracle's directory is read as this test's.
+//! samples assumed, and RampedHaplotypeCaller with all three. Then a callset of one record at a
+//! time, its AC, MLEAC and AN in every shape the priors read or refuse (4.7.0.0). Each output is
+//! compared from its ##INFO and ##FORMAT lines to its last record; an untagged comparison is named
+//! by its absolute path, so the oracle's directory is read as this test's.
 
 use gatk_corpus as corpus;
 
@@ -33,8 +34,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-hc-resources");
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -76,10 +77,16 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
     dir.join("input.bam").to_string_lossy().to_string()
 }
 
+/// The index the dump gave the file, without which GATK refuses to query it.
+fn index(path: &str) {
+    let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", path].map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("gatk-cli-hc-resources");
     let e2e_contigs: Vec<(&str, String)> = ["chr1", "chr2"]
         .iter()
         .map(|&contig| (contig, section(&text, "fasta", &format!("e2e:{contig}"))))
@@ -92,12 +99,14 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let resource = |name: &str| {
         let path = dir.join(format!("{name}.vcf"));
         std::fs::write(&path, section(&text, "vcf", name)).expect("a resource");
-        path.to_string_lossy().to_string()
+        let path = path.to_string_lossy().to_string();
+        index(&path);
+        path
     };
     let (db, co, po) = (resource("dbsnp"), resource("comp"), resource("population"));
     let (db, co, po) = (db.as_str(), co.as_str(), po.as_str());
     let gvcf = ["-ERC", "GVCF", "--sample-name", "s1", "-L", "chr1"];
-    let runs: Vec<Run<'_>> = vec![
+    let mut runs: Vec<Run<'_>> = vec![
         ("hc-plain", "HaplotypeCaller", e2e, vec![]),
         ("hc-dbsnp", "HaplotypeCaller", e2e, vec!["--dbsnp", db]),
         (
@@ -186,6 +195,17 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .concat(),
         ),
     ];
+    let callsets: Vec<(String, String)> = (text.lines())
+        .filter_map(|line| Some(line.strip_prefix("vcf\t")?.split_once('=')?.0))
+        .filter(|name| !["dbsnp", "comp", "population"].contains(name))
+        .map(|name| (format!("hc-population-{name}"), resource(name)))
+        .collect();
+    assert_eq!(callsets.len(), 18);
+    for (label, path) in &callsets {
+        let extra = "-ERC BP_RESOLUTION --sample-name s1 -L chr1:299-301".split(' ');
+        let extra = ["--population-callset", path].into_iter().chain(extra);
+        runs.push((label, "HaplotypeCaller", e2e, extra.collect()));
+    }
     let oracle_dir = "/work/hc-resources-dump/";
     let our_dir = format!("{}/", dir.to_string_lossy());
     for (case, tool, (bam, reference), extra) in runs {
@@ -208,8 +228,9 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .lines()
             .find_map(|line| line.strip_prefix(&format!("error\t{case}\t")));
         if let Some(refusal) = refusal {
-            let message = refusal.split_once(':').expect("a class and a message").1;
-            assert_ne!(outcome.status, 0, "{case} should be refused");
+            let (class, message) = refusal.split_once(':').expect("a class and a message");
+            let user = class == "org.broadinstitute.hellbender.exceptions.UserException";
+            assert_eq!(outcome.status, if user { 2 } else { 3 }, "{case}");
             assert!(
                 outcome.stderr.contains(message),
                 "{case}: {}",
@@ -234,5 +255,83 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             section(&text, "out", case).replace(oracle_dir, &our_dir),
             "{case}"
         );
+    }
+}
+
+/// A side file is asked for what overlaps each region, a kilobase ahead: a line the codec refuses
+/// ends the run there and nowhere else, and a file without an index at the first query.
+#[test]
+fn a_side_file_is_read_where_the_regions_are() {
+    let text = golden();
+    let dir = scratch("gatk-cli-hc-side-files");
+    let contigs: Vec<(&str, String)> = ["chr1", "chr2"]
+        .iter()
+        .map(|&contig| (contig, section(&text, "fasta", &format!("e2e:{contig}"))))
+        .collect();
+    let reference = write_reference(&dir, &contigs);
+    let bam = write_bam(&dir, &section(&text, "sam", "e2e"));
+    let side = dir.join("side.vcf").to_string_lossy().to_string();
+    let output = dir.join("out.vcf").to_string_lossy().to_string();
+    for (argument, name) in [
+        ("--dbsnp", "dbsnp"),
+        ("--comparison:truth", "comp"),
+        ("--population-callset", "population"),
+        ("--alleles", "comp"),
+    ] {
+        let plain = section(&text, "vcf", name);
+        let run = |side_text: &str| {
+            std::fs::write(&side, side_text).expect("a side file");
+            let args = [
+                "HaplotypeCaller",
+                "-I",
+                &bam,
+                "-O",
+                &output,
+                "-R",
+                &reference,
+                "-L",
+                "chr1",
+                argument,
+                &side,
+            ];
+            // A process of its own: the golden's runs draw from this one's generator.
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"));
+            let outcome = command.args(args).output().expect("a run");
+            let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+            let written = std::fs::read_to_string(&output).unwrap_or_default();
+            let records: Vec<String> = (written.lines())
+                .filter(|line| !line.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            (outcome.status.code(), stderr, records)
+        };
+        let (status, stderr, _) = run(&plain);
+        assert_eq!(status, Some(2), "{argument}: {stderr}");
+        assert!(
+            stderr.contains("must support random access to enable queries by interval"),
+            "{argument}: {stderr}"
+        );
+        index(&side);
+        let (status, stderr, called) = run(&plain);
+        assert_eq!(status, Some(0), "{argument}: {stderr}");
+        assert!(!called.is_empty());
+        // One base changed for another keeps the index right.
+        let (far, near) = ("chr2\t400\t", "chr1\t300\t");
+        let refused = |at: &str| {
+            let line = (plain.lines().find(|line| line.starts_with(at))).expect("a record");
+            let mut fields: Vec<&str> = line.split('\t').collect();
+            fields[4] = "Q";
+            plain.replacen(line, &fields.join("\t"), 1)
+        };
+        let (status, stderr, records) = run(&refused(far));
+        assert_eq!(status, Some(0), "{argument}: {stderr}");
+        assert_eq!(records, called, "{argument}");
+        let (status, stderr, _) = run(&refused(near));
+        assert_eq!(status, Some(3), "{argument}: {stderr}");
+        assert!(
+            stderr.contains("unparsable vcf record with allele Q"),
+            "{argument}: {stderr}"
+        );
+        std::fs::remove_file(format!("{side}.idx")).expect("the index");
     }
 }

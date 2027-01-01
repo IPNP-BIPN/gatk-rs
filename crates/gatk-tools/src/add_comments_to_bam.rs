@@ -89,10 +89,10 @@ pub fn add_comments(bam: &[u8], path: &str, comments: &[String]) -> Result<Vec<u
         path: path.to_string(),
     })?;
     let reader =
-        BamReader::new(&plain).map_err(|error| CommentError::Unreadable(format!("{error:?}")))?;
+        BamReader::new(&plain).map_err(|_| CommentError::Unreadable("no BAM".to_string()))?;
     let mut header: SamHeader = reader.header.text.clone();
     for comment in comments {
         header.add_comment(comment);
     }
-    reheader_bam(&header, bam).map_err(|error| CommentError::Unreadable(format!("{error:?}")))
+    reheader_bam(&header, bam).map_err(|_| CommentError::Unreadable("a damaged BAM".to_string()))
 }

@@ -29,6 +29,13 @@ DATA = "crates/*/tests/data"
 ARM64_REFERENCES = {
     "crates/gatk-engine/tests/data/read_threading_assembler.aarch64.txt.gz",
 }
+# The same again on an x86-64 CPU with AVX-512, which no suite can ask of its runner: from the
+# `validation-x86-1` artefact of x86-validation.yml's run 51758073545, which runs the dump there anew.
+AVX512_REFERENCES = {
+    "crates/gatk-tools/tests/data/gkl_pdhmm_avx512.txt.gz",
+}
+REFERENCES = {golden: ".aarch64" for golden in ARM64_REFERENCES}
+REFERENCES.update({golden: "_avx512" for golden in AVX512_REFERENCES})
 
 
 def committed_goldens():
@@ -84,11 +91,11 @@ def main():
     ]
     committed = committed_goldens()
 
-    undeclared = [g for g in committed if g not in declared and g not in ARM64_REFERENCES]
-    for golden in sorted(ARM64_REFERENCES):
+    undeclared = [g for g in committed if g not in declared and g not in REFERENCES]
+    for golden, host in sorted(REFERENCES.items()):
         # An exemption that outlives its file, or its x86-64 sibling's suite, exempts nothing real.
-        if golden not in committed or golden.replace(".aarch64", "") not in declared:
-            print(f"FAIL arm64 reference without a committed file and a declared sibling: {golden}")
+        if golden not in committed or golden.replace(host, "") not in declared:
+            print(f"FAIL {host[1:]} reference without a committed file and a declared sibling: {golden}")
             undeclared.append(golden)
     missing = sorted(g for g in declared if not (REPO / g).exists())
 
@@ -117,7 +124,8 @@ def main():
         by_status[suite["status"]] = by_status.get(suite["status"], 0) + len(suite["cases"])
     summary = " ".join(f"{status}={count}" for status, count in sorted(by_status.items()))
     print(f"goldens committed={len(committed)} declared={len(declared)} "
-          f"arm64-references={len(ARM64_REFERENCES)} ({summary})")
+          f"arm64-references={len(ARM64_REFERENCES)} avx512-references={len(AVX512_REFERENCES)} "
+          f"({summary})")
 
     return 1 if (undeclared or missing or collapsed) else 0
 

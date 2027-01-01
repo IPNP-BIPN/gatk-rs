@@ -103,6 +103,8 @@ pub enum DictionaryRefusal {
     Incompatible { message: String },
     /// `UserException$LexicographicallySortedSequenceDictionary`, which names one dictionary.
     LexicographicallySorted { name: String, contigs: String },
+    /// `Utils.nonNull`'s `IllegalArgumentException`: there is no dictionary to compare.
+    Undetected { name: String },
 }
 
 impl DictionaryRefusal {
@@ -115,6 +117,7 @@ impl DictionaryRefusal {
             DictionaryRefusal::LexicographicallySorted { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException$LexicographicallySortedSequenceDictionary"
             }
+            DictionaryRefusal::Undetected { .. } => "java.lang.IllegalArgumentException",
         }
     }
 
@@ -138,6 +141,10 @@ impl DictionaryRefusal {
                  You can use the ReorderSam utility to fix this problem: \
                  http://gatkforums.broadinstitute.org/discussion/58/companion-utilities-reordersam\n  \
                  {name} contigs = {contigs}"
+            ),
+            DictionaryRefusal::Undetected { name } => format!(
+                "Something went wrong with sequence dictionary detection, check that {name} has a \
+                 valid sequence dictionary"
             ),
         }
     }
@@ -304,6 +311,11 @@ pub fn compare(
         return Compatibility::NonCanonicalHumanOrder;
     }
 
+    // What everything below finds of two that agree contig by contig, which most do.
+    if !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equivalent(a, b)) {
+        return Compatibility::Identical;
+    }
+
     let common = common_contigs(a, b);
     if common.is_empty() {
         // Two EMPTY dictionaries land here as well: an empty intersection is an empty
@@ -366,9 +378,10 @@ pub fn incompatible_message(
 
 /// `validateDictionaries`: `Ok` where the reference returns, and the refusal where it throws.
 ///
-/// The Java's `Utils.nonNull` checks on the two dictionaries have no counterpart: a slice cannot
-/// be null. `require_superset` only changes `COMMON_SUBSET`, and `check_contig_ordering` only
-/// what `compare` can return.
+/// Of the two dictionaries that `Utils.nonNull` checks, only a reference's can be null here: it is
+/// where its file names no contig (`ReferenceSequenceFileFactory.loadDictionary`).
+/// `require_superset` only changes `COMMON_SUBSET`, and `check_contig_ordering` only what `compare`
+/// can return.
 pub fn validate(
     name1: &str,
     a: &[SequenceRecord],
@@ -377,6 +390,12 @@ pub fn validate(
     require_superset: bool,
     check_contig_ordering: bool,
 ) -> Result<(), DictionaryRefusal> {
+    for (name, dictionary) in [(name1, a), (name2, b)] {
+        if name.eq_ignore_ascii_case("reference") && dictionary.is_empty() {
+            let name = name.to_string();
+            return Err(DictionaryRefusal::Undetected { name });
+        }
+    }
     match compare(a, b, check_contig_ordering) {
         Compatibility::Identical | Compatibility::Superset => Ok(()),
         Compatibility::CommonSubset => {

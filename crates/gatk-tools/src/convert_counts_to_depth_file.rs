@@ -24,18 +24,12 @@
 //! compresses when the name has a block-compressed extension, at `--compression-level`, with a
 //! tabix index beside it built over the counts header's dictionary. A plain name ignores the level.
 
-use crate::condense_depth_evidence::{self as depth, DepthEvidence};
-use crate::print_read_counts::{read_sample_name, PrintError, SimpleCount};
+use std::io;
+
+use crate::condense_depth_evidence::DepthEvidence;
+use crate::print_read_counts::{read_sample_name, PrintError, COLUMN_HEADER};
 use crate::sv_feature_codecs::{self as codecs, Encoding};
-use gatk_engine::bgzf::WriterExt as _;
-use htsjdk_bam::header::{SamHeader, SequenceRecord};
-use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator, ZERO_BASED};
-
-/// `SimpleCountCollection`'s column line, which ends the header.
-pub const COLUMN_HEADER: &str = "CONTIG\tSTART\tEND\tCOUNT";
-
-/// `DepthEvidenceCodec.getTabixFormat()`.
-pub const DEPTH_TABIX: TabixFormat = TabixFormat::new(ZERO_BASED, 1, 2, 3, b'#', 1);
+use htsjdk_bam::header::SamHeader;
 
 /// What `SimpleCountCodec.readActualHeader` refuses, before the tool runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +38,12 @@ pub enum HeaderError {
     Malformed(&'static str),
     /// `MetadataUtils.fromHeader`'s sample refusals.
     Sample(PrintError),
+    /// The file could not be read to the header's end.
+    Unreadable(String),
 }
+
+/// What the line iterator throws when the file underneath fails.
+const READ_FAILURE: &str = "htsjdk.samtools.util.RuntimeIOException";
 
 impl HeaderError {
     pub fn java_class(&self) -> &'static str {
@@ -53,6 +52,7 @@ impl HeaderError {
                 "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile"
             }
             HeaderError::Sample(_) => "java.lang.IllegalArgumentException",
+            HeaderError::Unreadable(_) => READ_FAILURE,
         }
     }
 
@@ -60,6 +60,7 @@ impl HeaderError {
         match self {
             HeaderError::Malformed(problem) => format!("Unknown file is malformed: {problem}"),
             HeaderError::Sample(error) => error.message(),
+            HeaderError::Unreadable(problem) => problem.clone(),
         }
     }
 }
@@ -83,14 +84,9 @@ pub fn header_error_chain(path: &str, inner: &HeaderError) -> Vec<(String, Strin
     ]
 }
 
-/// A `.counts.tsv` as the codec reads it: the SAM header, its one sample, and the records.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Counts {
-    pub header: SamHeader,
-    pub sample: String,
-    pub records: Vec<SimpleCount>,
-    /// The record `decode` refused, if one did, which ends the records before it.
-    pub refused: Option<Refused>,
+/// `SimpleCountCodec.canDecode`.
+pub fn can_decode(path: &str) -> bool {
+    path.ends_with(".counts.tsv") || path.ends_with(".counts.tsv.gz")
 }
 
 /// What `SimpleCountCodec.decode` throws for a line, as `Main` reports it.
@@ -98,13 +94,20 @@ pub struct Counts {
 pub struct Refused {
     pub java_class: &'static str,
     pub message: String,
-    /// `MalformedFile` is a `UserException`; the JVM's own exceptions are not.
-    pub user: bool,
 }
 
-/// `decode` on one record line: the interval's three fields, its validation, then the count, the
-/// order Java evaluates `new SimpleCount(new SimpleInterval(..), parseInt(split[3]))` in.
-fn decode(line: &str) -> Result<SimpleCount, Refused> {
+/// `SimpleCountCodec.decode`: `None` for a line of the header.
+pub fn decode_line(line: &str) -> Result<Option<DepthEvidence>, Refused> {
+    if line.starts_with('@') || line.starts_with(COLUMN_HEADER) {
+        return Ok(None);
+    }
+    decode(line).map(Some)
+}
+
+/// `decode` on one record line, as the one-sample `DepthEvidence` the tool's `apply` makes of it: the
+/// interval's three fields, its validation, then the count, the order Java evaluates
+/// `new SimpleCount(new SimpleInterval(..), parseInt(split[3]))` in.
+fn decode(line: &str) -> Result<DepthEvidence, Refused> {
     // `line.split("\t")`: a line without a tab is one field, and trailing empty fields are dropped.
     let mut fields: Vec<&str> = line.split('\t').collect();
     if line.contains('\t') {
@@ -116,7 +119,6 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
         fields.get(index).copied().ok_or_else(|| Refused {
             java_class: "java.lang.ArrayIndexOutOfBoundsException",
             message: format!("Index {index} out of bounds for length {}", fields.len()),
-            user: false,
         })
     };
     let number = |index: usize| -> Result<i32, Refused> {
@@ -125,7 +127,6 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
             message: format!(
                 "Unknown file is malformed: Line = {line} is not formatted correctly."
             ),
-            user: true,
         })
     };
     let contig = field(0)?;
@@ -134,27 +135,44 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
         return Err(Refused {
             java_class: "java.lang.IllegalArgumentException",
             message: format!("Invalid interval. Contig:{contig} start:{start} end:{end}"),
-            user: false,
         });
     }
-    Ok(SimpleCount {
+    let count = number(3)?;
+    if count < 0 {
+        return Err(Refused {
+            java_class: "java.lang.IllegalArgumentException",
+            message: format!(
+                "Can't construct SimpleCount with negative count at {contig}:{start}-{end}."
+            ),
+        });
+    }
+    Ok(DepthEvidence {
         contig: contig.to_string(),
         start,
         end,
-        count: number(3)?,
+        counts: vec![count],
     })
 }
 
-/// `SimpleCountCodec.readActualHeader`, then `decode` over every other line.
+/// A `.counts.tsv` as the codec reads it: the SAM header and its one sample, then the counts, each
+/// read when it is asked for.
 ///
-/// `Err` is a header the codec refuses; a record `decode` refuses ends the records instead, in
-/// [`Counts::refused`].
-pub fn read_counts(text: &str) -> Result<Counts, HeaderError> {
-    let mut lines = text.lines();
-    let mut sam = String::new();
-    for line in lines.by_ref() {
+/// `next_line` puts the file's next line in its argument, or answers that there is none.
+pub struct Counts<L> {
+    pub header: SamHeader,
+    pub sample: String,
+    next_line: L,
+    line: String,
+}
+
+/// `SimpleCountCodec.readActualHeader`; the lines after it are left to [`Counts`].
+pub fn read_counts<L: FnMut(&mut String) -> io::Result<bool>>(
+    mut next_line: L,
+) -> Result<Counts<L>, HeaderError> {
+    let (mut sam, mut line) = (String::new(), String::new());
+    while next_line(&mut line).map_err(|error| HeaderError::Unreadable(error.to_string()))? {
         if line.starts_with('@') {
-            sam.push_str(line);
+            sam.push_str(&line);
             sam.push('\n');
             continue;
         }
@@ -178,32 +196,34 @@ pub fn read_counts(text: &str) -> Result<Counts, HeaderError> {
         Ok(_) => return Err(HeaderError::Sample(PrintError::NullSampleName)),
         Err(error) => return Err(HeaderError::Sample(error)),
     };
-    let mut records = Vec::new();
-    for line in lines {
-        if line.starts_with('@') || line.starts_with(COLUMN_HEADER) {
-            continue;
-        }
-        match decode(line) {
-            Ok(record) => records.push(record),
-            Err(refused) => {
-                // Tribble's iterator decodes one record ahead, so the record before the refused
-                // line is never handed to the tool either.
-                records.pop();
-                return Ok(Counts {
-                    header,
-                    sample,
-                    records,
-                    refused: Some(refused),
-                });
-            }
-        }
-    }
     Ok(Counts {
         header,
         sample,
-        records,
-        refused: None,
+        next_line,
+        line,
     })
+}
+
+impl<L: FnMut(&mut String) -> io::Result<bool>> Iterator for Counts<L> {
+    type Item = Result<DepthEvidence, Refused>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match (self.next_line)(&mut self.line) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    return Some(Err(Refused {
+                        java_class: READ_FAILURE,
+                        message: error.to_string(),
+                    }))
+                }
+            }
+            if let Some(count) = decode_line(&self.line).transpose() {
+                return Some(count);
+            }
+        }
+    }
 }
 
 /// What `onTraversalStart` refuses about the output's name.
@@ -248,74 +268,4 @@ pub fn check_output(path: &str, uri: &str) -> Result<Encoding, OutputError> {
             path: path.to_string(),
         }),
     }
-}
-
-/// `apply`: one count, one sample, the same closed interval.
-pub fn to_depth(count: &SimpleCount) -> DepthEvidence {
-    DepthEvidence {
-        contig: count.contig.clone(),
-        start: count.start,
-        end: count.end,
-        counts: vec![count.count],
-    }
-}
-
-/// The text output: `makeSink`'s header line, then `DepthEvidenceCodec.encode` per record.
-pub fn write_text(sample: &str, records: &[DepthEvidence]) -> String {
-    depth::write(&[sample.to_string()], records)
-}
-
-pub use crate::feature_output_stream::BlockError;
-
-/// The block-compressed output and its `.tbi`, as `FeatureOutputStream` writes them: the data at
-/// the tool's `--compression-level`, the index at the static default (`index_level`).
-pub fn write_block_compressed(
-    sample: &str,
-    records: &[DepthEvidence],
-    dictionary: &[SequenceRecord],
-    level: u32,
-    index_level: u32,
-) -> Result<(Vec<u8>, Vec<u8>), BlockError> {
-    use std::io::Write;
-    let text = write_text(sample, records);
-    let mut lines = text.split_inclusive('\n');
-    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-    let mut creator = TabixIndexCreator::new(DEPTH_TABIX);
-    writer
-        .write_all(lines.next().unwrap_or_default().as_bytes())
-        .map_err(BlockError::Deflate)?;
-    for (record, line) in records.iter().zip(lines) {
-        let description = format!("{}:{}-{}", record.contig, record.start, record.end);
-        // shortcut: a contig the dictionary lacks is a NullPointerException in the reference;
-        // here it indexes with no length, upgrade if a golden ever reaches it.
-        let sequence_length = dictionary
-            .iter()
-            .find(|sequence| sequence.name == record.contig)
-            .map_or(0, |sequence| sequence.length);
-        let offset = writer.file_pointer().map_err(BlockError::Deflate)? as i64;
-        creator
-            .add_feature(
-                FeatureRef {
-                    contig: &record.contig,
-                    start: record.start,
-                    end: record.end,
-                    description: &description,
-                    sequence_length,
-                },
-                offset,
-            )
-            .map_err(BlockError::Tabix)?;
-        writer
-            .write_all(line.as_bytes())
-            .map_err(BlockError::Deflate)?;
-    }
-    let data = writer.finish().map_err(BlockError::Deflate)?;
-    let end = ((data.len() - gatk_engine::bgzf::EOF_BLOCK.len()) as i64) << 16;
-    let index = creator.finish(end).map_err(BlockError::Tabix)?;
-    // `TabixIndex.write` is the body through a `BlockCompressedOutputStream` at the static level.
-    let mut framed = gatk_engine::bgzf::writer(Vec::new(), index_level);
-    framed
-        .write_all(&index.write_body())
-        .map_err(BlockError::Deflate)?;
-    Ok((data, framed.finish().map_err(BlockError::Deflate)?))
 }

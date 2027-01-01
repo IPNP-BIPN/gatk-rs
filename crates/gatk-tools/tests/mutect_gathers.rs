@@ -14,7 +14,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::mutect_gathers::{
-    gather_normal_artifact_data, gather_pileup_summaries, merge_stats, GatherError,
+    gather_pileup_summaries, merge_stats, normal_artifact_header, normal_artifact_records,
+    read_stats, GatherError, MutectStat,
 };
 
 fn golden() -> String {
@@ -53,8 +54,8 @@ const SUMMARY_COLUMNS: &str =
     "contig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n";
 
 /// The shards of each stats run.
-fn stats_run(label: &str) -> Vec<&'static str> {
-    match label {
+fn stats_run(label: &str) -> Vec<Vec<MutectStat>> {
+    let shards = match label {
         "three-shards" => vec![
             "statistic\tvalue\ncallable\t100.0\n",
             "statistic\tvalue\ncallable\t250.0\n",
@@ -68,7 +69,10 @@ fn stats_run(label: &str) -> Vec<&'static str> {
         "empty-shard" => vec!["statistic\tvalue\ncallable\t7.5\n", "statistic\tvalue\n"],
         "unknown-statistic" => vec!["statistic\tvalue\ncallable\t1.0\nother\t2.0\n"],
         other => panic!("{other} is in the golden but not configured here"),
-    }
+    };
+    (shards.iter())
+        .map(|shard| read_stats(shard, "x").expect("a table"))
+        .collect()
 }
 
 /// The shards of each pileup run, each with the name the messages use.
@@ -135,7 +139,10 @@ fn every_gather_writes_what_the_reference_writes() {
     }
 
     for label in ["two-shards", "reversed", "empty-shard"] {
-        let ours = gather_normal_artifact_data(&artifact_run(label));
+        let mut ours = normal_artifact_header();
+        for shard in artifact_run(label) {
+            ours += &normal_artifact_records(shard, label).expect("a shard's records");
+        }
         assert_eq!(ours, value(&text, "artifact", label), "artifact/{label}");
         compared += 1;
     }
@@ -163,5 +170,22 @@ fn the_refusals_carry_the_references_messages() {
     assert_eq!(
         format!("{}:{}", samples.java_class(), samples.message()),
         refusal(&text, "pileup-two-samples")
+    );
+}
+
+/// A shard no GATK tool wrote: the records are read by column name and written afresh.
+#[test]
+fn a_normal_artifact_shard_is_read_and_written_as_records() {
+    let shard = "#a comment\ntype\tnormal_alt\tnormal_dp\ttumor_alt\ttumor_dp\tdownsampling\n\
+                 SNV\t01\t20\t5\t30\t0.760\n";
+    assert_eq!(
+        normal_artifact_records(shard, "shard").expect("a shard's records"),
+        "1\t20\t5\t30\t0.76\tSNV\n"
+    );
+    let refused = normal_artifact_records(&shard.replace("\t5\t", "\tfive\t"), "shard");
+    assert_eq!(
+        refused.expect_err("a count that is no number").message(),
+        "Bad input: format error in 'shard' at line 3: expected int value for column tumor_alt but \
+         found five"
     );
 }

@@ -12,6 +12,7 @@
 //! Every haplotype is realigned to the reference haplotype, and haplotypes that became identical
 //! are merged, their likelihoods the best of the group's, the reference's group under it.
 
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
@@ -75,13 +76,16 @@ fn reverse_complement(bases: &mut [u8]) {
 const OUT_OF_BOUNDS: &str = "java.lang.ArrayIndexOutOfBoundsException";
 
 impl HaplotypeCollapsing {
-    /// `uncollapseHmersInHaplotypes(haplotypes, false, null)`.
+    /// `uncollapseHmersInHaplotypes(haplotypes, limitToHmerSizeThreshold, refBasesArg)`. Without
+    /// `reference` it is the first reference haplotype's bases.
     pub fn uncollapse_hmers_in_haplotypes(
         &self,
         haplotypes: &[Haplotype],
+        limit: bool,
+        reference: Option<&[u8]>,
         aligner: &dyn SmithWatermanAligner,
     ) -> Result<Vec<Haplotype>, String> {
-        let mut reference: Option<(Vec<u8>, i32)> = None;
+        let mut reference = reference.map(|bases| (bases.to_vec(), 0));
         for h in haplotypes {
             if h.is_reference() && reference.is_none() {
                 reference = Some((h.bases(), h.alignment_start_hap_wrt_ref()));
@@ -89,7 +93,7 @@ impl HaplotypeCollapsing {
         }
         let mut result: Vec<Haplotype> = Vec::with_capacity(haplotypes.len());
         for h in haplotypes {
-            let mut aligned = self.uncollapse_single(h, aligner)?;
+            let mut aligned = self.uncollapse_single(h, limit, aligner)?;
             aligned.set_uniqueness_value(result.len() as i32);
             result.push(aligned);
         }
@@ -102,9 +106,8 @@ impl HaplotypeCollapsing {
                         &self.parameters,
                         SwOverhangStrategy::Indel,
                     )
-                    .map_err(|e| format!("{e:?}"))?;
-                h.set_cigar(&alignment.cigar)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .map_err(|e| e.exception())?;
+                h.set_cigar(&alignment.cigar).map_err(|e| e.exception())?;
                 h.set_alignment_start_hap_wrt_ref(alignment.alignment_offset + start);
             }
         }
@@ -115,6 +118,7 @@ impl HaplotypeCollapsing {
     fn uncollapse_single(
         &self,
         h: &Haplotype,
+        limit: bool,
         aligner: &dyn SmithWatermanAligner,
     ) -> Result<Haplotype, String> {
         if h.is_reference() {
@@ -133,8 +137,11 @@ impl HaplotypeCollapsing {
         } else {
             forward
         };
-        let mut aligned =
-            Haplotype::new(&chosen.bases, h.is_reference()).map_err(|e| format!("{e:?}"))?;
+        let bases = match limit {
+            true => self.collapse_bases(&chosen.bases),
+            false => chosen.bases,
+        };
+        let mut aligned = Haplotype::new(&bases, h.is_reference()).map_err(|e| e.exception())?;
         aligned.set_score(h.score());
         aligned.set_genome_location(location);
         if let Some(map) = h.event_map() {
@@ -143,6 +150,25 @@ impl HaplotypeCollapsing {
         aligned.set_alignment_start_hap_wrt_ref(chosen.offset);
         aligned.set_collapsed(chosen.collapsed);
         Ok(aligned)
+    }
+
+    /// `collapseBases`: every homopolymer but the first cut to the threshold's length.
+    fn collapse_bases(&self, bases: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bases.len());
+        let (mut last, mut same, mut first) = (0u8, 0i32, true);
+        for &base in bases {
+            if base == last {
+                same += 1;
+                if !first && same >= self.hmer_size_threshold {
+                    continue;
+                }
+            } else {
+                first &= last == 0;
+                (last, same) = (base, 0);
+            }
+            out.push(base);
+        }
+        out
     }
 
     /// `uncollapsedPartialRef`: the full reference under the haplotype's span.
@@ -181,7 +207,7 @@ impl HaplotypeCollapsing {
                 &self.parameters,
                 SwOverhangStrategy::Indel,
             )
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| e.exception())?;
         let threshold = self.hmer_size_threshold;
         let deleted: u32 = alignment
             .cigar

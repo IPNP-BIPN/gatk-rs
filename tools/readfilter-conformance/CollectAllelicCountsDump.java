@@ -116,7 +116,7 @@ public class CollectAllelicCountsDump {
         records.add(read(header, "r007", 30, "ACGT", 20, 30, -1));
 
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toPath())) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }

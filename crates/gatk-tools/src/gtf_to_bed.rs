@@ -33,80 +33,14 @@
 
 use std::collections::BTreeMap;
 
+use crate::gtf_codec::{Gene, GtfLine};
+use crate::main_entry::Thrown;
+
 /// Which kind of row an entry will be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryType {
     Gene,
     Transcript,
-}
-
-/// One line of the GTF, reduced to what the tool reads from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Feature {
-    pub contig: String,
-    pub start: i32,
-    pub end: i32,
-    pub kind: EntryType,
-    pub gene_id: String,
-    /// Empty for a gene line.
-    pub transcript_id: String,
-    pub gene_name: String,
-    /// The values of the `tag` attributes, in the order the line carried them.
-    pub tags: Vec<String>,
-}
-
-/// One `tag`, `gene_id` or `gene_name` of a GTF line's ninth column.
-///
-/// The column is `key "value"; key "value";`, and a key may repeat: `tag` does, which is why the
-/// tags are a list. Quotes are stripped and nothing else is interpreted.
-fn attribute<'a>(attributes: &'a str, key: &str) -> Option<&'a str> {
-    attributes.split("; ").find_map(|entry| {
-        let entry = entry.trim().trim_end_matches(';');
-        let (name, value) = entry.split_once(' ')?;
-        (name == key).then(|| value.trim_matches('"'))
-    })
-}
-
-/// The GTF's `gene` and `transcript` lines, which are the only two the tool reads.
-///
-/// `GencodeGtfCodec` decodes every feature type and the tool then keeps these two, so a line of any
-/// other type is dropped here rather than carried and ignored. A `gene` line has no
-/// `transcript_id`, which is what leaves that field empty.
-pub fn parse_features(gtf: &str) -> Vec<Feature> {
-    gtf.lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() < 9 {
-                return None;
-            }
-            let kind = match fields[2] {
-                "gene" => EntryType::Gene,
-                "transcript" => EntryType::Transcript,
-                _ => return None,
-            };
-            let attributes = fields[8];
-            Some(Feature {
-                contig: fields[0].to_string(),
-                start: fields[3].parse().ok()?,
-                end: fields[4].parse().ok()?,
-                kind,
-                gene_id: attribute(attributes, "gene_id")?.to_string(),
-                transcript_id: attribute(attributes, "transcript_id")
-                    .unwrap_or("")
-                    .to_string(),
-                gene_name: attribute(attributes, "gene_name")?.to_string(),
-                tags: attributes
-                    .split("; ")
-                    .filter_map(|entry| {
-                        let entry = entry.trim().trim_end_matches(';');
-                        let (name, value) = entry.split_once(' ')?;
-                        (name == "tag").then(|| value.trim_matches('"').to_string())
-                    })
-                    .collect(),
-            })
-        })
-        .collect()
 }
 
 /// `GtfInfo`.
@@ -115,168 +49,131 @@ pub struct GtfInfo {
     pub contig: String,
     pub start: i32,
     pub end: i32,
-    pub gene_name: String,
+    /// `None` where Java's is `null`, which the row then says.
+    pub gene_name: Option<String>,
     pub kind: EntryType,
 }
 
-/// What the run refuses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GtfError {
-    /// `onTraversalStart`.
-    NoDictionary,
-    /// The comparator, which is where a contig the dictionary does not know is caught.
-    UnknownContig { contig: String },
-    /// A transcript whose gene was never seen. The reference has no check for this and dies with a
-    /// NullPointerException; no case in the golden reaches it.
-    MissingGene { gene_id: String },
-}
-
-impl GtfError {
-    pub fn java_class(&self) -> &str {
-        match self {
-            GtfError::NoDictionary => "org.broadinstitute.hellbender.exceptions.UserException",
-            GtfError::UnknownContig { .. } => "java.lang.IllegalArgumentException",
-            GtfError::MissingGene { .. } => "java.lang.NullPointerException",
-        }
-    }
-
-    pub fn message(&self) -> String {
-        match self {
-            GtfError::NoDictionary => {
-                "Sequence Dictionary must be specified (sequence-dictionary).".to_string()
-            }
-            GtfError::UnknownContig { contig } => format!("could not get sequence for {contig}"),
-            GtfError::MissingGene { gene_id } => {
-                format!("no entry for gene {gene_id}")
-            }
+impl GtfInfo {
+    fn of(line: &GtfLine, kind: EntryType) -> Self {
+        GtfInfo {
+            contig: line.contig.to_string(),
+            start: line.start,
+            end: line.end,
+            gene_name: line.field("gene_name").map(str::to_string),
+            kind,
         }
     }
 }
 
-/// The map the traversal fills: gene and transcript ids to their intervals.
-///
-/// `use_basic` is `--use-basic-transcript`, which keeps only transcripts carrying a `tag` whose
-/// value is `basic`. The reference processes such a transcript once per matching tag, which is
-/// idempotent, so a transcript tagged twice lands once.
-pub fn collect(
-    features: &[Feature],
-    use_basic: bool,
-) -> Result<BTreeMap<String, GtfInfo>, GtfError> {
-    let mut map: BTreeMap<String, GtfInfo> = BTreeMap::new();
-    for feature in features {
-        match feature.kind {
-            EntryType::Gene => {
-                map.insert(
-                    feature.gene_id.clone(),
-                    GtfInfo {
-                        contig: feature.contig.clone(),
-                        start: feature.start,
-                        end: feature.end,
-                        gene_name: feature.gene_name.clone(),
-                        kind: EntryType::Gene,
-                    },
-                );
+/// `featureInfoMap`: gene and transcript ids to their intervals. A transcript may have no id.
+#[derive(Debug, Default)]
+pub struct Rows(BTreeMap<Option<String>, GtfInfo>);
+
+impl Rows {
+    /// The traversal of `genes`, whose iterator reads one ahead of it.
+    pub fn walk<'a>(
+        &mut self,
+        genes: impl Iterator<Item = Result<Gene<'a>, Thrown>>,
+        use_basic: bool,
+    ) -> Result<(), Thrown> {
+        let mut genes = genes.peekable();
+        while let Some(gene) = genes.next() {
+            let gene = gene?;
+            if let Some(Err(refused)) = genes.next_if(Result::is_err) {
+                return Err(refused);
             }
-            EntryType::Transcript => {
-                let matching = feature.tags.iter().filter(|tag| *tag == "basic").count();
-                if use_basic && matching == 0 {
-                    continue;
-                }
-                map.insert(
-                    feature.transcript_id.clone(),
-                    GtfInfo {
-                        contig: feature.contig.clone(),
-                        start: feature.start,
-                        end: feature.end,
-                        gene_name: feature.gene_name.clone(),
-                        kind: EntryType::Transcript,
-                    },
-                );
-                let gene = map
-                    .get_mut(&feature.gene_id)
-                    .ok_or_else(|| GtfError::MissingGene {
-                        gene_id: feature.gene_id.clone(),
-                    })?;
-                if feature.start < gene.start {
-                    gene.start = feature.start;
-                }
-                if feature.end > gene.end {
-                    gene.end = feature.end;
-                }
+            self.apply(&gene, use_basic)?;
+        }
+        Ok(())
+    }
+
+    /// `apply`. `use_basic` is `--use-basic-transcript`, which keeps only transcripts carrying a
+    /// `tag` whose value is `basic`. The reference processes such a transcript once per matching
+    /// tag, which is idempotent, so a transcript tagged twice lands once.
+    fn apply(&mut self, gene: &Gene, use_basic: bool) -> Result<(), Thrown> {
+        let transcripts = gene.transcripts("getAllFeatures()")?;
+        let id = |line: &GtfLine, name: &str| line.field(name).map(str::to_string);
+        let row = GtfInfo::of(&gene.line, EntryType::Gene);
+        self.0.insert(id(&gene.line, "gene_id"), row);
+        for transcript in transcripts {
+            let line = &transcript.line;
+            if use_basic && !line.optional("tag").any(|tag| tag == "basic") {
+                continue;
+            }
+            let row = GtfInfo::of(line, EntryType::Transcript);
+            self.0.insert(id(line, "transcript_id"), row);
+            // A transcript is not always of the gene it is under.
+            let gene = self.0.get_mut(&id(line, "gene_id")).ok_or_else(|| {
+                Thrown::non_user(
+                    "java.lang.NullPointerException",
+                    "Cannot invoke \"org.broadinstitute.hellbender.tools.walkers.conversion.\
+                     GtfInfo.getStart()\" because the return value of \
+                     \"java.util.Map.get(Object)\" is null",
+                )
+            })?;
+            // `updateGeneInterval` makes the row anew from the transcript.
+            if line.start < gene.start || line.end > gene.end {
+                *gene = GtfInfo {
+                    start: gene.start.min(line.start),
+                    end: gene.end.max(line.end),
+                    ..GtfInfo::of(line, EntryType::Gene)
+                };
             }
         }
+        Ok(())
     }
-    Ok(map)
+
+    /// `GtfInfoComparator`: contig index, then start, then the key as a string.
+    fn sorted(&self, dictionary: &[String]) -> Result<Vec<(Option<&str>, &GtfInfo)>, Thrown> {
+        let mut entries = Vec::new();
+        for (key, info) in &self.0 {
+            let index = dictionary.iter().position(|name| *name == info.contig);
+            // The sort of a single row compares nothing, so nothing is asked of its contig.
+            if index.is_none() && self.0.len() > 1 {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    format!("could not get sequence for {}", info.contig),
+                ));
+            }
+            entries.push(((index, info.start, key.as_deref()), info));
+        }
+        entries.sort_by_key(|(place, _)| *place);
+        let rows = entries.into_iter().map(|((_, _, key), info)| (key, info));
+        Ok(rows.collect())
+    }
+
+    /// `writeToBed`, the rows sorted by the ORDER of `dictionary`, which is
+    /// `--sequence-dictionary`. The line separator is the platform's, which on the runner that
+    /// produced the golden is a newline.
+    pub fn bed(&self, dictionary: &[String], sort_by_transcript: bool) -> Result<String, Thrown> {
+        let selected = match sort_by_transcript {
+            true => EntryType::Transcript,
+            false => EntryType::Gene,
+        };
+        let mut out = String::new();
+        for (key, info) in self.sorted(dictionary)? {
+            if info.kind == selected {
+                out.push_str(&bed_line(key, info, selected));
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
 }
 
-/// `GtfInfoComparator`: contig index, then start, then the key as a string.
-pub fn sorted(
-    map: &BTreeMap<String, GtfInfo>,
-    dictionary: &[String],
-) -> Result<Vec<(String, GtfInfo)>, GtfError> {
-    let index = |contig: &str| -> Result<usize, GtfError> {
-        dictionary
-            .iter()
-            .position(|name| name == contig)
-            .ok_or_else(|| GtfError::UnknownContig {
-                contig: contig.to_string(),
-            })
-    };
-    let mut entries: Vec<(usize, i32, String, GtfInfo)> = Vec::new();
-    for (key, info) in map {
-        entries.push((index(&info.contig)?, info.start, key.clone(), info.clone()));
-    }
-    entries.sort_by(|left, right| {
-        left.0
-            .cmp(&right.0)
-            .then(left.1.cmp(&right.1))
-            .then_with(|| left.2.cmp(&right.2))
-    });
-    Ok(entries
-        .into_iter()
-        .map(|(_, _, key, info)| (key, info))
-        .collect())
+/// `onTraversalStart`, for a run without a dictionary.
+pub fn no_dictionary() -> Thrown {
+    Thrown::user("Sequence Dictionary must be specified (sequence-dictionary).")
 }
 
 /// `formatBedLine`, whose start is the GTF's own.
-pub fn bed_line(key: &str, info: &GtfInfo, kind: EntryType) -> String {
-    let mut line = format!(
-        "{}\t{}\t{}\t{}",
-        info.contig, info.start, info.end, info.gene_name
-    );
+fn bed_line(key: Option<&str>, info: &GtfInfo, kind: EntryType) -> String {
+    let name = info.gene_name.as_deref().unwrap_or("null");
+    let mut line = format!("{}\t{}\t{}\t{name}", info.contig, info.start, info.end);
     if kind == EntryType::Transcript {
         line.push(',');
-        line.push_str(key);
+        line.push_str(key.unwrap_or("null"));
     }
     line
-}
-
-/// The whole tool, from the GTF's features to the file it writes.
-///
-/// `dictionary` is `--sequence-dictionary`, whose ORDER is what the rows are sorted by. The line
-/// separator is the platform's, which on the runner that produced the golden is a newline.
-pub fn run(
-    features: &[Feature],
-    dictionary: Option<&[String]>,
-    sort_by_transcript: bool,
-    use_basic: bool,
-) -> Result<String, GtfError> {
-    let Some(dictionary) = dictionary else {
-        return Err(GtfError::NoDictionary);
-    };
-    let map = collect(features, use_basic)?;
-    let selected = if sort_by_transcript {
-        EntryType::Transcript
-    } else {
-        EntryType::Gene
-    };
-    let mut out = String::new();
-    for (key, info) in sorted(&map, dictionary)? {
-        if info.kind != selected {
-            continue;
-        }
-        out.push_str(&bed_line(&key, &info, selected));
-        out.push('\n');
-    }
-    Ok(out)
 }

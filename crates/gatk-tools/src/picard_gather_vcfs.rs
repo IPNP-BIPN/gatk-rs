@@ -35,9 +35,9 @@
 //! `VCFHeader.addMetaDataLine` keys an unstructured line by its key alone, so a second `CO=`
 //! replaces nothing and is dropped without a word.
 
+use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::comparator::VariantContextComparator;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
-use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
 
@@ -124,6 +124,17 @@ pub struct Sequence {
 }
 
 impl Sequence {
+    /// A dictionary of these names, with no length known.
+    pub fn named(names: &[&str]) -> Vec<Sequence> {
+        let sequence = |(index, name): (usize, &&str)| Sequence {
+            name: name.to_string(),
+            length: 0,
+            index,
+            assembly: None,
+        };
+        names.iter().enumerate().map(sequence).collect()
+    }
+
     fn rendered(&self) -> String {
         format!(
             "SAMSequenceRecord(name={},length={},dict_index={},assembly={},alternate_names=[])",
@@ -255,7 +266,7 @@ fn compare(
     })
 }
 
-fn comparator_of(header: &VcfHeader) -> VariantContextComparator {
+pub fn comparator_of(header: &VcfHeader) -> VariantContextComparator {
     // The comparator refuses a list that holds anything but contigs, so it is handed those alone.
     let contigs: Vec<HeaderLine> = header
         .lines
@@ -382,10 +393,8 @@ fn check_and_reorder(shards: Vec<Shard>, args: &Arguments) -> Result<Vec<Shard>,
     Ok(shards)
 }
 
-/// `gatherConventionally`, which is every run where the block copying path was not chosen.
-fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, Failure> {
-    let first = shards.first().expect("at least one input");
-    let mut header = first.header.clone();
+/// The first file's header with the comment.
+pub fn gathered_header(mut header: VcfHeader, args: &Arguments) -> VcfHeader {
     // `addMetaDataLine` keys an unstructured line by its key, so only the first comment lands.
     if let Some(comment) = args.comments.first() {
         header.lines.push(HeaderLine::Unstructured {
@@ -393,6 +402,13 @@ fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, F
             value: comment.clone(),
         });
     }
+    header
+}
+
+/// `gatherConventionally`, which is every run where the block copying path was not chosen.
+fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, Failure> {
+    let first = shards.first().expect("at least one input");
+    let header = gathered_header(first.header.clone(), args);
     let comparator = comparator_of(&header);
 
     let mut records: Vec<VariantContext> = Vec::new();
@@ -423,9 +439,12 @@ fn gather_conventionally(shards: &[Shard], args: &Arguments) -> Result<String, F
         }
     }
 
-    write_vcf(&header, &records).map_err(|error| Failure::Exit {
-        class: "java.lang.IllegalStateException".to_string(),
-        message: format!("{error:?}"),
+    write_vcf(&header, &records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        Failure::Exit {
+            class: class.to_string(),
+            message,
+        }
     })
 }
 

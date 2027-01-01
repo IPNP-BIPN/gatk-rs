@@ -269,8 +269,12 @@ pub const BAD_INPUT_PREFIX: &str = "Bad input: ";
 pub enum ConfigError {
     /// A key the config does not carry, named back to the user.
     MissingKey { path: String, key: String },
-    /// A `type` value that is not one of the five.
-    UnknownType { path: String, value: String },
+    /// A `type` that is not one of the five, or a value of another kind than its key's.
+    BadValue {
+        path: String,
+        key: String,
+        value: String,
+    },
 }
 
 impl ConfigError {
@@ -280,15 +284,15 @@ impl ConfigError {
                 "{BAD_INPUT_PREFIX}Config file for datasource ({path}) does not contain \
                  required key: \"{key}\""
             ),
-            ConfigError::UnknownType { path, value } => format!(
-                "{BAD_INPUT_PREFIX}ERROR in config file: {path} - Invalid value in \"type\" \
+            ConfigError::BadValue { path, key, value } => format!(
+                "{BAD_INPUT_PREFIX}ERROR in config file: {path} - Invalid value in \"{key}\" \
                  field: {value}"
             ),
         }
     }
 }
 
-/// The universal keys, then the type, then the keys the type adds.
+/// The universal keys, then the type, then the keys the type adds, then their values.
 ///
 /// The order matters: a config missing both `type` and a locatable XSV's `end_column` is refused
 /// for `type`, because the universal keys are checked first.
@@ -304,12 +308,13 @@ pub fn check_config(
             });
         }
     }
-    let value = &properties["type"];
-    let Some(source_type) = SourceType::parse(value) else {
-        return Err(ConfigError::UnknownType {
-            path: path.to_string(),
-            value: value.clone(),
-        });
+    let bad_value = |key: &str| ConfigError::BadValue {
+        path: path.to_string(),
+        key: key.to_string(),
+        value: properties[key].clone(),
+    };
+    let Some(source_type) = SourceType::parse(&properties["type"]) else {
+        return Err(bad_value("type"));
     };
     for key in source_type.required_keys() {
         if !properties.contains_key(*key) {
@@ -319,7 +324,28 @@ pub fn check_config(
             });
         }
     }
-    Ok(source_type)
+    type Check = fn(&str) -> bool;
+    let number: Check = |value| value.parse::<i32>().is_ok();
+    let boolean = |value: &str| matches!(&*value.trim().to_lowercase(), "true" | "false");
+    let typed: &[(&str, Check)] = match source_type {
+        SourceType::SimpleXsv => &[
+            ("xsv_key_column", number),
+            ("xsv_permissive_cols", boolean),
+            ("xsv_key", |value| {
+                matches!(value, "GENE_NAME" | "TRANSCRIPT_ID")
+            }),
+        ],
+        SourceType::LocatableXsv => &[
+            ("contig_column", number),
+            ("start_column", number),
+            ("end_column", number),
+        ],
+        _ => &[],
+    };
+    match typed.iter().find(|(key, valid)| !valid(&properties[*key])) {
+        Some((key, _)) => Err(bad_value(key)),
+        None => Ok(source_type),
+    }
 }
 
 // ================================================================================================

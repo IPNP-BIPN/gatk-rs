@@ -13,14 +13,15 @@ use gatk_barclay::Parser;
 use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::picard_gather_vcfs::{
-    assert_same_dictionary, checked_order, dictionary, gather, Arguments, Failure, Input,
+    assert_same_dictionary, checked_order, comparator_of, dictionary, gather, gathered_header,
+    Arguments, Failure, Input,
 };
 
 use super::{
-    absolute, assert_readable, assert_writable, thrown, unroll_paths, vcf_prefix, vcf_text,
-    write_vcf,
+    absolute, assert_readable, assert_writable, in_turn, read_refusal, thrown, unroll_paths,
+    vcf_lines, vcf_prefix, vcf_text, write_vcf, VcfStream,
 };
-use crate::runners::{argument, arguments, flag, output_compression};
+use crate::runners::{argument, arguments, flag, java_path_uri, output_compression, unread_vcf};
 
 pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
     stderr.push_str(&log("INFO", "Checking inputs."));
@@ -38,28 +39,45 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
                 .iter()
                 .any(|extension| lower.ends_with(extension))
     });
-    // Block copying reads each file's first record, which `VCFFileReader` decodes with the one
-    // after it; the records past those are copied as bytes and never decoded.
-    let texts: Vec<String> = paths
-        .iter()
-        .map(|path| {
-            if block_copy {
-                vcf_prefix(path, 2)
-            } else {
-                vcf_text(path)
-            }
-        })
-        .collect::<Result<_, _>>()?;
-    let inputs: Vec<Input> = paths
-        .iter()
-        .zip(&texts)
-        .map(|(path, text)| Input { path, text })
-        .collect();
     let args = Arguments {
         comments: arguments(parser, "COMMENT"),
         create_index: flag(parser, "CREATE_INDEX"),
         reorder_input_by_first_variant: flag(parser, "REORDER_INPUT_BY_FIRST_VARIANT"),
     };
+    if !block_copy && streamed(parser, &paths, &output, &args).is_some() {
+        return Ok(0);
+    }
+    // Block copying reads each file's first record, which `VCFFileReader` decodes with the one
+    // after it; the records past those are copied as bytes and never decoded.
+    let texts = paths.iter().map(|path| match block_copy {
+        true => vcf_prefix(path, 2),
+        false => vcf_text(path),
+    });
+    let texts: Vec<String> = match texts.collect::<Result<_, _>>() {
+        Ok(texts) => texts,
+        // Read inside the `try`, unless it is a header, or the port's own refusal.
+        Err(error)
+            if error.exception == gatk_engine::java_exception::PORT_LIMITATION
+                || (error.message.as_deref())
+                    .is_some_and(|message| message.starts_with("Unable to parse header")) =>
+        {
+            return Err(error)
+        }
+        Err(error) => {
+            stderr.push_str(&problem(error));
+            return Ok(1);
+        }
+    };
+    let inputs: Vec<Input> = paths
+        .iter()
+        .zip(&texts)
+        .map(|(path, text)| Input { path, text })
+        .collect();
+
+    // The first header is read before the `try`.
+    let header = &texts[0][..crate::vcf_stream::header_end(&texts[0]).unwrap_or(texts[0].len())];
+    gatk_engine::feature_reader::read_vcf(header)
+        .map_err(|failure| unread_vcf(&java_path_uri(&paths[0]), header, failure))?;
 
     let gathered = if block_copy {
         checked_order(&inputs, &args).and_then(|order| {
@@ -70,21 +88,16 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
         })
     } else {
         gather(&inputs, &args).and_then(|text| {
-            write_vcf(parser, &output, &text, flag(parser, "CREATE_INDEX"))
-                .map(|()| None)
-                .map_err(|error| Failure::Exit {
+            write_vcf(parser, &output, &text, flag(parser, "CREATE_INDEX")).map_err(|error| {
+                Failure::Exit {
                     class: error.exception.to_string(),
                     message: error.message.unwrap_or_default(),
-                })
+                }
+            })
         })
     };
     match gathered {
-        Ok(Some(bytes)) => {
-            std::fs::write(&output, bytes)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
-            Ok(0)
-        }
-        Ok(None) => Ok(0),
+        Ok(()) => Ok(0),
         // The dictionary check before the `try`, and an `AssertionError`, which is no
         // `RuntimeException` and escapes it.
         Err(Failure::Thrown { class, message }) => {
@@ -95,7 +108,7 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
                 let headers: Vec<_> = texts
                     .iter()
                     .map(|text| {
-                        htsjdk_vcf::reader::read_vcf(text)
+                        gatk_engine::feature_reader::read_vcf(text)
                             .ok()
                             .map(|file| file.header)
                     })
@@ -117,52 +130,78 @@ pub(super) fn run(parser: &Parser, stderr: &mut String) -> Result<i32, Thrown> {
             Err(thrown(&class, message))
         }
         Err(Failure::Exit { class, message }) => {
-            stderr.push_str(&log(
-                "ERROR",
-                &format!("There was a problem with gathering the INPUT.{class}: {message}"),
-            ));
+            let refusal = read_refusal(&paths, thrown(&class, message));
+            stderr.push_str(&problem(refusal));
             let _ = std::fs::remove_file(&output);
             Ok(1)
         }
     }
 }
 
+/// What the tool logs of an exception before it ends with a code of its own.
+fn problem(refusal: Thrown) -> String {
+    let message = refusal.message.unwrap_or_default();
+    log(
+        "ERROR",
+        &format!(
+            "There was a problem with gathering the INPUT.{}: {message}",
+            refusal.exception
+        ),
+    )
+}
+
+/// The conventional gathering, a record at a time. `None` on any refusal, having written nothing, so
+/// the run above refuses in its own words and order.
+fn streamed(parser: &Parser, paths: &[String], output: &str, args: &Arguments) -> Option<()> {
+    // Each input is opened twice.
+    let plain = |path: &String| {
+        !crate::bcf::is_bcf(path) && std::fs::metadata(path).is_ok_and(|file| file.is_file())
+    };
+    if !paths.iter().all(plain) {
+        return None;
+    }
+    let texts: Vec<String> = (paths.iter())
+        .map(|path| vcf_prefix(path, 2).ok())
+        .collect::<Option<_>>()?;
+    let inputs: Vec<Input> = (paths.iter().zip(&texts))
+        .map(|(path, text)| Input { path, text })
+        .collect();
+    let order = checked_order(&inputs, args).ok()?;
+    let (text, _) = vcf_lines(&order[0])?.read_header().ok()?;
+    let first = gatk_engine::feature_reader::read_vcf(&text).ok()?;
+    let header = gathered_header(first.header, args);
+    let comparator = comparator_of(&header);
+    let mut out = VcfStream::create(parser, output, &header, args.create_index, None)?;
+    in_turn(
+        &order,
+        |next, last| comparator.compare(next, last).is_ok_and(|order| order > 0),
+        |record| out.write(record),
+    )?;
+    out.finish(parser)
+}
+
 fn log(level: &str, message: &str) -> String {
     super::log_line(level, "GatherVcfs", message)
 }
 
-/// `gatherWithBlockCopying`. The output is written to `<output>.partial` as it is gathered and
-/// renamed onto `output` at the end, so a refusal leaves none: `Ok(None)`. When that file cannot
-/// be created the bytes are gathered in memory and returned for the caller to write, as they
-/// always were, so a refusal from the inputs still comes before the output's own failure.
-fn block_copied(
-    parser: &Parser,
-    paths: &[String],
-    output: &str,
-) -> Result<Option<Vec<u8>>, Thrown> {
-    let partial = PartialFile(format!("{output}.partial"));
-    let Ok(file) = std::fs::File::create(&partial.0) else {
-        let mut out = Vec::new();
-        gather_blocks(parser, paths, &mut out)?;
-        return Ok(Some(out));
-    };
+/// `gatherWithBlockCopying`, into a scratch file put in place at the end, so a refusal leaves none.
+/// An output that cannot be written is refused after the inputs.
+fn block_copied(parser: &Parser, paths: &[String], output: &str) -> Result<(), Thrown> {
     let failed =
         |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    let output = std::path::Path::new(output);
+    let (scratch, file) = match gatk_tools::output_file::Scratch::create(output) {
+        Ok(made) => made,
+        Err(error) => {
+            gather_blocks(parser, paths, &mut std::io::sink())?;
+            return Err(failed(error));
+        }
+    };
     let mut out = std::io::BufWriter::new(file);
     gather_blocks(parser, paths, &mut out)?;
     out.into_inner()
         .map_err(|error| failed(error.into_error()))?;
-    std::fs::rename(&partial.0, output).map_err(failed)?;
-    Ok(None)
-}
-
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-struct PartialFile(String);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+    scratch.put_in_place(output).map_err(failed)
 }
 
 /// The gathered bytes into `out`, each input read a block at a time.
@@ -185,12 +224,8 @@ fn gather_blocks(
             .metadata()
             .map_err(|error| unreadable(path, error))?
             .len() as usize;
-        // `check_termination` looks at no more than the last block's worth of the file.
-        let tail = length.min(htsjdk_bgzf::MAX_COMPRESSED_BLOCK_SIZE);
-        let mut end_bytes = vec![0; tail];
-        file.seek(std::io::SeekFrom::Start((length - tail) as u64))
-            .and_then(|_| file.read_exact(&mut end_bytes))
-            .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
+        let end_bytes = super::last_block_bytes(&mut file)
+            .and_then(|bytes| file.seek(std::io::SeekFrom::Start(0)).map(|_| bytes))
             .map_err(|error| unreadable(path, error))?;
         let (termination, _) = check(&end_bytes);
         if termination == FileTermination::Defective {
@@ -210,9 +245,8 @@ fn gather_blocks(
             while let Some(size) = next_block(&mut file, position, length, &mut block)
                 .map_err(|error| unreadable(path, error))?
             {
-                let block = gatk_engine::bgzf::decompress_all(&block).map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("{path}: {error:?}"))
-                })?;
+                let block = gatk_engine::bgzf::decompress_all(&block)
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
                 position += size;
                 if block.is_empty() {
                     break;

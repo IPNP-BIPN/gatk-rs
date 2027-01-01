@@ -304,6 +304,39 @@ fn each_file_carries_one_more_program_record_than_the_last() {
     }
 }
 
+/// The writer made during the traversal: over a CRAM it is the header as the file has it, since
+/// htsjdk's reader reads it again there (SplitReadsIntegrationTest's `split_reads_missing_lib`).
+#[test]
+fn over_a_cram_the_late_file_has_one_program_record() {
+    let text = golden();
+    let dir = std::env::temp_dir().join(format!("gatk-rs-splitreads-cram-{}", std::process::id()));
+    install_fixtures(&text, &dir);
+    let source = ReadsDataSource::open(&dir.join("plain.bam"), &dir.join("plain.bai"))
+        .expect("the fixture opens");
+    for (extension, added) in [(".bam", 4), (".cram", 1)] {
+        let files = tool::split_reads_to(
+            &dir,
+            &source,
+            &Options {
+                add_output_sam_program_record: true,
+                ..Options::default()
+            },
+            &[Splitter::LibraryName],
+            "late",
+            extension,
+            &|_| true,
+            1,
+            htsjdk_bgzf::Deflater::Jdk,
+        )
+        .expect("it finishes");
+        // Still a BAM: the command line turns it into a CRAM afterwards.
+        let late = ReadsDataSource::open_unindexed(&files.last().expect("a file").0)
+            .expect("the port's own output opens");
+        assert_eq!(late.header().programs.len(), 1 + added, "{extension}");
+    }
+    std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
+}
+
 /// The file the header promises is not the file the reads go to.
 #[test]
 fn a_null_library_makes_two_files_one_of_them_empty() {

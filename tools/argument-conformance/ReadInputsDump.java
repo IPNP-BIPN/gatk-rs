@@ -15,6 +15,7 @@
  *     kind\t<case>\t<commandline, user or other>
  *     line\t<case>\t<a text file the run left>\t<a line of it>
  *     line\t<case>\t<a BAM the run left>\t<the bytes of a record of it, in hexadecimal>
+ *     warned\t<case>\t<a line of what htsjdk printed of an invalid read it let through>
  *
  * A text file's header lines are left out where they name the run (`@PG`, `##`), and so is what a
  * refused run left. The name of a SAM's columns is not checked: they are the record's text.
@@ -60,6 +61,16 @@ public class ReadInputsDump {
         }
     }
 
+    /**
+     * The exception's message. Spark's over a task's exception goes on with the host it ran on and a
+     * stack trace: the exception itself stands for them.
+     */
+    static String message(final Throwable e) {
+        final String message = String.valueOf(e.getMessage());
+        final int host = message.indexOf(", most recent failure: ");
+        return host < 0 || e.getCause() == null ? message : message.substring(0, host) + ": " + e.getCause();
+    }
+
     static void run(final String name, final String... command) throws Exception {
         final Path dir = OUT.resolve(name);
         Files.createDirectories(dir);
@@ -71,9 +82,12 @@ public class ReadInputsDump {
 
         // The tool's own logging carries a clock; what is measured is the files and the refusal.
         final PrintStream original = System.out;
+        final PrintStream originalErr = System.err;
         final ByteArrayOutputStream printed = new ByteArrayOutputStream();
+        final ByteArrayOutputStream warned = new ByteArrayOutputStream();
         try {
             System.setOut(new PrintStream(printed, true, StandardCharsets.UTF_8));
+            System.setErr(new PrintStream(warned, true, StandardCharsets.UTF_8));
             final Object answer =
                     new org.broadinstitute.hellbender.Main().instanceMain(argv.toArray(new String[0]));
             System.setOut(original);
@@ -81,7 +95,7 @@ public class ReadInputsDump {
         } catch (final Throwable e) {
             System.setOut(original);
             System.out.printf("error\t%s\t%s%n", name,
-                    PortLimitationDump.escape(e.getClass().getName() + ":" + e.getMessage()));
+                    PortLimitationDump.escape(e.getClass().getName() + ":" + message(e)));
             // Which handler `mainEntry` gives it to, which decides the status and the banner.
             System.out.printf("kind\t%s\t%s%n", name,
                     e instanceof org.broadinstitute.barclay.argparser.CommandLineException ? "commandline"
@@ -90,6 +104,12 @@ public class ReadInputsDump {
             return;
         } finally {
             System.setOut(original);
+            System.setErr(originalErr);
+            for (final String line : warned.toString(StandardCharsets.UTF_8).split("\n")) {
+                if (line.matches("(Ignoring SAM validation error|Error parsing text SAM file\\.|Line: ).*")) {
+                    System.out.printf("warned\t%s\t%s%n", name, PortLimitationDump.escape(line));
+                }
+            }
         }
         try (final var files = Files.list(dir)) {
             for (final Path file : files.sorted().toList()) {

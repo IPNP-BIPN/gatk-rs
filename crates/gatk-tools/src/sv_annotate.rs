@@ -4,9 +4,14 @@
 //! features the two breakpoints land in, and above all on whether the variant SPANS a feature or
 //! merely overlaps it. The duplication rule is built entirely out of that difference.
 //!
-//! Reading the GTF, the BED and the VCF is not ported, nor is the interval tree that makes the
-//! lookup fast: the transcripts a variant reaches are given to the rules directly. Every rule that
-//! turns a variant and a transcript into a word is.
+//! Reading the VCF is not ported, nor is the interval tree that makes the lookup fast: the
+//! transcripts a variant reaches are given to the rules directly. Every rule that turns a variant
+//! and a transcript into a word is.
+
+use crate::gtf_codec::{FeatureType, Gene, GtfLine};
+use crate::main_entry::Thrown;
+use crate::sv_contig_alignments::{GATK_EXCEPTION, ILLEGAL_ARGUMENT};
+use std::collections::HashMap;
 
 /// The consequence words, as `GATKSVVCFConstants` spells them in the output.
 pub const LOF: &str = "PREDICTED_LOF";
@@ -53,20 +58,21 @@ pub const PROTEIN_CODING_CONSEQUENCES: &[&str] = &[
     BREAKEND_EXON,
 ];
 
-/// `GATKSVVCFConstants.StructuralVariantAnnotationType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `GATKSVVCFConstants.StructuralVariantAnnotationType`, in its order, which sorts two segments of
+/// the same interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SvType {
     Del,
     Dup,
-    Cnv,
     Ins,
     Inv,
+    Cpx,
     Bnd,
     Ctx,
-    Cpx,
+    Cnv,
 }
 
-/// The complex subtypes the annotation rules ask about by name.
+/// `GATKSVVCFConstants.ComplexVariantSubtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComplexSubtype {
     DDup,
@@ -80,6 +86,8 @@ pub enum ComplexSubtype {
     DelInv,
     InvDel,
     DelInvDel,
+    PiDupFr,
+    PiDupRf,
     CtxPpQq,
     CtxPqQp,
     CtxInv,
@@ -128,6 +136,32 @@ impl Interval {
     pub fn contains(&self, other: &Interval) -> bool {
         self.contig == other.contig && self.start <= other.start && other.end <= self.end
     }
+
+    /// `subtract`, which leaves the last base of `other` in the rest.
+    fn subtract(&self, other: &Interval) -> Result<Interval, AnnotateError> {
+        let refused = |why: String| illegal(format!("SimpleIntervaL::subtract(): {why}"));
+        if !self.overlaps(other) {
+            return Err(refused(format!(
+                "The two intervals need to overlap: {self}, {other}"
+            )));
+        }
+        if other.contains(self) {
+            return Err(refused(format!(
+                "Interval to subtract {other} cannot contain starting interval {self}"
+            )));
+        }
+        if self.start < other.start {
+            Interval::new(&self.contig, self.start, other.start)
+        } else {
+            Interval::new(&self.contig, other.end, self.end)
+        }
+    }
+}
+
+impl std::fmt::Display for Interval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}-{}", self.contig, self.start, self.end)
+    }
 }
 
 /// What this tool refuses, and what it accepts and then crashes on.
@@ -147,6 +181,12 @@ pub enum AnnotateError {
     NumberFormat {
         text: String,
     },
+    /// What is thrown over the intervals of a complex variant.
+    Thrown(Thrown),
+}
+
+fn illegal(message: String) -> AnnotateError {
+    AnnotateError::Thrown(Thrown::non_user(ILLEGAL_ARGUMENT, message))
 }
 
 impl AnnotateError {
@@ -167,6 +207,7 @@ impl AnnotateError {
                 format!("Invalid interval. Contig:{contig} start:{start} end:{end}")
             }
             AnnotateError::NumberFormat { text } => format!("For input string: \"{text}\""),
+            AnnotateError::Thrown(thrown) => thrown.message.clone().unwrap_or_default(),
         }
     }
 }
@@ -501,7 +542,7 @@ pub fn sv_segments(
             let mut out = complex_annotation_intervals(
                 &parse_complex_intervals(&variant.complex_intervals)?,
                 variant.complex_type,
-            );
+            )?;
             if variant.complex_type == Some(ComplexSubtype::DDup) {
                 // The sink site, which a dDUP carries in CHROM and POS rather than in the
                 // intervals field.
@@ -519,7 +560,7 @@ pub fn sv_segments(
                 complex_annotation_intervals(
                     &parse_complex_intervals(&variant.complex_intervals)?,
                     variant.complex_type,
-                )
+                )?
             } else {
                 Vec::new()
             };
@@ -596,42 +637,86 @@ pub fn sv_segments(
     }
 }
 
-/// `parseComplexIntervals`: each item reads `SVTYPE_CHROM:POS-END`.
+/// `parseComplexIntervals`: each item reads `SVTYPE_CHROM:POS-END`, and they come back sorted.
+///
+/// The reference splits an item at EVERY underscore, so the interval on a contig whose name holds
+/// one is all of the contig named before it: `DEL_chr1_KI270706v1_random:5-9` is chr1.
 pub fn parse_complex_intervals(items: &[String]) -> Result<Vec<SvSegment>, AnnotateError> {
     let mut out = Vec::new();
     for item in items {
-        let (type_text, locus) = item.split_once('_').expect("a type and a locus");
-        let (contig, range) = locus.split_once(':').expect("a contig and a range");
-        let (start, end) = range.split_once('-').expect("a start and an end");
-        let parse = |text: &str| {
-            text.parse::<i32>()
-                .map_err(|_| AnnotateError::NumberFormat {
-                    text: text.to_string(),
-                })
-        };
+        // `String.split` drops the empty strings at the end.
+        let mut parts = item.trim_end_matches('_').split('_');
+        let name = parts.next().unwrap_or_default();
+        let sv_type = sv_type_named(name).ok_or_else(|| {
+            illegal(format!(
+                "No enum constant org.broadinstitute.hellbender.tools.spark.sv.utils.GATKSVVCFConstants.StructuralVariantAnnotationType.{name}"
+            ))
+        })?;
+        let locus = parts.next().ok_or_else(|| {
+            AnnotateError::Thrown(Thrown::non_user(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                "Index 1 out of bounds for length 1",
+            ))
+        })?;
+        let (contig, start, end) =
+            crate::sv_call_record::simple_interval(locus).map_err(|error| {
+                let message = error.message();
+                if locus.is_empty() {
+                    illegal(message)
+                } else {
+                    AnnotateError::Thrown(Thrown::user(message))
+                }
+            })?;
         out.push(SvSegment {
-            sv_type: match type_text {
-                "DEL" => SvType::Del,
-                "DUP" => SvType::Dup,
-                "INV" => SvType::Inv,
-                "INS" => SvType::Ins,
-                "CNV" => SvType::Cnv,
-                "CTX" => SvType::Ctx,
-                _ => SvType::Bnd,
-            },
-            interval: Interval::new(contig, parse(start)?, parse(end)?)?,
+            sv_type,
+            interval: Interval::new(&contig, start, end)?,
         });
     }
+    out.sort_by(|one, other| {
+        let key = |segment: &SvSegment| (segment.interval.start, segment.interval.end);
+        (one.interval.contig.cmp(&other.interval.contig))
+            .then_with(|| key(one).cmp(&key(other)))
+            .then_with(|| one.sv_type.cmp(&other.sv_type))
+    });
     Ok(out)
 }
 
-/// `getComplexAnnotationIntervals`, reduced to what the segments carry here: the intervals are
-/// taken as they were parsed.
+/// `getComplexAnnotationIntervals`: the segments a complex variant is annotated by.
+///
+/// An inversion of the copy that was inserted says nothing of the bases it was copied from: it is
+/// dropped when the copy went elsewhere, and loses the duplicated ends, coming last, when the copy
+/// stayed beside them. The source of an `INS_iDEL` is dropped too, being a duplication or a
+/// deletion and nobody knows which.
 pub fn complex_annotation_intervals(
     segments: &[SvSegment],
-    _complex_type: Option<ComplexSubtype>,
-) -> Vec<SvSegment> {
-    segments.to_vec()
+    complex_type: Option<ComplexSubtype>,
+) -> Result<Vec<SvSegment>, AnnotateError> {
+    use ComplexSubtype::{
+        DDup, DDupIDel, DelInvDup, DupInv, DupInvDel, DupInvDup, InsIDel, InvDup,
+    };
+    let mut kept = Vec::new();
+    let mut inversion: Option<Interval> = None;
+    for segment in segments {
+        match (segment.sv_type, complex_type) {
+            (SvType::Inv, Some(DDup | DDupIDel | InsIDel)) | (SvType::Ins, Some(InsIDel)) => {}
+            (SvType::Inv, Some(DupInv | InvDup | DupInvDup | DupInvDel | DelInvDup)) => {
+                inversion = Some(segment.interval.clone());
+            }
+            _ => kept.push(segment.clone()),
+        }
+    }
+    if let Some(mut inversion) = inversion {
+        for segment in segments {
+            if segment.sv_type == SvType::Dup {
+                inversion = inversion.subtract(&segment.interval)?;
+            }
+        }
+        kept.push(SvSegment {
+            sv_type: SvType::Inv,
+            interval: inversion,
+        });
+    }
+    Ok(kept)
 }
 
 /// `getSegmentsForNonCodingAnnotations`: a complex variant's DUP segments are always dispersed, so
@@ -646,6 +731,34 @@ pub fn segments_for_non_coding(segments: &[SvSegment], is_complex: bool) -> Vec<
     } else {
         segments.to_vec()
     }
+}
+
+/// `SVUtils.locatableToSVInterval`, with which the genes' tree is asked for each segment and the
+/// non-coding elements' for those [`segments_for_non_coding`] leaves: a contig the VCF does not
+/// name has no index there, and one read to its end no end.
+pub fn off_the_trees(
+    variant: &Variant,
+    max_breakend_len: i32,
+    have_gtf: bool,
+    contigs: &[String],
+) -> Result<(), AnnotateError> {
+    let dispersed = includes_dispersed_duplication(variant.complex_type);
+    let mut segments = sv_segments(variant, max_breakend_len)?;
+    if !have_gtf {
+        segments = segments_for_non_coding(&segments, dispersed);
+    }
+    for Interval { contig, end, .. } in segments.iter().map(|segment| &segment.interval) {
+        if !contigs.contains(contig) {
+            return Err(illegal(format!(
+                "Contig {contig} not in provided contig ID to name map"
+            )));
+        }
+        if *end == i32::MAX {
+            let message = format!("provided end is negative: {}", i32::MIN);
+            return Err(illegal(message));
+        }
+    }
+    Ok(())
 }
 
 /// `isIntergenic`: true when nothing protein-coding was found. `PARTIAL_DISPERSED_DUP` is not in
@@ -665,6 +778,118 @@ pub fn includes_dispersed_duplication(complex_type: Option<ComplexSubtype>) -> b
 pub struct NonCodingElement {
     pub name: String,
     pub interval: Interval,
+}
+
+/// `SVIntervalTree`: values in interval order. An interval put a second time takes the second
+/// value, so of two transcripts, promoters or elements over the same bases only the last is kept.
+#[derive(Debug, Clone)]
+pub struct IntervalTree<T> {
+    contigs: HashMap<String, ContigIntervals<T>>,
+}
+
+/// One contig's `(start, end, value)`, sorted, and its longest interval's `end - start`.
+#[derive(Debug, Clone)]
+struct ContigIntervals<T> {
+    entries: Vec<(i32, i32, T)>,
+    longest: i32,
+}
+
+impl<T> IntervalTree<T> {
+    pub fn new(values: impl IntoIterator<Item = (Interval, T)>) -> Self {
+        let mut contigs: HashMap<String, ContigIntervals<T>> = HashMap::new();
+        for (interval, value) in values {
+            let contig = contigs.entry(interval.contig).or_insert(ContigIntervals {
+                entries: Vec::new(),
+                longest: 0,
+            });
+            contig.longest = contig.longest.max(interval.end - interval.start);
+            contig.entries.push((interval.start, interval.end, value));
+        }
+        for contig in contigs.values_mut() {
+            contig.entries.sort_by_key(|(start, end, _)| (*start, *end));
+            // `dedup_by` drops the later of two equals: swapped, the later value is the one kept.
+            contig.entries.dedup_by(|later, kept| {
+                let same = (later.0, later.1) == (kept.0, kept.1);
+                if same {
+                    std::mem::swap(later, kept);
+                }
+                same
+            });
+        }
+        IntervalTree { contigs }
+    }
+
+    /// `overlappers`, in interval order.
+    pub fn overlappers<'a>(
+        &'a self,
+        query: &Interval,
+    ) -> impl Iterator<Item = &'a (i32, i32, T)> + 'a {
+        let (start, end) = (query.start, query.end);
+        let entries = match self.contigs.get(&query.contig) {
+            Some(contig) => {
+                // One that reaches `start` begins at most `longest` before it.
+                let from = contig
+                    .entries
+                    .partition_point(|entry| entry.0 < start - contig.longest);
+                let to = contig.entries.partition_point(|entry| entry.0 <= end);
+                &contig.entries[from..to.max(from)]
+            }
+            None => &[],
+        };
+        entries.iter().filter(move |entry| entry.1 >= start)
+    }
+}
+
+/// `GTFIntervalTreesContainer`: a protein-coding GTF's transcripts, their promoters and their
+/// start sites.
+#[derive(Debug, Clone)]
+pub struct GtfIntervalTrees {
+    transcripts: IntervalTree<Transcript>,
+    promoters: IntervalTree<String>,
+    start_sites: IntervalTree<String>,
+}
+
+impl GtfIntervalTrees {
+    /// `buildIntervalTreesFromGTF`, which refuses a promoter window that leaves no interval.
+    pub fn new(
+        transcripts: Vec<Transcript>,
+        promoter_window: i32,
+    ) -> Result<GtfIntervalTrees, AnnotateError> {
+        let (mut promoters, mut start_sites) = (Vec::new(), Vec::new());
+        for transcript in &transcripts {
+            let site = transcript.transcription_start_site();
+            start_sites.push((
+                Interval {
+                    contig: transcript.contig.clone(),
+                    start: site,
+                    end: site,
+                },
+                transcript.gene_name.clone(),
+            ));
+            promoters.push((
+                promoter_interval(transcript, promoter_window)?,
+                transcript.gene_name.clone(),
+            ));
+        }
+        Ok(GtfIntervalTrees {
+            transcripts: IntervalTree::new(
+                transcripts
+                    .into_iter()
+                    .map(|transcript| (transcript.interval(), transcript)),
+            ),
+            promoters: IntervalTree::new(promoters),
+            start_sites: IntervalTree::new(start_sites),
+        })
+    }
+}
+
+/// `buildIntervalTreeFromBED`.
+pub fn non_coding_tree(elements: Vec<NonCodingElement>) -> IntervalTree<String> {
+    IntervalTree::new(
+        elements
+            .into_iter()
+            .map(|element| (element.interval, element.name)),
+    )
 }
 
 /// The running consequence map, kept as a sorted association list so the output order is the
@@ -732,11 +957,8 @@ pub struct Annotation {
 /// intergenic, then the promoter and the non-coding elements, then the nearest start site.
 pub fn annotate_structural_variant(
     variant: &Variant,
-    transcripts: &[Transcript],
-    non_coding: &[NonCodingElement],
-    have_gtf: bool,
-    have_bed: bool,
-    promoter_window: i32,
+    gtf: Option<&GtfIntervalTrees>,
+    non_coding: Option<&IntervalTree<String>>,
     max_breakend_len: i32,
 ) -> Result<Annotation, AnnotateError> {
     let mut consequences = Consequences::default();
@@ -744,12 +966,9 @@ pub fn annotate_structural_variant(
     let dispersed = includes_dispersed_duplication(complex_type);
     let segments = sv_segments(variant, max_breakend_len)?;
 
-    if have_gtf {
+    if let Some(gtf) = gtf {
         for segment in &segments {
-            for transcript in transcripts {
-                if !segment.interval.overlaps(&transcript.interval()) {
-                    continue;
-                }
+            for (_, _, transcript) in gtf.transcripts.overlappers(&segment.interval) {
                 if let Some(consequence) =
                     annotate_transcript(&segment.interval, segment.sv_type, dispersed, transcript)
                 {
@@ -764,43 +983,43 @@ pub fn annotate_structural_variant(
 
     let non_coding_segments = segments_for_non_coding(&segments, dispersed);
 
-    if have_gtf {
+    if let Some(gtf) = gtf {
         // The promoter is inferred, and only when the gene has no coding consequence already.
         for segment in &non_coding_segments {
             let named = consequences.named_genes();
-            for transcript in transcripts {
-                let promoter = promoter_interval(transcript, promoter_window)?;
-                if !segment.interval.overlaps(&promoter) {
-                    continue;
-                }
-                if !named.contains(&transcript.gene_name) {
-                    consequences.add(PROMOTER, &transcript.gene_name);
+            for (_, _, gene) in gtf.promoters.overlappers(&segment.interval) {
+                if !named.contains(gene) {
+                    consequences.add(PROMOTER, gene);
                 }
             }
         }
     }
 
-    if have_bed {
+    if let Some(non_coding) = non_coding {
         for segment in &non_coding_segments {
-            for element in non_coding {
-                if !segment.interval.overlaps(&element.interval) {
-                    continue;
-                }
-                let consequence = if variant_spans_feature(&segment.interval, &element.interval) {
+            for (start, end, name) in non_coding.overlappers(&segment.interval) {
+                let spanned = segment.interval.start <= *start && *end <= segment.interval.end;
+                let consequence = if spanned {
                     NONCODING_SPAN
                 } else {
                     NONCODING_BREAKPOINT
                 };
-                consequences.add(consequence, &element.name);
+                consequences.add(consequence, name);
             }
         }
     }
 
+    // Merged whether or not they are used, so segments that cannot be are refused here.
+    let nearest_segments = segments_for_nearest_tss(&non_coding_segments, complex_type)?;
     // The nearest start site, for an intergenic variant that reached no promoter.
-    if have_gtf && !consequences.contains(PROMOTER) && intergenic {
-        for segment in segments_for_nearest_tss(&non_coding_segments, complex_type) {
-            if let Some(gene) = nearest_transcription_start_site(&segment.interval, transcripts) {
-                consequences.add(NEAREST_TSS, &gene);
+    if let Some(gtf) = gtf {
+        if intergenic && !consequences.contains(PROMOTER) {
+            for segment in nearest_segments {
+                if let Some(gene) =
+                    nearest_transcription_start_site(&segment.interval, &gtf.start_sites)
+                {
+                    consequences.add(NEAREST_TSS, gene);
+                }
             }
         }
     }
@@ -808,16 +1027,17 @@ pub fn annotate_structural_variant(
     Ok(Annotation {
         id: variant.id.clone(),
         consequences: consequences.sorted(),
-        intergenic: have_gtf.then_some(intergenic),
+        intergenic: gtf.is_some().then_some(intergenic),
     })
 }
 
 /// `getSegmentForNearestTSS`: the subtypes whose remaining segments are merged into one, so that a
-/// complex event gets a single nearest start site from its outer breakpoints.
+/// complex event gets a single nearest start site from its outer breakpoints. Segments that do not
+/// touch are refused, and so is an event left with none.
 pub fn segments_for_nearest_tss(
     segments: &[SvSegment],
     complex_type: Option<ComplexSubtype>,
-) -> Vec<SvSegment> {
+) -> Result<Vec<SvSegment>, AnnotateError> {
     let merged = matches!(
         complex_type,
         Some(ComplexSubtype::InsIDel)
@@ -828,60 +1048,72 @@ pub fn segments_for_nearest_tss(
             | Some(ComplexSubtype::DelInvDup)
             | Some(ComplexSubtype::DelInvDel)
     );
-    if !merged || segments.is_empty() {
-        return segments.to_vec();
+    if !merged {
+        return Ok(segments.to_vec());
     }
-    let mut span = segments[0].interval.clone();
-    for segment in &segments[1..] {
-        span.start = span.start.min(segment.interval.start);
-        span.end = span.end.max(segment.interval.end);
+    let thrown = |class, message: String| AnnotateError::Thrown(Thrown::non_user(class, message));
+    let (first, rest) = segments.split_first().ok_or_else(|| {
+        thrown(
+            "java.lang.IndexOutOfBoundsException",
+            "Index 0 out of bounds for length 0".to_string(),
+        )
+    })?;
+    let mut span = first.interval.clone();
+    for next in rest.iter().map(|segment| &segment.interval) {
+        // `SimpleInterval.contiguous`, whose sums wrap as an `int` does.
+        let contiguous = span.contig == next.contig
+            && span.start <= next.end.wrapping_add(1)
+            && next.start <= span.end.wrapping_add(1);
+        if !contiguous {
+            return Err(thrown(
+                GATK_EXCEPTION,
+                format!("The two intervals need to be contiguous: {span} {next}"),
+            ));
+        }
+        span.start = span.start.min(next.start);
+        span.end = span.end.max(next.end);
     }
-    vec![SvSegment {
+    Ok(vec![SvSegment {
         sv_type: SvType::Del,
         interval: span,
-    }]
+    }])
 }
 
 /// `annotateNearestTranscriptionStartSite`: the nearest start site on the SAME contig.
 ///
 /// The reference asks the interval tree for the greatest site at or below the variant and the
 /// least site at or above it, then keeps the one with the smaller gap, comparing with a strict
-/// `<`. That comparison decides a tie in favour of the site AFTER the variant, which is what the
-/// `before` half of the sort key reproduces here.
+/// `<`: a tie is the site AFTER the variant's.
 ///
 /// The measured fixture separates its two candidates by more than ten thousand bases either way,
 /// so what the golden pins is the ORDERING, not the exact gap: an off-by-one in the arithmetic
 /// below would not show up in it.
-pub fn nearest_transcription_start_site(
+fn nearest_transcription_start_site<'a>(
     variant: &Interval,
-    transcripts: &[Transcript],
-) -> Option<String> {
-    let mut best: Option<(i32, bool, String)> = None;
-    for transcript in transcripts {
-        if transcript.contig != variant.contig {
-            continue;
-        }
-        let tss = transcript.transcription_start_site();
-        // The site is held as the half-open interval [tss, tss + 1), so the gap to a variant
-        // starting after it is measured from tss + 1.
-        let (gap, before) = if tss < variant.start {
-            (variant.start - (tss + 1), true)
-        } else if variant.end < tss {
-            (tss - variant.end - 1, false)
-        } else {
-            (0, false)
-        };
-        let candidate = (gap, before, transcript.gene_name.clone());
-        best = match best {
-            Some(current) if (current.0, current.1) <= (candidate.0, candidate.1) => Some(current),
-            _ => Some(candidate),
-        };
+    start_sites: &'a IntervalTree<String>,
+) -> Option<&'a String> {
+    let sites = &start_sites.contigs.get(&variant.contig)?.entries;
+    // The tree orders by start, then by end: a site is [tss, tss + 1), so one at the variant's own
+    // start is at or below it, and at or above it too when the variant is one base.
+    let at_or_below = sites.partition_point(|site| site.0 <= variant.start);
+    let above = if variant.start == variant.end {
+        sites.partition_point(|site| site.0 < variant.start)
+    } else {
+        at_or_below
+    };
+    let before = at_or_below.checked_sub(1).map(|index| &sites[index]);
+    let after = sites.get(above);
+    let gap_before = before.map_or(i32::MAX, |site| variant.start - (site.0 + 1));
+    let gap_after = after.map_or(i32::MAX, |site| site.0 - (variant.end + 1));
+    if gap_before < gap_after {
+        before
+    } else {
+        after
     }
-    best.map(|(_, _, gene)| gene)
+    .map(|site| &site.2)
 }
 
-/// `ComplexVariantSubtype` by its VCF name, over the subtypes the rules tell apart; the others
-/// (`piDUP_FR`, `piDUP_RF`) are valid and simply carry no rule.
+/// `COMPLEX_VARIANT_SUBTYPE_MAP`: a subtype by its VCF name.
 pub fn complex_subtype(name: &str) -> Option<ComplexSubtype> {
     Some(match name {
         "dDUP" => ComplexSubtype::DDup,
@@ -895,6 +1127,8 @@ pub fn complex_subtype(name: &str) -> Option<ComplexSubtype> {
         "delINV" => ComplexSubtype::DelInv,
         "INVdel" => ComplexSubtype::InvDel,
         "delINVdel" => ComplexSubtype::DelInvDel,
+        "piDUP_FR" => ComplexSubtype::PiDupFr,
+        "piDUP_RF" => ComplexSubtype::PiDupRf,
         "CTX_PP/QQ" => ComplexSubtype::CtxPpQq,
         "CTX_PQ/QP" => ComplexSubtype::CtxPqQp,
         "CTX_INV" => ComplexSubtype::CtxInv,
@@ -917,111 +1151,60 @@ pub fn sv_type_named(name: &str) -> Option<SvType> {
     })
 }
 
-fn gtf_attribute<'a>(attributes: &'a str, key: &str) -> Option<&'a str> {
-    attributes.split(';').find_map(|entry| {
-        let (name, value) = entry.trim().split_once(' ')?;
-        (name == key).then(|| value.trim().trim_matches('"'))
-    })
-}
-
-/// The transcripts of a protein-coding GTF as `buildIntervalTreesFromGTF` walks them: one per
-/// `transcript_id`, carrying its own line and every exon, CDS, codon and UTR line under it, and
-/// only on a contig `contigs` (the VCF's dictionary) names.
-///
-/// The GENCODE codec's validation is not ported: a file it would refuse is read here as far as its
-/// lines allow.
-pub fn transcripts_from_gtf(gtf: &str, contigs: &[String]) -> Vec<Transcript> {
-    let mut transcripts: Vec<(String, Transcript)> = Vec::new();
-    for line in gtf.lines() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 9 || !contigs.iter().any(|c| c == fields[0]) {
-            continue;
-        }
-        let (Ok(start), Ok(end)) = (fields[3].parse::<i32>(), fields[4].parse::<i32>()) else {
-            continue;
-        };
-        let Some(id) = gtf_attribute(fields[8], "transcript_id") else {
-            continue;
-        };
-        let kind = match fields[2] {
-            "transcript" => FeatureKind::Transcript,
-            "exon" => FeatureKind::Exon,
-            "CDS" => FeatureKind::Cds,
-            "start_codon" => FeatureKind::StartCodon,
-            "stop_codon" => FeatureKind::StopCodon,
-            "UTR" => FeatureKind::Utr,
-            _ => continue,
-        };
-        if kind == FeatureKind::Transcript {
-            transcripts.push((
-                id.to_string(),
-                Transcript {
-                    gene_name: gtf_attribute(fields[8], "gene_name")
-                        .unwrap_or_default()
-                        .to_string(),
-                    contig: fields[0].to_string(),
-                    start,
-                    end,
-                    negative_strand: fields[6] == "-",
-                    features: vec![Feature { kind, start, end }],
-                },
-            ));
-        } else if let Some((_, transcript)) = transcripts.iter_mut().find(|(key, _)| key == id) {
-            transcript.features.push(Feature { kind, start, end });
-        }
-    }
-    transcripts.into_iter().map(|(_, t)| t).collect()
-}
-
-/// The non-coding elements of a BED as `buildIntervalTreeFromBED` reads them: the name column, the
-/// start made one-based, header lines skipped, and an element on a contig the VCF does not name
-/// dropped. A data line whose coordinates do not parse is `Integer.parseInt`'s refusal.
-pub fn non_coding_from_bed(
-    bed: &str,
+/// `buildIntervalTreesFromGTF`: the transcripts of each gene of a protein-coding GTF with the
+/// features under them that the rules read, only on a contig `contigs` (the VCF's dictionary) names.
+pub fn transcripts_from_gtf<'a>(
+    genes: impl Iterator<Item = Result<Gene<'a>, Thrown>>,
     contigs: &[String],
-) -> Result<Vec<NonCodingElement>, AnnotateError> {
-    let mut elements = Vec::new();
-    for line in bed.lines() {
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
-        {
-            continue;
+) -> Result<Vec<Transcript>, Thrown> {
+    let mut transcripts = Vec::new();
+    for gene in genes {
+        for transcript in gene?.transcripts("getContig()")? {
+            let line = &transcript.line;
+            if !contigs.iter().any(|contig| contig == line.contig) {
+                continue;
+            }
+            let feature = |line: &GtfLine| {
+                let kind = match line.feature_type {
+                    FeatureType::Transcript => FeatureKind::Transcript,
+                    FeatureType::Exon => FeatureKind::Exon,
+                    FeatureType::Cds => FeatureKind::Cds,
+                    FeatureType::StartCodon => FeatureKind::StartCodon,
+                    FeatureType::StopCodon => FeatureKind::StopCodon,
+                    FeatureType::Utr => FeatureKind::Utr,
+                    FeatureType::Gene | FeatureType::Selenocysteine => return None,
+                };
+                let (start, end) = (line.start, line.end);
+                Some(Feature { kind, start, end })
+            };
+            transcripts.push(Transcript {
+                gene_name: line.field("gene_name").unwrap_or_default().to_string(),
+                contig: line.contig.to_string(),
+                start: line.start,
+                end: line.end,
+                negative_strand: line.negative_strand,
+                features: transcript.lines().filter_map(feature).collect(),
+            });
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        let start: i32 = fields[1]
-            .trim()
-            .parse()
-            .map_err(|_| AnnotateError::NumberFormat {
-                text: fields[1].to_string(),
-            })?;
-        let end: i32 = fields[2]
-            .trim()
-            .parse()
-            .map_err(|_| AnnotateError::NumberFormat {
-                text: fields[2].to_string(),
-            })?;
-        if !contigs.iter().any(|c| c == fields[0]) {
-            continue;
-        }
-        elements.push(NonCodingElement {
-            name: fields
-                .get(3)
-                .map(|name| name.to_string())
-                .unwrap_or_default(),
-            interval: Interval {
-                contig: fields[0].to_string(),
-                start: start + 1,
-                end,
-            },
-        });
     }
-    Ok(elements)
+    Ok(transcripts)
+}
+
+/// `buildIntervalTreeFromBED`: the name of each feature, without those on a contig the VCF does not
+/// name.
+pub fn non_coding_from_bed(
+    features: Vec<htsjdk_tribble::bed::BedFeature>,
+    contigs: &[String],
+) -> Vec<NonCodingElement> {
+    let named = features.into_iter();
+    let named = named.filter(|feature| contigs.contains(&feature.contig));
+    let element = |feature: htsjdk_tribble::bed::BedFeature| NonCodingElement {
+        name: feature.name,
+        interval: Interval {
+            contig: feature.contig,
+            start: feature.start,
+            end: feature.end,
+        },
+    };
+    named.map(element).collect()
 }

@@ -143,7 +143,9 @@ fn run(text: &str, run: &str) -> Result<(String, Option<String>), FilterAnalysis
             &eval.reference,
             &eval.alternates,
         )
-    }) {
+    })
+    .unwrap()
+    {
         let record = match step.truth {
             Some(index) => &truth[index],
             None => &eval[step.eval.expect("a step has one side or the other")],

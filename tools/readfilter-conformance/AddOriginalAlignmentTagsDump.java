@@ -110,7 +110,7 @@ public class AddOriginalAlignmentTagsDump {
     static void tags(final Path dir, final String label) throws Exception {
         final Path output = dir.resolve("AddOriginalAlignmentTags." + label + ".bam");
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(output.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(output)) {
             for (final SAMRecord record : reader) {
                 System.out.printf("tags\t%s\t%s\t%s\t%s%n", label, record.getReadName(),
                         String.valueOf(record.getStringAttribute("OA")),
@@ -151,7 +151,7 @@ public class AddOriginalAlignmentTagsDump {
         header.addProgramRecord(existing);
 
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             for (int i = 0; i < 6; i++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("r" + i);
@@ -226,7 +226,7 @@ public class AddOriginalAlignmentTagsDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

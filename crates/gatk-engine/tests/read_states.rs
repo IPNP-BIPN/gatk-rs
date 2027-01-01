@@ -208,7 +208,7 @@ fn every_step_holds_what_the_reference_holds() {
             compared += 1;
 
             manager
-                .update_read_states()
+                .update_read_states(&header)
                 .unwrap_or_else(|e| panic!("{label} step {index}: {e:?}"));
         }
     }

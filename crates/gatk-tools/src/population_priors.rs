@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use htsjdk_vcf::variant::{format_vcf_double, Value, VariantContext};
 
 use crate::calculate_genotype_posteriors::{self as posteriors, record_from_vc, Options, Record};
+use crate::genotyping_engine::EngineError;
 
 /// The supporting callset and the reference samples assumed where it is silent.
 #[derive(Debug, Clone)]
@@ -39,68 +40,26 @@ impl PopulationPriors {
     /// `calculatePosteriorProbs(vc, getMatchingPriors(position, ...), numRefSamplesForPrior, options)`,
     /// which refuses a record whose largest ploidy (two without genotypes) is not two: a haploid
     /// or triploid `--ploidy-regions` interval meets that refusal at its first record.
-    pub fn apply(&self, vc: &VariantContext) -> Result<VariantContext, String> {
-        let max_ploidy = vc
-            .genotypes
-            .iter()
-            .map(|genotype| genotype.alleles.len())
-            .max()
-            .filter(|&ploidy| ploidy > 0)
-            .unwrap_or(2);
-        if max_ploidy != 2 {
-            return Err("Genotype posteriors not yet implemented for ploidy != 2".to_string());
-        }
+    pub fn apply(&self, vc: &VariantContext) -> Result<VariantContext, EngineError> {
+        let refused = |refusal: posteriors::Refused| EngineError::Runtime {
+            class: refusal.class().to_string(),
+            message: refusal.message(&vc.contig),
+        };
         let matching = i32::try_from(vc.start)
             .ok()
             .and_then(|start| self.records.get(&vc.contig)?.get(&start))
             .map_or(&[][..], Vec::as_slice);
         let answer = posteriors::calculate_posterior_probs(
-            &record_from_vc(vc),
+            &record_from_vc(vc).map_err(refused)?,
             matching,
             self.num_ref_if_missing,
             &OPTIONS,
-        );
+        )
+        .map_err(refused)?;
         let mut out = vc.clone();
-        for called in &answer.genotypes {
-            let Some(genotype) = out
-                .genotypes
-                .iter_mut()
-                .find(|genotype| genotype.sample_name == called.sample)
-            else {
-                continue;
-            };
-            let Some(values) = &called.posteriors else {
-                continue;
-            };
-            genotype.alleles = posteriors::called_alleles(called, &vc.alleles);
-            if let Some(gq) = called.gq {
-                genotype.gq = Some(gq);
-            }
-            if called.stripped {
-                genotype.ad = None;
-                genotype.dp = None;
-                genotype.pl = None;
-                genotype.extended.clear();
-            }
-            genotype.extended.retain(|(key, _)| key != "PP");
-            genotype
-                .extended
-                .push(("PP".to_string(), Value::Str(join(values))));
-        }
-        if let Some(prior) = &answer.prior {
-            set(&mut out, "PG", join(prior));
-            chromosome_counts(&mut out);
-        }
+        answer.write_into(&mut out);
         Ok(out)
     }
-}
-
-fn join(values: &[i32]) -> String {
-    values
-        .iter()
-        .map(i32::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 fn set(vc: &mut VariantContext, key: &str, value: String) {
@@ -146,5 +105,7 @@ pub fn chromosome_counts(vc: &mut VariantContext) {
     if vc.alleles.len() > 1 {
         set(vc, "AC", counts.join(","));
         set(vc, "AF", frequencies.join(","));
+    } else {
+        (vc.attributes).retain(|(name, _)| name != "AC" && name != "AF");
     }
 }

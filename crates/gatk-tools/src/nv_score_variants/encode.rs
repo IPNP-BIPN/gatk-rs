@@ -8,6 +8,8 @@ use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
 
 /// The tensors' edge: reads by positions, and the window of reference.
 pub const WINDOW: usize = 128;
@@ -27,31 +29,114 @@ const MAPPING_QUALITY_MAX: f64 = 60.0;
 const SKIP: u8 = b'~';
 const INDEL: u8 = b'*';
 
-/// `SeqIO.to_dict(SeqIO.parse(reference_file, format="fasta"))`, upper-cased where it is used.
-pub fn read_fasta(path: &str) -> Result<HashMap<String, Vec<u8>>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("FileNotFoundError: {path}: {e}"))?;
-    let mut contigs = HashMap::new();
-    let mut current: Option<(String, Vec<u8>)> = None;
-    for line in bytes.split(|b| *b == b'\n') {
-        if line.first() == Some(&b'>') {
-            if let Some((name, sequence)) = current.take() {
-                if contigs.insert(name.clone(), sequence).is_some() {
-                    return Err(format!("ValueError: Duplicate key '{name}'"));
-                }
+/// `SeqIO.to_dict(SeqIO.parse(reference_file, format="fasta"))`, its sequences left in the file and
+/// read a window at a time.
+pub struct Fasta {
+    file: BufReader<File>,
+    contigs: HashMap<String, Contig>,
+}
+
+#[derive(Default)]
+struct Contig {
+    length: usize,
+    /// A base's index and where in the file to read on from to reach it, one every 64 KiB or so.
+    marks: Vec<(usize, u64)>,
+}
+
+const CHUNK: usize = 1 << 16;
+
+/// What Biopython leaves of a sequence's lines.
+fn is_base(byte: &u8) -> bool {
+    !matches!(byte, b' ' | b'\r' | b'\n')
+}
+
+impl Fasta {
+    /// One pass over the file, to find its sequences.
+    pub fn open(path: &str) -> Result<Fasta, String> {
+        let failed = |e: std::io::Error| format!("FileNotFoundError: {path}: {e}");
+        let file = File::open(path).map_err(failed)?;
+        let mut file = BufReader::with_capacity(CHUNK, file);
+        let mut contigs = HashMap::new();
+        let mut keep = |(name, contig): (String, Contig)| match contigs.insert(name.clone(), contig)
+        {
+            Some(_) => Err(format!("ValueError: Duplicate key '{name}'")),
+            None => Ok(()),
+        };
+        let mut current: Option<(String, Contig)> = None;
+        // The title line being read, which a chunk may cut.
+        let mut title: Option<Vec<u8>> = None;
+        let (mut at, mut starts_line) = (0u64, true);
+        loop {
+            let chunk = file.fill_buf().map_err(failed)?;
+            let line_end = chunk.iter().position(|byte| *byte == b'\n');
+            let piece = &chunk[..line_end.map_or(chunk.len(), |end| end + 1)];
+            if starts_line && piece.first() == Some(&b'>') {
+                title = Some(Vec::new());
             }
-            let title = String::from_utf8_lossy(&line[1..]);
-            let name = title.split_whitespace().next().unwrap_or("").to_string();
-            current = Some((name, Vec::new()));
-        } else if let Some((_, sequence)) = &mut current {
-            sequence.extend(line.iter().filter(|b| **b != b' ' && **b != b'\r'));
+            if let Some(mut line) = title.take() {
+                line.extend_from_slice(piece);
+                if line_end.is_none() && !piece.is_empty() {
+                    title = Some(line);
+                } else {
+                    let text = String::from_utf8_lossy(&line[1..]);
+                    let name = text.split_whitespace().next().unwrap_or("").to_string();
+                    if let Some(before) = current.replace((name, Contig::default())) {
+                        keep(before)?;
+                    }
+                }
+            } else if let Some((_, Contig { length, marks })) = &mut current {
+                if marks.last().is_none_or(|(base, _)| *length - base >= CHUNK) {
+                    marks.push((*length, at));
+                }
+                *length += piece.iter().filter(|byte| is_base(byte)).count();
+            }
+            if piece.is_empty() {
+                break;
+            }
+            let read = piece.len();
+            (at, starts_line) = (at + read as u64, line_end.is_some());
+            file.consume(read);
         }
-    }
-    if let Some((name, sequence)) = current.take() {
-        if contigs.insert(name.clone(), sequence).is_some() {
-            return Err(format!("ValueError: Duplicate key '{name}'"));
+        if let Some(last) = current {
+            keep(last)?;
         }
+        Ok(Fasta { file, contigs })
     }
-    Ok(contigs)
+
+    fn contig(&self, name: &str) -> Result<&Contig, String> {
+        let contig = self.contigs.get(name);
+        contig.ok_or_else(|| format!("KeyError: '{name}'"))
+    }
+
+    /// The sequence's bases `from..to`, as far as it goes, in upper case.
+    fn bases(&mut self, name: &str, from: usize, to: usize) -> Result<Vec<u8>, String> {
+        let Contig { length, marks } = self.contig(name)?;
+        let to = to.min(*length);
+        let mut bases = Vec::with_capacity(to.saturating_sub(from));
+        if from >= to {
+            return Ok(bases);
+        }
+        // The first mark is the first base's.
+        let (mut at, offset) = marks[marks.partition_point(|(base, _)| *base <= from) - 1];
+        let failed = |e: std::io::Error| format!("OSError: {name}: {e}");
+        let file = &mut self.file;
+        file.seek(SeekFrom::Start(offset)).map_err(failed)?;
+        while at < to {
+            let chunk = file.fill_buf().map_err(failed)?;
+            if chunk.is_empty() {
+                return Err(failed(ErrorKind::UnexpectedEof.into()));
+            }
+            for byte in chunk.iter().filter(|byte| is_base(byte)) {
+                if (from..to).contains(&at) {
+                    bases.push(byte.to_ascii_uppercase());
+                }
+                at += 1;
+            }
+            let read = chunk.len();
+            file.consume(read);
+        }
+        Ok(bases)
+    }
 }
 
 /// `get_variant_window`.
@@ -141,6 +226,7 @@ fn annotation(entry: &InfoEntry, definition: Option<&Definition>) -> Result<f64,
         },
         InfoValue::Text(text) => python_float(text)
             .ok_or_else(|| format!("ValueError: could not convert string to float: '{text}'")),
+        InfoValue::Genotype(_) => Err(sequence_error()),
     }
 }
 
@@ -153,37 +239,41 @@ pub fn annotations(
         ["MQ", "DP", "SOR", "FS", "QD", "MQRankSum", "ReadPosRankSum"];
     let mut out = [0f32; 7];
     for (slot, key) in out.iter_mut().zip(BEST_PRACTICES) {
+        let definition = definitions.get(key);
         if let Some(entry) = record.info.iter().find(|e| e.key == key) {
-            *slot = annotation(entry, definitions.get(key))? as f32;
+            *slot = annotation(entry, definition)? as f32;
+        } else if definition.is_none() {
+            // `VariantRecordInfo.get`, whose default is for a key the header has.
+            return Err("ValueError: Invalid header".to_string());
         }
     }
     Ok(out)
 }
 
 /// `ReferenceEncoder` with `_LeftStrategy` and `DNAVectorEncoder("N")`: `(window, 4)`.
-pub fn reference_tensor(
-    contigs: &HashMap<String, Vec<u8>>,
-    record: &Record,
-) -> Result<Vec<f32>, String> {
+pub fn reference_tensor(reference: &mut Fasta, record: &Record) -> Result<Vec<f32>, String> {
     let (start, end) = variant_window(record.pos - 1, record.reference.len() as i64);
     let mut tensor = vec![0f32; WINDOW * 4];
-    let contig = contigs
-        .get(&record.contig)
-        .ok_or_else(|| format!("KeyError: '{}'", record.contig))?;
+    let contig = record.contig.as_str();
     let interval_start = start.max(0);
-    let interval_end = end.min(contig.len() as i64) + i64::from(start < 0);
+    let interval_end = end.min(reference.contig(contig)?.length as i64) + i64::from(start < 0);
+    let bases = reference.bases(
+        contig,
+        interval_start as usize,
+        interval_end.max(0) as usize,
+    )?;
     for i in interval_start..interval_end {
-        let Some(base) = contig.get(i as usize) else {
+        let position = (i - interval_start) as usize;
+        let Some(base) = bases.get(position) else {
             return Err("IndexError: index out of range".to_string());
         };
-        let position = (i - interval_start) as usize;
         if position >= WINDOW {
             return Err(format!(
                 "IndexError: index {position} is out of bounds for axis 0 with size {WINDOW}"
             ));
         }
         let at = position * 4;
-        match base.to_ascii_uppercase() {
+        match base {
             b'A' => tensor[at] = 1.0,
             b'C' => tensor[at + 1] = 1.0,
             b'G' => tensor[at + 2] = 1.0,
@@ -427,7 +517,7 @@ impl ReadTensorEncoder {
     /// `__call__`: `(reads, window, channels)`. `fetched` is `fetch(contig, start, stop)`.
     pub fn encode(
         &mut self,
-        contigs: &HashMap<String, Vec<u8>>,
+        reference: &mut Fasta,
         record: &Record,
         fetched: Vec<BamRecord>,
     ) -> Result<Vec<f32>, String> {
@@ -462,19 +552,9 @@ impl ReadTensorEncoder {
 
         let mut tensor = vec![0f32; READ_LIMIT * WINDOW * READ_CHANNELS];
         // `get_reference`.
-        let contig = contigs
-            .get(&record.contig)
-            .ok_or_else(|| format!("KeyError: '{}'", record.contig))?;
         let from = start.max(0) as usize;
-        let to = ((end + i64::from(start < 0)).max(0) as usize).min(contig.len());
-        let slice: Vec<u8> = if from < to {
-            contig[from..to]
-                .iter()
-                .map(u8::to_ascii_uppercase)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let to = (end + i64::from(start < 0)).max(0) as usize;
+        let slice = reference.bases(&record.contig, from, to)?;
         let reference = add_insertions(slice, &insertions, &INDEL, 0, Some(&0u8));
         // `insert_reference`.
         for (i, base) in reference.iter().take(WINDOW).enumerate() {
@@ -658,8 +738,62 @@ pub fn overlaps(read: &BamRecord, begin: i64, end: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::vcf::Header;
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// Windows read from the file against the whole of each sequence, as Biopython joins it.
+    #[test]
+    fn a_window_is_the_same_bases_as_in_a_sequence_held_whole() {
+        let bases = |count: usize, salt: usize| -> String {
+            let base = |i: usize| b"ACGTNacgtn"[(i * i / 7 + i / 3 + salt) % 10] as char;
+            (0..count).map(base).collect()
+        };
+        let one_line = bases(200_000, 1);
+        let wrapped: Vec<String> = bases(150_000, 5)
+            .as_bytes()
+            .chunks(61)
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect();
+        let text = format!(
+            "no title yet\n>whole and more\n{one_line}\n>empty\n>wrapped\r\n{}\r\n\n>gaps\nAC GT\nn n>\n\
+             ac\n>last",
+            wrapped.join("\r\n")
+        );
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("some.fasta");
+        std::fs::write(&path, &text).expect("a fasta");
+        let path = path.to_string_lossy().into_owned();
+        let mut fasta = Fasta::open(&path).expect("four sequences and an empty one");
+        let expected = [
+            ("whole", one_line.to_uppercase()),
+            ("empty", String::new()),
+            ("wrapped", wrapped.concat().to_uppercase()),
+            ("gaps", "ACGTNN>AC".to_string()),
+            ("last", String::new()),
+        ];
+        assert_eq!(fasta.contigs.len(), expected.len());
+        for (name, sequence) in &expected {
+            let length = sequence.len();
+            assert_eq!(fasta.contig(name).expect("a contig").length, length);
+            for from in (0..length + 200)
+                .step_by(997)
+                .chain([length.saturating_sub(3)])
+            {
+                let window = from.min(length)..(from + 129).min(length);
+                let read = fasta.bases(name, from, from + 129).expect("a window");
+                assert_eq!(read, sequence.as_bytes()[window], "{name} from {from}");
+            }
+        }
+        assert_eq!(
+            fasta.bases("absent", 0, 1),
+            Err("KeyError: 'absent'".to_string())
+        );
+
+        std::fs::write(&path, ">a\nA\n>b\nC\n>a x\nG\n").expect("a fasta");
+        let twice = Fasta::open(&path).err();
+        assert_eq!(twice, Some("ValueError: Duplicate key 'a'".to_string()));
+    }
 
     #[test]
     fn the_window_grows_only_at_the_start_of_a_contig() {
@@ -703,6 +837,31 @@ mod tests {
         assert_eq!(
             digest,
             "eb86654aff4bb3bcfe0ce8957efb16ef21d264805585ba47771b8fb6608e2df9"
+        );
+    }
+
+    /// GATK 4.7.0.0 on calls whose header lacks `MQ`: `ValueError: Invalid header`, where a record
+    /// without an annotation its header does define reads as zero.
+    #[test]
+    fn an_annotation_the_header_does_not_define_is_refused() {
+        let all = ["MQ", "DP", "SOR", "FS", "QD", "MQRankSum", "ReadPosRankSum"];
+        let lines: Vec<String> = all
+            .iter()
+            .map(|id| format!("##INFO=<ID={id},Number=1,Type=Float,Description=\"x\">"))
+            .chain(["##contig=<ID=chr20>".to_string()])
+            .collect();
+        let of = |lines: &[String]| {
+            let meta: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let header = Header::parse(&meta, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+                .unwrap_or_else(|_| panic!("a header"));
+            let record =
+                Record::parse(&header, "chr20\t10\t.\tA\tC\t50\tPASS\tDP=7").expect("a record");
+            annotations(&record, &header.info)
+        };
+        assert_eq!(of(&lines), Ok([0.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(
+            of(&lines[1..]),
+            Err("ValueError: Invalid header".to_string())
         );
     }
 

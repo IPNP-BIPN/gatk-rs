@@ -139,7 +139,7 @@ fn table(text: &str, run: &str) -> String {
     let eval = records(text, eval_file);
 
     let mut concordance_summary = Concordance::default();
-    for step in concordance(&truth, &eval, &dictionary, concordant) {
+    for step in concordance(&truth, &eval, &dictionary, concordant).unwrap() {
         if step.state != ConcordanceState::TruePositive {
             continue;
         }

@@ -236,8 +236,8 @@ public class ExtractVariantAnnotationsDump {
 
     /** Every VCF here is QUERIED by interval, so each needs an index beside it. */
     static Path index(final Path path) throws Exception {
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(path.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(path.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(path,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(path);
         return path;
     }
 

@@ -59,6 +59,11 @@ impl AssemblyVariantsOut {
         self.queue.push((index, vc));
     }
 
+    /// What was written before any shutdown: on Spark, where there is none, all of it.
+    pub fn written(&self) -> &[VariantContext] {
+        &self.written
+    }
+
     /// What the file holds at shutdown: the early writes, then the queue in its array order.
     pub fn records(&self) -> Vec<VariantContext> {
         let mut out = self.written.clone();

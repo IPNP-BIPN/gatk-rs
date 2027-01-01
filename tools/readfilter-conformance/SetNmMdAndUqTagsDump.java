@@ -46,7 +46,6 @@ import htsjdk.samtools.SamReaderFactory;
 import htsjdk.samtools.reference.FastaSequenceIndexCreator;
 import picard.sam.SetNmMdAndUqTags;
 
-import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -110,7 +109,7 @@ public class SetNmMdAndUqTagsDump {
         // written in coordinate order.
         final boolean presorted = order == SAMFileHeader.SortOrder.coordinate;
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, presorted, file.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, presorted, file)) {
             // A perfect match arriving with no tags at all: gains NM=0, MD=8 and UQ=0.
             writer.addAlignment(read(header, "perfect", "chr1", 1, "8M", "ACGTACGT",
                     quals(8, 30), null, null, null));
@@ -205,7 +204,7 @@ public class SetNmMdAndUqTagsDump {
         final StringBuilder text = new StringBuilder();
         try (SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(htsjdk.samtools.ValidationStringency.SILENT)
-                .open(new File(bam.toString()))) {
+                .open(bam)) {
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));
             }

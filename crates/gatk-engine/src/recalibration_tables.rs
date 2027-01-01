@@ -88,6 +88,13 @@ pub enum NestedArrayError {
 }
 
 impl NestedArrayError {
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            NestedArrayError::IndexOutOfBounds { .. } => "java.lang.ArrayIndexOutOfBoundsException",
+            _ => "java.lang.IllegalArgumentException",
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             NestedArrayError::NoDimensions => {

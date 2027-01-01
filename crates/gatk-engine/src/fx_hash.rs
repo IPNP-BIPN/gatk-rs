@@ -27,9 +27,12 @@ impl Hasher for FxHasher {
             self.add(u64::from_le_bytes(*word));
         }
         if !rest.is_empty() {
-            let mut word = [0u8; 8];
-            word[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(word) ^ ((rest.len() as u64) << 59));
+            // The last eight bytes, though some are in the word before, or all there are.
+            let word = match bytes.last_chunk() {
+                Some(last) => u64::from_le_bytes(*last),
+                None => (rest.iter()).fold(0, |word, byte| (word << 8) | u64::from(*byte)),
+            };
+            self.add(word ^ ((rest.len() as u64) << 59));
         }
     }
 

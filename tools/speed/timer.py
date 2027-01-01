@@ -141,6 +141,7 @@ def main(spec_path):
     spec = json.loads(Path(spec_path).read_text())
     reps, timeout = spec["reps"], spec["timeout"]
     runs = {"oracle": [], "port": []}
+    sides = spec.get("sides", runs)
     if spec.get("scale"):
         # At scale, `reps` runs per side, the sides alternating (oracle first on even repetitions).
         # The first run of each side writes into its kept directory, which is what is compared and
@@ -154,7 +155,7 @@ def main(spec_path):
             if rep and budget and (time.perf_counter() - started) / rep * (rep + 1) > budget:
                 break
             order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
-            for side in (side for side in order if side in spec.get("sides", order)):
+            for side in (side for side in order if side in sides):
                 # Both sides write to the same path, /work/out, which points at the side's own
                 # directory: an output records the path it was written to (a BAM's @PG CL).
                 kept = Path(spec["out"][side])
@@ -177,7 +178,7 @@ def main(spec_path):
         reps = -1
     for rep in range(reps + 1):
         order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
-        for side in order:
+        for side in (side for side in order if side in sides):
             runs[side].append(run(spec[side], timeout))
     result = {"cold": runs}
     if spec.get("steady"):

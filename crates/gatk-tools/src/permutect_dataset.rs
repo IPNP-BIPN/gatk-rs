@@ -14,8 +14,8 @@
 //!    panel's `PON` flag, and on a queue per variant type that an artifact fills and a variant
 //!    drains; a variant's alternate reads are downsampled to `Random(1).nextInt(5, 20)`;
 //!  * a read set larger than its downsampling count is cut by `Collections.shuffle` WITHOUT a
-//!    generator, so the reference's own output then changes from run to run. The port refuses that
-//!    case rather than answer with one of the possible outputs;
+//!    generator, so the reads the reference keeps change from run to run. The port keeps as many,
+//!    drawn from a seed: one of the reference's possible outputs, and always the same one;
 //!  * the tumour samples are a `HashSet`, so with two tumours the reads come in that set's order;
 //!  * `read-groups.table` lists a `HashMap` of the read group ids, in its iteration order;
 //!  * the variant features are written `%.2f` from their `float` values, the log likelihoods
@@ -25,6 +25,7 @@ use gatk_annotation::assembly_complexity;
 use gatk_annotation::per_allele::{BaseQuality, ReadPosition};
 use gatk_annotation::read_grouping::ReferenceBases;
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::fragment::Fragment;
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::java_format::format_decimals;
@@ -86,18 +87,25 @@ impl Label {
     }
 }
 
-/// What a datum refuses, in the reference's classes, or the port's own limitation.
+/// What a datum refuses, in the reference's classes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DatasetError {
-    Runtime { class: String, message: String },
-    Limitation(String),
+pub struct DatasetError {
+    pub class: String,
+    pub message: String,
 }
 
 fn runtime(class: &str, message: impl Into<String>) -> DatasetError {
-    DatasetError::Runtime {
+    DatasetError {
         class: class.to_string(),
         message: message.into(),
     }
+}
+
+/// An engine's refusal, under the class and message it names.
+fn refused(error: impl AsException) -> DatasetError {
+    let text = error.exception();
+    let (class, message) = class_and_message(&text).expect("class: message");
+    runtime(class, message)
 }
 
 /// The arguments every engine shares.
@@ -146,6 +154,11 @@ pub struct Datasets {
     pub read_groups: Vec<String>,
     /// The sequence dictionary's contigs, in order.
     pub contigs: Vec<String>,
+    /// What draws the reads kept of a set above its downsampling count: `Collections.shuffle`'s one
+    /// generator, which both engines draw from. GATK's has no seed, so each of its runs keeps other
+    /// reads: this is one of its answers, the same at every run (broadinstitute/gatk#9591), and no
+    /// call depends on it.
+    pub draws: JavaRandom,
 }
 
 impl Datasets {
@@ -180,8 +193,11 @@ impl Datasets {
         reads: &AlleleLikelihoods<BamRecord, Allele>,
         fragments: &AlleleLikelihoods<Fragment, Haplotype>,
         haplotypes: &[&Haplotype],
-        contig_index: usize,
     ) -> Result<(), DatasetError> {
+        // `sequenceDictionary.getSequenceIndex`: the reference's order, not the reads' header's.
+        let contig_index = (self.contigs.iter())
+            .position(|contig| *contig == vc.contig)
+            .map_or(-1, |index| index as i64);
         let arguments = self.arguments.clone();
         let normal_samples = self.normal_samples.clone();
         let read_groups = self.read_groups.clone();
@@ -209,6 +225,7 @@ impl Datasets {
                 fragments,
                 haplotypes,
                 contig_index,
+                &mut self.draws,
             )?;
         }
         Ok(())
@@ -284,7 +301,8 @@ fn add_datum(
     reads: &AlleleLikelihoods<BamRecord, Allele>,
     fragments: &AlleleLikelihoods<Fragment, Haplotype>,
     haplotypes: &[&Haplotype],
-    contig_index: usize,
+    contig_index: i64,
+    draws: &mut JavaRandom,
 ) -> Result<(), DatasetError> {
     let ref_bases = ReferenceBases::local_bases(reference_window.0, reference_window.1, vc);
     let ref_allele = vc.alleles[0].base_string();
@@ -305,6 +323,7 @@ fn add_datum(
     // written: read from the call before its annotations.
     let popafs = doubles(numbers, "POPAF");
     let tumor_lods = doubles(numbers, "TLOD");
+    let log10_to_log = gatk_engine::allele_likelihoods::log10_to_log;
     let blacklisted = vc.attributes.iter().any(|(name, _)| name == "PON");
     let tumor_ads = sum_ads(vc, &tumor_samples);
     let normal_ads = sum_ads(vc, normal_samples);
@@ -321,7 +340,7 @@ fn add_datum(
     }
     let remap = |record: &VariantContext| {
         crate::reference_confidence_merger::remap_alleles(record, longest)
-            .map_err(|e| runtime("java.lang.IllegalStateException", format!("{e:?}")))
+            .map_err(|e| runtime(e.java_class(), e.message()))
     };
     let remapped_alts: Vec<Allele> = remap(vc)?.into_iter().skip(1).collect();
     let mut truth_alleles: Vec<Allele> = Vec::new();
@@ -349,10 +368,11 @@ fn add_datum(
             1 => 1,
             _ => 2,
         };
-        let tlod = tumor_lods.get(n).copied().unwrap_or(0.0);
+        // `getTumorLogOdds`: the thresholds are natural logarithms, `TLOD` is not.
+        let tumor_log_odds = log10_to_log(tumor_lods.get(n).copied().unwrap_or(0.0));
         let popaf = popafs.get(n).copied().unwrap_or(0.0);
         if engine.training {
-            let likely_seq_error = tlod < TLOD_THRESHOLD;
+            let likely_seq_error = tumor_log_odds < TLOD_THRESHOLD;
             let definite_germline = !likely_seq_error
                 && popaf < COMMON_POPAF_THRESHOLD
                 && tumor_af > 0.35
@@ -390,9 +410,9 @@ fn add_datum(
                 queue.pop_front();
                 let count = bounded_next_int(&mut engine.random, 5, 20);
                 alt_downsample.push((alt.clone(), count as usize));
-            } else if tlod > 5.0 && blacklisted {
+            } else if tumor_log_odds > 5.0 && blacklisted {
                 labels.push(Label::Artifact);
-            } else if tlod > 4.0 && tumor_af < 0.3 {
+            } else if tumor_log_odds > 4.0 && tumor_af < 0.3 {
                 labels.push(Label::Unlabeled);
             } else {
                 labels.push(Label::Ignore);
@@ -414,18 +434,12 @@ fn add_datum(
     let complexity = assembly_complexity::annotate_with_event_maps(
         vc, fragments, haplotypes, false,
     )
-    .map_err(|e| match e {
-        assembly_complexity::ComplexityError::NoCarrier => {
-            runtime("java.util.NoSuchElementException", "No value present")
-        }
-        assembly_complexity::ComplexityError::NullPointer => {
-            runtime("java.lang.NullPointerException", "null")
-        }
-        assembly_complexity::ComplexityError::NoReference => runtime(
-            "java.lang.IndexOutOfBoundsException",
-            "no reference haplotype",
-        ),
+    .map_err(|e| {
+        let (class, message) = e.thrown();
+        runtime(class, message)
     })?;
+    // The normal's reads are drawn first, and then left out of the dataset.
+    kept_reads(normal_samples, reads, arguments, &[], draws);
     let tumor_reads = read_vectors(
         vc,
         &tumor_samples,
@@ -434,6 +448,7 @@ fn add_datum(
         arguments,
         &alt_downsample,
         read_groups,
+        draws,
     )?;
 
     for n in 0..num_alt {
@@ -493,7 +508,6 @@ fn add_datum(
             normal_depth,
             normal_ads[n + 1]
         ));
-        let log10_to_log = gatk_engine::allele_likelihoods::log10_to_log;
         let seq_error = -log10_to_log(tlod) - jmath::math::log(f64::from(tumor_depth) + 1.0);
         text.push_str(&format_decimals(seq_error, 3));
         text.push('\n');
@@ -513,19 +527,16 @@ fn add_datum(
 /// One featurized read: `None` where the reference adds a null.
 type ReadVector = Vec<Option<i64>>;
 
-/// `FeaturizedReadSets.getReadVectors` for the tumour: in the call's allele order, each allele's
-/// informative best reads over the samples, downsampled, then featurized.
-fn read_vectors(
-    vc: &VariantContext,
+/// Each allele's informative best reads over the samples, in the likelihoods' allele order, cut by the
+/// shuffle to the allele's downsampling count.
+fn kept_reads<'r>(
     samples: &[String],
-    reads: &AlleleLikelihoods<BamRecord, Allele>,
-    fragments: &AlleleLikelihoods<Fragment, Haplotype>,
+    reads: &'r AlleleLikelihoods<BamRecord, Allele>,
     arguments: &DatasetArguments,
     alt_downsample: &[(Allele, usize)],
-    read_groups: &[String],
-) -> Result<Vec<Vec<ReadVector>>, DatasetError> {
-    let allele_count = reads.number_of_alleles();
-    let mut by_allele: Vec<Vec<BamRecord>> = vec![Vec::new(); allele_count];
+    draws: &mut JavaRandom,
+) -> Vec<Vec<&'r BamRecord>> {
+    let mut by_allele: Vec<Vec<&BamRecord>> = vec![Vec::new(); reads.number_of_alleles()];
     for sample in samples {
         let Some(s) = reads.index_of_sample(sample) else {
             continue;
@@ -538,10 +549,10 @@ fn read_vectors(
                 continue;
             };
             let evidence = reads.sample_evidence(s).unwrap_or(&[]);
-            by_allele[index].push(evidence[best.evidence_index].clone());
+            by_allele[index].push(&evidence[best.evidence_index]);
         }
     }
-    for (index, reads_of_allele) in by_allele.iter().enumerate() {
+    for (index, reads_of_allele) in by_allele.iter_mut().enumerate() {
         let allele = reads.get_allele(index).expect("an allele");
         let downsample = if allele.is_reference() {
             arguments.max_ref_count
@@ -552,14 +563,27 @@ fn read_vectors(
                 .map_or(arguments.max_alt_count, |(_, n)| *n)
         };
         if reads_of_allele.len() > downsample {
-            return Err(DatasetError::Limitation(format!(
-                "a Permutect read set of {} reads above its downsampling count of {downsample} is \
-                 cut by Collections.shuffle without a generator, which the reference does not \
-                 reproduce from run to run.",
-                reads_of_allele.len()
-            )));
+            crate::variant_recalibrator_model::shuffle(reads_of_allele, draws);
+            reads_of_allele.truncate(downsample);
         }
     }
+    by_allele
+}
+
+/// `FeaturizedReadSets.getReadVectors` for the tumour: in the call's allele order, each allele's
+/// informative best reads over the samples, downsampled, then featurized.
+#[allow(clippy::too_many_arguments)]
+fn read_vectors(
+    vc: &VariantContext,
+    samples: &[String],
+    reads: &AlleleLikelihoods<BamRecord, Allele>,
+    fragments: &AlleleLikelihoods<Fragment, Haplotype>,
+    arguments: &DatasetArguments,
+    alt_downsample: &[(Allele, usize)],
+    read_groups: &[String],
+    draws: &mut JavaRandom,
+) -> Result<Vec<Vec<ReadVector>>, DatasetError> {
+    let by_allele = kept_reads(samples, reads, arguments, alt_downsample, draws);
     // `bestHaplotypes`: each fragment's reads, the later put winning.
     let mut best_haplotypes: Vec<(BamRecord, Haplotype)> = Vec::new();
     for sample in samples {
@@ -571,7 +595,7 @@ fn read_vectors(
             let Some(haplotype) = best.allele.clone() else {
                 continue;
             };
-            for read in &evidence[best.evidence_index].reads {
+            for read in evidence[best.evidence_index].reads.iter() {
                 match best_haplotypes.iter_mut().find(|(r, _)| r == read) {
                     Some(entry) => entry.1 = haplotype.clone(),
                     None => best_haplotypes.push((read.clone(), haplotype.clone())),
@@ -689,13 +713,29 @@ fn featurize(
             &ALIGNMENT_TO_BEST_HAPLOTYPE_SW_PARAMETERS,
             SwOverhangStrategy::SoftClip,
         )
-        .map_err(|e| runtime("java.lang.IllegalArgumentException", format!("{e:?}")))?;
+        .map_err(refused)?;
     let mut copy = read.clone();
     copy.cigar = alignment.cigar.clone();
     let start_in_haplotype = alignment.alignment_offset;
     let mut machine = gatk_engine::alignment_state::AlignmentStateMachine::new(&copy);
     let malformed = |e: gatk_engine::alignment_state::MalformedRead| {
-        runtime("htsjdk.samtools.SAMFormatException", format!("{e:?}"))
+        let edge = match e {
+            gatk_engine::alignment_state::MalformedRead::StartsWithDeletion => "starts",
+            gatk_engine::alignment_state::MalformedRead::EndsWithDeletion => "ends",
+        };
+        runtime(
+            "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead",
+            format!(
+                "Read {} {}:{}-{} is malformed: read {edge} with deletion. Cigar: {}. Although \
+                 the SAM spec technically permits such reads, this is often indicative of \
+                 malformed files.",
+                copy.read_name,
+                vc.contig,
+                gatk_engine::read_utils::start(&copy),
+                gatk_engine::read_utils::end(&copy),
+                copy.cigar.to_text()
+            ),
+        )
     };
     machine.step_forward_on_genome().map_err(malformed)?;
     let mut ranged = [[0i64; FEATURES_PER_RANGE]; 3];

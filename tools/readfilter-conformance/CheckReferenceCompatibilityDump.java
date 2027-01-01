@@ -164,7 +164,7 @@ public class CheckReferenceCompatibilityDump {
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, true, file.toFile())) {
+                .makeBAMWriter(header, true, file)) {
             final SAMRecord record = new SAMRecord(header);
             record.setReadName("r1");
             record.setReferenceName("chr1");

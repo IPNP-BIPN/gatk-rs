@@ -1040,8 +1040,8 @@ impl<A: AlleleType> AlleleLikelihoods<htsjdk_bam::record::BamRecord, A> {
                         row[new_index] += self.value(sample, allele, *old_index);
                     }
                 }
-                let group_reads: Vec<htsjdk_bam::record::BamRecord> =
-                    group.iter().map(|index| reads[*index].clone()).collect();
+                let group_reads: Vec<&htsjdk_bam::record::BamRecord> =
+                    group.iter().map(|index| &reads[*index]).collect();
                 // `createAndAvoidFailure` never fails on a non-empty group, and a group produced by
                 // the grouping is never empty. The `Err` arm exists because `match` must cover
                 // every case the type allows, not because it is reachable.

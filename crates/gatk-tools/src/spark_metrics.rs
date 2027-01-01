@@ -6,8 +6,9 @@
 //! or `hellbender.metrics`, under a metric class of GATK's, so they are ported from there and read
 //! one partition's reads in order.
 
+use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
+use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, MetricsFile, Value};
 
 const PAIRED: u16 = 0x1;
@@ -524,6 +525,21 @@ pub struct InsertSizeArguments {
     pub levels: Vec<String>,
 }
 
+/// What stops [`insert_size`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertSizeError {
+    /// What a task says of a read.
+    Read(String),
+    /// `Histogram.getMax` of a category without a read, on the driver.
+    EmptyCategory,
+}
+
+impl From<String> for InsertSizeError {
+    fn from(message: String) -> Self {
+        InsertSizeError::Read(message)
+    }
+}
+
 /// `PerUnitInsertSizeMetricsCollector`. The map is a `LinkedHashMap` because Kryo cannot carry an
 /// `EnumMap`, so the rows come in insertion order, FR, TANDEM, RF, where Picard's come FR, RF, TANDEM.
 struct InsertSizeUnit {
@@ -557,13 +573,24 @@ impl InsertSizeUnit {
 
     /// `addMetricsToFile`. The width is a FIELD that the first category to pass sets when no
     /// `--width` did, so that category's median and deviation trim every category after it.
-    fn add_to_file(mut self, file: &mut MetricsFile, arguments: &InsertSizeArguments) {
+    /// `Err` is a category with no read, which only a negative `--min-category-reads-percentage`
+    /// lets pass.
+    fn add_to_file(
+        mut self,
+        file: &mut MetricsFile,
+        arguments: &InsertSizeArguments,
+    ) -> Result<(), InsertSizeError> {
         let total_inserts: f64 = self.histograms.iter().map(|(_, h)| h.count()).sum();
         let mut trim_width = arguments.width;
         for (orientation, histogram) in &mut self.histograms {
             let total = histogram.count();
-            if total <= total_inserts * f64::from(arguments.minimum_pct) {
+            let least = total_inserts * f64::from(arguments.minimum_pct);
+            // No count is above NaN.
+            if least.is_nan() || total <= least {
                 continue;
+            }
+            if total == 0.0 {
+                return Err(InsertSizeError::EmptyCategory);
             }
             let median = histogram.median();
             let median_absolute_deviation = histogram.median_absolute_deviation();
@@ -599,6 +626,7 @@ impl InsertSizeUnit {
                     .collect(),
             });
         }
+        Ok(())
     }
 }
 
@@ -637,8 +665,8 @@ fn insert_size_widths(
     widths
 }
 
-/// `SamPairUtil.getPairOrientation` as htsjdk 4.2.0 has it, indexed as the unit's histograms are:
-/// no mate cigar, and a tie is `RF`.
+/// `SamPairUtil.getPairOrientation`, indexed as the unit's histograms are: 5' ends that meet are
+/// `FR`, and a forward read's mate ends where `MC` says, or where the insert size does without it.
 fn insert_size_orientation(
     record: &BamRecord,
     header: &htsjdk_bam::header::SamHeader,
@@ -672,18 +700,23 @@ fn insert_size_orientation(
     if reverse == (record.flags & MATE_REVERSE != 0) {
         return Ok(1);
     }
+    // `CoordMath.getEnd`, in Java's `int`.
+    let end = |start: i32, length: i32| start.wrapping_add(length).wrapping_sub(1);
     let (positive, negative) = if reverse {
-        (
-            i64::from(record.mate_alignment_start),
-            i64::from(record.alignment_end()),
-        )
+        (record.mate_alignment_start, record.alignment_end())
     } else {
-        (
-            i64::from(record.alignment_start),
-            i64::from(record.alignment_start) + i64::from(record.inferred_insert_size),
-        )
+        let mate_end = match record.tags.get(Tag::new(b"MC")) {
+            Some(TagValue::Str(cigar)) => {
+                let mate = Cigar::new(crate::sv_evidence::text_cigar(cigar)?);
+                end(record.mate_alignment_start, mate.reference_length() as i32)
+            }
+            // shortcut: an `MC` that is no string is read as absent, where htsjdk throws a
+            // `SAMException`, until a file has one.
+            _ => end(record.alignment_start, record.inferred_insert_size),
+        };
+        (record.alignment_start, mate_end)
     };
-    Ok(if positive < negative { 0 } else { 2 })
+    Ok(if positive <= negative { 0 } else { 2 })
 }
 
 /// `InsertSizeMetricsCollector`: the metrics file's text, or `None` when every category fell
@@ -694,7 +727,7 @@ pub fn insert_size(
     header: &htsjdk_bam::header::SamHeader,
     arguments: &InsertSizeArguments,
     headers: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, InsertSizeError> {
     // `MultiLevelReducibleCollector.setup`, whatever order the levels were asked in.
     type Distributor = (&'static str, Vec<(Option<String>, InsertSizeUnit)>);
     let mut distributors: Vec<Distributor> = Vec::new();
@@ -732,7 +765,7 @@ pub fn insert_size(
                 // A read no group answers for is `unknown`, and only this distributor makes no
                 // unknown collector: `UnsupportedOperationException`, with the filters off.
                 if group.is_none() {
-                    return Err("Should not happen".to_string());
+                    return Err("Should not happen".to_string().into());
                 }
                 0
             } else {
@@ -770,7 +803,7 @@ pub fn insert_size(
     let mut file = with_headers(headers);
     for (_, units) in distributors {
         for (_, unit) in units {
-            unit.add_to_file(&mut file, arguments);
+            unit.add_to_file(&mut file, arguments)?;
         }
     }
     Ok((!file.histograms.is_empty()).then(|| file.write()))
@@ -779,7 +812,6 @@ pub fn insert_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use htsjdk_bam::tag::TagValue;
 
     #[test]
     fn a_read_without_a_place_is_not_aligned_whatever_its_flag() {

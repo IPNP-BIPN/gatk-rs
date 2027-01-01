@@ -63,7 +63,11 @@ pub enum FinalizeError {
     /// `NullPointerException`: a read whose sample is not in the sample list.
     UnknownSample(Option<String>),
     /// `IllegalArgumentException` from `FragmentCollection.create`: reads out of start order.
-    OutOfOrder(String),
+    OutOfOrder {
+        read: String,
+        start: i32,
+        previous: i32,
+    },
     /// `ArrayIndexOutOfBoundsException` in the overlap adjustment.
     IndexOutOfBounds,
 }
@@ -96,7 +100,7 @@ pub fn finalize_region(
     } else {
         ClippingRepresentation::HardclipBases
     };
-    let mut reads_to_use = Vec::new();
+    let mut reads_to_use = Vec::with_capacity(region.size());
     let mut hard_clipped_reads_to_use = Vec::new();
     // Each read is moved through the clips, and a clip that leaves it as it was hands it on
     // instead of a copy; the region's reads are replaced below anyway.
@@ -250,7 +254,8 @@ pub fn clean_overlapping_read_pairs_with_indels(
     half_of_pcr_snv_qual: Option<u8>,
     half_of_pcr_indel_qual: Option<u8>,
 ) -> Result<(), FinalizeError> {
-    let mut by_sample: Vec<Vec<usize>> = vec![Vec::new(); samples.len()];
+    let share = |_| Vec::with_capacity(reads.len() / samples.len() + 1);
+    let mut by_sample: Vec<Vec<usize>> = samples.iter().map(share).collect();
     for (index, read) in reads.iter().enumerate() {
         let sample = crate::read_group::attribute(read, header, "SM");
         let slot = samples
@@ -283,12 +288,17 @@ fn overlapping_pairs(
     let mut pairs = Vec::new();
     // Keyed by name: a name waits at most once, since its second read pairs with it at once.
     let mut waiting: crate::fx_hash::FxHashMap<&str, usize> = Default::default();
+    waiting.reserve(indices.len() / 2);
     let mut last_start = -1;
     for &i in indices {
         let read = &reads[i];
         let start = read_utils::start(read);
         if start < last_start {
-            return Err(FinalizeError::OutOfOrder(read.read_name.clone()));
+            return Err(FinalizeError::OutOfOrder {
+                read: read.read_name.clone(),
+                start,
+                previous: last_start,
+            });
         }
         last_start = start;
         let singleton = !read::is_paired(read)
@@ -380,12 +390,10 @@ fn adjust_quals_of_overlapping_paired_fragments(
 /// `ReadUtils.getBaseInsertionQualities` and `getBaseDeletionQualities`: the tag's phred+33
 /// string, or `DEFAULT_INSERTION_DELETION_QUAL` (45) at every base when the read has none.
 fn indel_qualities(read: &BamRecord, tag: &[u8; 2]) -> Vec<u8> {
-    match read.tags.get(htsjdk_bam::tag::Tag::new(tag)) {
-        Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-            text.bytes().map(|b| b.wrapping_sub(33)).collect()
-        }
-        _ => vec![45; read.read_bases.len()],
-    }
+    read.tags.with_str(Tag::new(tag), |text| match text {
+        Some(text) => text.bytes().map(|b| b.wrapping_sub(33)).collect(),
+        None => vec![45; read.read_bases.len()],
+    })
 }
 
 /// `ReadUtils.setInsertionBaseQualities` and `setDeletionBaseQualities`: the qualities written

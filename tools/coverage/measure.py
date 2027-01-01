@@ -8,6 +8,8 @@ array against both sides and writes `tools/coverage/measured.json`, which the da
 What is recorded, per tool:
 
 * `rows`: the array's size at the declared strength;
+* `array`: a digest of those rows' arguments. A measurement of other rows than the committed array's
+  is not one of that array, and the reports say so (`run_array.on_an_older_array`);
 * `rejected`: how many rows the REFERENCE refused. A rejected row is not a failed run: the
   reference refuses a block-compressed input whose output is not a `.tbi`, and reproducing that
   refusal is as much a part of the claim as reproducing an index;
@@ -147,6 +149,7 @@ def main(argv):
             continue
         tools[tool] = {
             "rows": int(match["rows"]),
+            "array": run_array.array_digest(tool, options.t),
             "accepted": int(match["rows"]) - int(match["rejected"]),
             "rejected": int(match["rejected"]),
             "distinct_outputs": int(match["distinct"]),

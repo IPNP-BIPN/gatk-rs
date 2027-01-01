@@ -3,7 +3,9 @@
 //! The same function, `fml_correct_core`, serves twice: once to correct with `ec_k`, once with
 //! `min_asm_ovlp` (33) to trim every read to its longest streak of counted k-mers, or to empty it.
 
-use crate::htab::{bfc_kmer_append, bfc_kmer_change, bfc_kmer_hash, BfcCh, BfcKmer, BFC_KMER_NULL};
+use crate::htab::{
+    bfc_kmer_append, bfc_kmer_change, bfc_kmer_hash, BfcCh, BfcKmer, BFC_KMER_NULL, NO_KMER,
+};
 use crate::ksort::{ks_heapdown, ks_heapup};
 use crate::{cvttsd2si, Bseq, FmlOpt, SEQ_NT6_TABLE};
 
@@ -55,7 +57,7 @@ fn qual_at_least(qual: u8, q: i32) -> bool {
 }
 
 /// `worker_count`, through `bfc_kmer_insert`.
-fn worker_count(ch: &mut BfcCh, s: &Bseq, k: i32, q: i32) {
+fn worker_count(ch: &mut BfcCh, s: &Bseq, k: i32, q: i32, places: &mut Vec<u32>) {
     let mut x = BFC_KMER_NULL;
     let mut qmer = 0u64;
     let mask = (1u64 << k) - 1;
@@ -67,23 +69,26 @@ fn worker_count(ch: &mut BfcCh, s: &Bseq, k: i32, q: i32) {
             qmer = ((qmer << 1) | u64::from(qual_at_least(s.qual[i], q))) & mask;
             l += 1;
             if l >= k {
-                ch.insert(&bfc_kmer_hash(k, &x), qmer == mask);
+                ch.insert(&bfc_kmer_hash(k, &x), qmer == mask, places);
+                continue;
             }
         } else {
             l = 0;
             qmer = 0;
             x = BFC_KMER_NULL;
         }
+        places.push(NO_KMER);
     }
 }
 
-/// `fml_count`.
-fn fml_count(seq: &[Bseq], k: i32, q: i32, l_pre: i32) -> BfcCh {
+/// `fml_count`, and where the k-mer that ends at each base is.
+fn fml_count(seq: &[Bseq], k: i32, q: i32, l_pre: i32) -> (BfcCh, Vec<u32>) {
     let mut ch = BfcCh::new(k, l_pre);
+    let mut places = Vec::new();
     for s in seq {
-        worker_count(&mut ch, s, k, q);
+        worker_count(&mut ch, s, k, q, &mut places);
     }
-    ch
+    (ch, places)
 }
 
 /// `ecbase_t`, its `ec`, `absent` and `i` left out: they are written and never read.
@@ -194,38 +199,20 @@ fn bfc_ec_first_kmer(k: i32, s: &[EcBase], start: i32, x: &mut BfcKmer) -> i32 {
     i
 }
 
-/// `bfc_ec_kcov`.
-fn bfc_ec_kcov(k: i32, min_occ: i32, s: &mut [EcBase], ch: &BfcCh) {
-    let mut x = BFC_KMER_NULL;
-    let mut l = 0;
-    for i in 0..s.len() {
-        let c = &mut s[i];
-        c.high_end = false;
-        c.solid_end = false;
-        c.lcov = 0;
-        c.hcov = 0;
-        if c.b < 4 {
-            bfc_kmer_append(k, &mut x, c.b as i32);
-            l += 1;
-            if l >= k {
-                let r = ch.kmer_occ(&x);
-                if r >= 0 {
-                    if ((r >> 8) & 0x3f) >= min_occ + 1 {
-                        c.high_end = true;
-                    }
-                    if (r & 0xff) >= min_occ {
-                        c.solid_end = true;
-                        let high = u8::from(c.high_end);
-                        for sj in &mut s[i + 1 - k as usize..=i] {
-                            sj.lcov = (sj.lcov + 1) & 0x3f;
-                            sj.hcov = (sj.hcov + high) & 0x3f;
-                        }
-                    }
-                }
+/// `bfc_ec_kcov`, of bases that [`bfc_seq_conv`] has just written.
+fn bfc_ec_kcov(k: i32, min_occ: i32, s: &mut [EcBase], occ: &[i32]) {
+    for (i, &r) in occ.iter().enumerate() {
+        if r == UNKNOWN {
+            continue;
+        }
+        let high = ((r >> 8) & 0x3f) >= min_occ + 1;
+        s[i].high_end = high;
+        if (r & 0xff) >= min_occ {
+            s[i].solid_end = true;
+            for sj in &mut s[i + 1 - k as usize..=i] {
+                sj.lcov = (sj.lcov + 1) & 0x3f;
+                sj.hcov = (sj.hcov + u8::from(high)) & 0x3f;
             }
-        } else {
-            l = 0;
-            x = BFC_KMER_NULL;
         }
     }
 }
@@ -267,6 +254,20 @@ struct Penalty {
     b: u8,
 }
 
+impl Penalty {
+    /// Of the base the read has, by the count of the k-mer that ends there.
+    #[inline]
+    fn kept(o: &BfcOpt, c: &EcBase, os: i32) -> Penalty {
+        Penalty {
+            ec: 0,
+            ec_high: 0,
+            absent: u8::from(os < 0 || (os & 0xff) < o.min_cov),
+            absent_high: u8::from(os < 0 || ((os >> 8) & 0xff) < o.min_cov),
+            b: c.b,
+        }
+    }
+}
+
 /// `echeap1_t`.
 #[derive(Clone, Copy)]
 struct EcHeap1 {
@@ -296,7 +297,12 @@ struct Ec1Buf<'a> {
     seq: Vec<EcBase>,
     ec: [Vec<EcBase>; 2],
     mode: i32,
+    /// `kmer_occ` of the read's k-mer that ends at each base, as the read came.
+    occ: Vec<i32>,
 }
+
+/// In [`Ec1Buf::occ`], a base that ends no k-mer.
+const UNKNOWN: i32 = i32::MIN;
 
 /// `heap_lt`.
 #[inline]
@@ -361,7 +367,16 @@ fn buf_backtrack(s: &[EcStack1], mut end: i32, seq_n: usize, path: &mut [EcBase]
     }
 }
 
-/// `bfc_ec1dir`, on `e.seq`, into `e.ec[ec_i]`: negative when there is no path.
+/// Whether `bfc_ec1dir` leaves a base alone and tries no other in its place, by the count of the k-mer
+/// that ends there.
+#[inline]
+fn is_fixed(o: &BfcOpt, c: &EcBase, os: i32) -> bool {
+    (c.q != 0 && (os & 0xff) >= o.min_cov + 1 && c.lcov as i32 >= o.min_cov + 1)
+        || 4 * i32::from(c.hcov) > 3 * o.k
+}
+
+/// `bfc_ec1dir`, on `e.seq`, into `e.ec[ec_i]`: negative when there is no path. `e.seq` is the read
+/// for an `ec_i` of 0 and its reverse complement for 1.
 fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
     let o = e.opt;
     let seq = &e.seq;
@@ -410,6 +425,20 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
         ec[i].b = seq[i].b;
         ec[i].ob = seq[i].ob;
     }
+    // A k-mer and its reverse complement have one count.
+    let occ = |i: i32| match ec_i {
+        0 => e.occ[i as usize],
+        _ => e.occ[(n - 1 - i + o.k - 1) as usize],
+    };
+    // The bases from here on are fixed on any path that has made no correction for K bases.
+    let mut settled = n;
+    while settled > z.i {
+        let os = occ(settled - 1);
+        if os == UNKNOWN || !is_fixed(o, &seq[settled as usize - 1], os) {
+            break;
+        }
+        settled -= 1;
+    }
     // exhaustive error correction
     loop {
         let mut stop = false;
@@ -418,7 +447,7 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
             rv = -2;
             break;
         }
-        let z = e.heap[0];
+        let mut z = e.heap[0];
         let last = e.heap.pop().unwrap();
         if !e.heap.is_empty() {
             e.heap[0] = last;
@@ -426,6 +455,32 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
         ks_heapdown(0, &mut e.heap, heap_lt);
         if min_path >= 0 && z.tot_pen > min_path_pen + o.max_path_diff {
             break;
+        }
+        let as_read = z.ecpos[0] < 0 || z.i - z.ecpos[0] >= o.k;
+        if e.heap.is_empty() && min_path < 0 && as_read {
+            // The one path there is has nothing to be weighed against while its bases are fixed.
+            while z.i < settled {
+                let (c, os) = (&seq[z.i as usize], occ(z.i));
+                if os == UNKNOWN || !is_fixed(o, c, os) {
+                    break;
+                }
+                z.tot_pen += weighted_penalty(o, &Penalty::kept(o, c, os));
+                e.stack.push(EcStack1 {
+                    parent: z.k,
+                    i: z.i,
+                    tot_pen: z.tot_pen,
+                    b: c.b,
+                });
+                z.k = e.stack.len() as i32 - 1;
+                bfc_kmer_append(o.k, &mut z.x, c.b as i32);
+                z.i += 1;
+            }
+            if z.i >= settled {
+                // It goes to the end as the read does, and what may follow changes no base.
+                min_path = 0;
+                (path[0], n_paths) = (z.k, 1);
+                break;
+            }
         }
         if z.i - end > o.max_end_ext {
             stop = true;
@@ -447,24 +502,21 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
             }
             if let Some(c) = c {
                 if c.b < 4 {
-                    let mut x = z.x;
-                    bfc_kmer_append(o.k, &mut x, c.b as i32);
-                    os = e.ch.kmer_occ(&x);
-                    if c.q != 0 && (os & 0xff) >= o.min_cov + 1 && c.lcov as i32 >= o.min_cov + 1 {
-                        fixed = true;
-                    } else if c.hcov as f64 > o.k as f64 * 0.75 {
-                        fixed = true;
+                    os = if as_read { occ(z.i) } else { UNKNOWN };
+                    if os == UNKNOWN {
+                        let mut x = z.x;
+                        bfc_kmer_append(o.k, &mut x, c.b as i32);
+                        os = e.ch.kmer_occ(&x);
                     }
+                    fixed |= is_fixed(o, c, os);
                 }
             }
             // extension
             for b in 0..4i32 {
-                if let (true, Some(c)) = (fixed, c) {
-                    if b != c.b as i32 {
-                        continue;
-                    }
-                }
-                if c.is_none() || b != c.unwrap().b as i32 {
+                if let Some(c) = c.filter(|c| c.b as i32 == b) {
+                    added[n_added] = Penalty::kept(o, c, os);
+                    n_added += 1;
+                } else if !fixed || c.is_none() {
                     let mut x = z.x;
                     if let Some(c) = c {
                         // not over the end
@@ -495,15 +547,6 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
                     };
                     n_added += 1;
                     other_ext += 1;
-                } else {
-                    added[n_added] = Penalty {
-                        ec: 0,
-                        ec_high: 0,
-                        absent: u8::from(os < 0 || (os & 0xff) < o.min_cov),
-                        absent_high: u8::from(os < 0 || ((os >> 8) & 0xff) < o.min_cov),
-                        b: b as u8,
-                    };
-                    n_added += 1;
                 }
             }
             if !fixed && other_ext == 0 {
@@ -556,9 +599,7 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
         return rv;
     }
     c_assert!(
-        min_path >= 0
-            && (min_path as usize) < n_paths
-            && e.stack[path[min_path as usize] as usize].tot_pen == min_path_pen,
+        min_path >= 0 && (min_path as usize) < n_paths,
         "bfc_ec1dir: min_path"
     );
     buf_backtrack(&e.stack, path[min_path as usize], seq.len(), ec);
@@ -571,8 +612,9 @@ fn bfc_ec1dir(e: &mut Ec1Buf, ec_i: usize, start: i32, end: i32) -> i32 {
     0
 }
 
-/// `bfc_ec1`: corrects `seq` and `qual` in place, or leaves both alone.
-fn bfc_ec1(e: &mut Ec1Buf, seq: &mut [u8], qual: &mut [u8]) {
+/// `bfc_ec1`: corrects `seq` and `qual` in place, or leaves both alone. `places` is where the k-mers of
+/// `seq` are counted.
+fn bfc_ec1(e: &mut Ec1Buf, seq: &mut [u8], qual: &mut [u8], places: &[u32]) {
     let k = e.opt.k;
     bfc_seq_conv(seq, qual, e.opt.q, &mut e.seq);
     let n = e.seq.len() as i32;
@@ -585,7 +627,12 @@ fn bfc_ec1(e: &mut Ec1Buf, seq: &mut [u8], qual: &mut [u8]) {
     if n_n as f64 > n as f64 * 0.05 {
         return; // ECCODE_MANY_N
     }
-    bfc_ec_kcov(k, e.opt.min_cov, &mut e.seq, e.ch);
+    e.occ.clear();
+    e.occ.extend(places.iter().map(|place| match *place {
+        NO_KMER => UNKNOWN,
+        place => e.ch.occ_at(place),
+    }));
+    bfc_ec_kcov(k, e.opt.min_cov, &mut e.seq, &e.occ);
     let r = bfc_ec_best_island(k, &e.seq);
     let mut start: i32 = 0;
     let mut end: i32;
@@ -609,6 +656,7 @@ fn bfc_ec1(e: &mut Ec1Buf, seq: &mut [u8], qual: &mut [u8]) {
         }
         if ec >= 0 {
             e.seq[(end - (ec >> 2)) as usize].b = (ec & 3) as u8;
+            e.occ.fill(UNKNOWN); // the read is not as it came
             end += 1;
             start = end - k;
         } else {
@@ -652,38 +700,23 @@ fn bfc_ec1(e: &mut Ec1Buf, seq: &mut [u8], qual: &mut [u8]) {
     }
 }
 
-/// `max_streak`.
-fn max_streak(k: i32, ch: &BfcCh, s: &Bseq) -> u64 {
+/// `max_streak`, of k-mers that are all counted: the read's own have just been.
+fn max_streak(places: &[u32]) -> u64 {
     let (mut max, mut t) = (0u64, 0u64);
-    let mut x = BFC_KMER_NULL;
-    let mut l = 0;
-    for i in 0..s.l_seq as usize {
-        let c = SEQ_NT6_TABLE[s.seq[i] as usize] as i32 - 1;
-        if c < 4 {
-            bfc_kmer_append(k, &mut x, c);
-            l += 1;
-            if l >= k {
-                if ch.kmer_occ(&x) > 0 {
-                    t += 1u64 << 32;
-                } else {
-                    t = i as u64 + 1;
-                }
-            } else {
-                t = i as u64 + 1;
-            }
+    for (i, place) in places.iter().enumerate() {
+        if *place != NO_KMER {
+            t += 1u64 << 32;
         } else {
-            l = 0;
-            x = BFC_KMER_NULL;
             t = i as u64 + 1;
         }
-        max = if max > t { max } else { t };
+        max = max.max(t);
     }
     max
 }
 
 /// The filter's branch of `worker_ec`.
-fn worker_fltuniq(o: &BfcOpt, ch: &BfcCh, s: &mut Bseq) {
-    let max = max_streak(o.k, ch, s);
+fn worker_fltuniq(o: &BfcOpt, s: &mut Bseq, places: &[u32]) {
+    let max = max_streak(places);
     if max >> 32 != 0
         && ((max >> 32) + o.k as u64 - 1) as f64 / s.l_seq as f64 > o.min_trim_frac as f64
     {
@@ -718,7 +751,7 @@ pub(crate) fn fml_correct_core(opt: &FmlOpt, flt_uniq: bool, seq: &mut [Bseq]) -
     let t = tot_len.wrapping_sub(8);
     let l_pre = if t < 20 { t as i32 } else { 20 };
 
-    let ch = fml_count(seq, bfc_opt.k, bfc_opt.q, l_pre);
+    let (ch, places) = fml_count(seq, bfc_opt.k, bfc_opt.q, l_pre);
     let (hist, mode) = ch.hist();
     let (mut sum_k, mut tot_k) = (0u64, 0u64);
     // `opt->min_cnt` is 4 here and always a valid index.
@@ -740,9 +773,16 @@ pub(crate) fn fml_correct_core(opt: &FmlOpt, flt_uniq: bool, seq: &mut [Bseq]) -
         opt.min_cnt
     };
 
+    let mut places = &places[..];
+    let mut places_of = |s: &Bseq| {
+        let (its, rest) = places.split_at(s.l_seq as usize);
+        places = rest;
+        its
+    };
     if flt_uniq {
         for s in seq.iter_mut() {
-            worker_fltuniq(&bfc_opt, &ch, s);
+            let places = places_of(s);
+            worker_fltuniq(&bfc_opt, s, places);
         }
     } else {
         let mut e = Ec1Buf {
@@ -753,9 +793,11 @@ pub(crate) fn fml_correct_core(opt: &FmlOpt, flt_uniq: bool, seq: &mut [Bseq]) -
             seq: Vec::new(),
             ec: [Vec::new(), Vec::new()],
             mode,
+            occ: Vec::new(),
         };
         for s in seq.iter_mut() {
-            bfc_ec1(&mut e, &mut s.seq, &mut s.qual);
+            let places = places_of(s);
+            bfc_ec1(&mut e, &mut s.seq, &mut s.qual, places);
         }
     }
     kcov

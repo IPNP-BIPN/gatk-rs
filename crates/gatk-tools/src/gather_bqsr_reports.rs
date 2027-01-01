@@ -25,7 +25,9 @@
 //! one scattered run carries the same one and gathering two shards in either order gives the same
 //! bytes.
 
-use gatk_engine::qual_quantizer::{QualQuantizer, QuantizationInfo, MIN_USABLE_Q_SCORE};
+use gatk_engine::qual_quantizer::{
+    QualQuantizer, QuantizationInfo, QuantizerError, MIN_USABLE_Q_SCORE,
+};
 use gatk_engine::recal_utils::output_report_with_arguments;
 use gatk_engine::recalibration_report::{
     RecalibrationReport, RecalibrationReportError, ARGUMENT_REPORT_TABLE_TITLE,
@@ -45,6 +47,8 @@ pub enum GatherError {
     Report(RecalibrationReportError),
     /// Two shards' tables could not be summed, which needs tables of different shapes.
     Combine(gatk_engine::recalibration_tables::CombineError),
+    /// The number of levels the first report asks for.
+    Quantizer(QuantizerError),
 }
 
 impl GatherError {
@@ -52,11 +56,9 @@ impl GatherError {
         match self {
             GatherError::NoInputs => "java.lang.IllegalArgumentException",
             GatherError::NoUsableData => "org.broadinstitute.hellbender.exceptions.GATKException",
-            // Every reader refusal this port has met is one of the report reader's own, whose
-            // class its suite pins; the gather adds nothing to it.
-            GatherError::Report(_) | GatherError::Combine(_) => {
-                "org.broadinstitute.hellbender.exceptions.GATKException"
-            }
+            GatherError::Report(error) => error.java_class(),
+            GatherError::Combine(_) => "org.broadinstitute.hellbender.exceptions.GATKException",
+            GatherError::Quantizer(error) => error.java_class(),
         }
     }
 
@@ -66,6 +68,7 @@ impl GatherError {
             GatherError::NoUsableData => "there is no usable data in any input file".to_string(),
             GatherError::Report(error) => error.message(),
             GatherError::Combine(error) => error.message(),
+            GatherError::Quantizer(error) => error.message(),
         }
     }
 }
@@ -74,7 +77,7 @@ impl GatherError {
 fn quantization_info(
     tables: &gatk_engine::recalibration_tables::RecalibrationTables,
     levels: i32,
-) -> QuantizationInfo {
+) -> Result<QuantizationInfo, GatherError> {
     let mut histogram = vec![0i64; 94];
     for (_, datum) in tables.quality_score_table().all_leaves() {
         let empirical =
@@ -83,10 +86,12 @@ fn quantization_info(
             histogram[empirical] += datum.borrow().num_observations();
         }
     }
-    match QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE) {
-        Ok(quantizer) => QuantizationInfo::new(quantizer.original_to_quantized_map, histogram),
-        Err(_) => QuantizationInfo::new(vec![0; 94], histogram),
-    }
+    let quantizer = QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE)
+        .map_err(GatherError::Quantizer)?;
+    Ok(QuantizationInfo::new(
+        quantizer.original_to_quantized_map,
+        histogram,
+    ))
 }
 
 /// `gatherReports`, as the text of the gathered report.
@@ -133,7 +138,7 @@ pub fn gather(reports: &[&str]) -> Result<String, GatherError> {
     if result.is_empty() {
         return Err(GatherError::NoUsableData);
     }
-    let quantization = quantization_info(&result.tables, result.quantizing_levels);
+    let quantization = quantization_info(&result.tables, result.quantizing_levels)?;
     // The oracle writes the first input's argument table as read, rows the port does not know
     // (`plot_pdf_file`) included and rows it would add (`maximum_cycle_value`) left out.
     let arguments = gatk_engine::gatk_report::Report::parse(reports[0])

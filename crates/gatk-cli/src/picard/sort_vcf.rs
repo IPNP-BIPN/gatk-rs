@@ -7,14 +7,16 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::Thrown;
+use gatk_tools::output_file::Scratch;
 use gatk_tools::picard_gather_vcfs::{assert_same_dictionary, dictionary, Sequence};
 use gatk_tools::sort_vcf::{contig_indexes, sort, Checks, SortError};
 use std::io::{BufRead, Write};
 
 use super::{
-    absolute, assert_readable, thrown, vcf_lines, vcf_text, with_contigs, write_vcf, VcfStream,
+    absolute, assert_readable, given_dictionary, read_refusal, thrown, vcf_lines, vcf_text,
+    with_contigs, write_vcf, VcfStream,
 };
-use crate::runners::{argument, arguments, dictionary_from_any, flag};
+use crate::runners::{argument, arguments, flag};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -23,13 +25,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     for input in &inputs {
         assert_readable(input)?;
     }
-    let dictionary = match argument(parser, "SEQUENCE_DICTIONARY") {
-        None => None,
-        Some(path) => {
-            assert_readable(&path)?;
-            Some(dictionary_from_any(&path)?)
-        }
-    };
+    if let Some(path) = argument(parser, "SEQUENCE_DICTIONARY") {
+        assert_readable(&path)?;
+    }
+    let dictionary = given_dictionary(parser)?;
 
     let create_index = flag(parser, "CREATE_INDEX");
     if streamed(
@@ -65,7 +64,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         });
     }
 
-    let sorted = sort(&texts).map_err(|error| {
+    let sorted = sort(&texts, dictionary.is_some()).map_err(|error| {
         // The library masks the path its message names; the tool prints the input's absolute one.
         let culprit = match error {
             SortError::MissingDictionary => {
@@ -83,7 +82,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .replace("<masked>", &absolute(&inputs[index])),
             None => error.message(),
         };
-        thrown(error.java_class(), message)
+        read_refusal(&inputs, thrown(error.java_class(), message))
     })?;
     write_vcf(parser, &output, &sorted, create_index)?;
     Ok(0)
@@ -111,7 +110,7 @@ fn streamed(
     dictionary: Option<&[htsjdk_bam::header::SequenceRecord]>,
     create_index: bool,
 ) -> Option<()> {
-    let mut checks = Checks::new();
+    let mut checks = Checks::new(dictionary.is_some());
     let (mut readers, mut files) = (Vec::new(), Vec::new());
     for input in inputs {
         let mut lines = vcf_lines(input)?;
@@ -124,7 +123,7 @@ fn streamed(
             }
             _ => text,
         };
-        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let file = gatk_engine::feature_reader::read_vcf(&text).ok()?;
         checks.add(file.header.clone()).ok()?;
         readers.push((lines, header_lines));
         files.push(file);
@@ -135,7 +134,7 @@ fn streamed(
     let mut stream = VcfStream::create(parser, output, &header, create_index, None)?;
     let mut sorter = Sorter::new(output, RUN);
     for ((lines, header_lines), file) in readers.into_iter().zip(&files) {
-        for record in Records::new(Body::Stream(lines), file, header_lines) {
+        for record in Records::new(Body::Stream(lines), file, header_lines).deferring(file) {
             let record = record.ok()?;
             let contig = *indexes.get(&record.contig)?;
             let from = sorter.text.len();
@@ -153,14 +152,13 @@ fn streamed(
 /// How much encoded text a run holds before it is sorted and written out.
 const RUN: usize = 128 << 20;
 
-/// The records' lines and their keys, and the runs already written beside the output, which are
-/// removed when it is dropped.
+/// The records' lines and their keys, and the runs already written.
 struct Sorter {
     text: String,
     /// Contig index, start, and where the line (with its newline) is in `text`.
     keys: Vec<(i32, i64, usize, usize)>,
-    base: String,
-    runs: Vec<String>,
+    output: std::path::PathBuf,
+    runs: Vec<Scratch>,
     run: usize,
 }
 
@@ -169,7 +167,7 @@ impl Sorter {
         Sorter {
             text: String::new(),
             keys: Vec::new(),
-            base: output.to_string(),
+            output: output.into(),
             runs: Vec::new(),
             run,
         }
@@ -194,9 +192,9 @@ impl Sorter {
 
     fn spill(&mut self) -> Option<()> {
         self.sort();
-        let path = format!("{}.sort{}.tmp", self.base, self.runs.len());
-        self.runs.push(path.clone());
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
+        let (run, file) = Scratch::create(&self.output).ok()?;
+        self.runs.push(run);
+        let mut out = std::io::BufWriter::new(file);
         for &(contig, start, from, to) in &self.keys {
             out.write_all(&contig.to_le_bytes()).ok()?;
             out.write_all(&start.to_le_bytes()).ok()?;
@@ -222,8 +220,10 @@ impl Sorter {
             self.spill()?;
         }
         let mut readers = Vec::new();
-        for path in &self.runs {
-            readers.push(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+        for run in &self.runs {
+            readers.push(std::io::BufReader::new(
+                std::fs::File::open(run.path()).ok()?,
+            ));
         }
         let mut heads: Vec<Option<(i32, i64, String)>> = Vec::new();
         for reader in &mut readers {
@@ -266,35 +266,27 @@ fn next_line(reader: &mut impl BufRead) -> Option<Option<(i32, i64, String)>> {
     )))
 }
 
-impl Drop for Sorter {
-    fn drop(&mut self) {
-        for path in &self.runs {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// `getSampleNamesInOrder()`, which is sorted.
+/// `getSampleNamesInOrder()`, which is sorted. A tab at the end of the line names no sample.
 fn samples(text: &str) -> Vec<String> {
-    let mut names: Vec<String> = text
-        .lines()
+    let columns = (text.lines())
         .find(|line| line.starts_with("#CHROM"))
-        .map(|line| line.split('\t').skip(9).map(str::to_string).collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .trim_end_matches('\t');
+    let mut names: Vec<String> = columns.split('\t').skip(9).map(str::to_string).collect();
     names.sort();
     names
 }
 
 /// The input's own dictionary, from its contig lines.
 fn own(text: &str) -> Vec<Sequence> {
-    htsjdk_vcf::reader::read_vcf(text)
+    gatk_engine::feature_reader::read_vcf(text)
         .ok()
         .and_then(|file| dictionary(&file.header))
         .unwrap_or_default()
 }
 
 /// The given dictionary, as `SAMSequenceRecord`s print.
-fn given(sequences: &[htsjdk_bam::header::SequenceRecord]) -> Vec<Sequence> {
+pub(crate) fn given(sequences: &[htsjdk_bam::header::SequenceRecord]) -> Vec<Sequence> {
     sequences
         .iter()
         .enumerate()
@@ -336,9 +328,14 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(got, expected, "run size {run}");
-            let runs = sorter.runs.clone();
+            let runs: Vec<_> = sorter
+                .runs
+                .iter()
+                .map(|run| run.path().to_owned())
+                .collect();
+            assert!(runs.iter().all(|path| path.exists()));
             drop(sorter);
-            assert!(runs.iter().all(|path| !std::path::Path::new(path).exists()));
+            assert!(!runs.iter().any(|path| path.exists()));
         }
     }
 }

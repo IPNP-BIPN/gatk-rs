@@ -147,7 +147,7 @@ public class SplitReadsDump {
 
         final String[] groups = {"rg1", "rg2", "rg3", "rg1", "rg3"};
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             for (int i = 0; i < groups.length; i++) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("r" + i);
@@ -224,7 +224,7 @@ public class SplitReadsDump {
         if (!files.isEmpty()) {
             try (final SamReader reader = SamReaderFactory.makeDefault()
                     .validationStringency(ValidationStringency.SILENT)
-                    .open(files.get(0).toFile())) {
+                    .open(files.get(0))) {
                 final SAMFileHeader header = reader.getFileHeader();
                 for (final SAMProgramRecord record : header.getProgramRecords()) {
                     if (record.getCommandLine() != null) {
@@ -244,7 +244,7 @@ public class SplitReadsDump {
             // the reads header in place and hands back the same object. A writer serialises the
             // header when it is created, so the nth file created carries n of them.
             try (final SamReader reader = SamReaderFactory.makeDefault()
-                    .validationStringency(ValidationStringency.SILENT).open(file.toFile())) {
+                    .validationStringency(ValidationStringency.SILENT).open(file)) {
                 final StringBuilder ids = new StringBuilder();
                 for (final SAMProgramRecord record : reader.getFileHeader().getProgramRecords()) {
                     ids.append(ids.length() == 0 ? "" : ";").append(record.getId());

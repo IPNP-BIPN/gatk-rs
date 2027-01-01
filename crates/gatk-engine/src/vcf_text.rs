@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::BufRead;
 
 /// `line` with every empty element of an INFO list value replaced by `.`.
 ///
@@ -25,11 +26,14 @@ pub fn fill_empty_list_elements(line: &str, is_list: impl Fn(&str) -> bool) -> C
         return Cow::Borrowed(line);
     }
     let body = line.strip_suffix('\n').unwrap_or(line);
-    let Some(info) = body.split('\t').nth(7) else {
+    let Some(info) = columns(body).nth(7) else {
         return Cow::Borrowed(line);
     };
-    let empty = |pair: &[u8]| matches!(pair, b"=," | b",," | b",;");
-    if !info.ends_with(',') && !info.as_bytes().windows(2).any(empty) {
+    // Beside a comma there is an empty element where the value starts, ends or has another comma.
+    let empty = |at: usize| {
+        info[..at].ends_with('=') || matches!(info.as_bytes().get(at + 1), None | Some(b',' | b';'))
+    };
+    if !memchr::memchr_iter(b',', info.as_bytes()).any(empty) {
         return Cow::Borrowed(line);
     }
     let fixed: Vec<String> = info
@@ -52,6 +56,43 @@ pub fn fill_empty_list_elements(line: &str, is_list: impl Fn(&str) -> bool) -> C
     let mut columns: Vec<&str> = body.split('\t').collect();
     columns[7] = &fixed;
     Cow::Owned(columns.join("\t") + &line[body.len()..])
+}
+
+/// `line.split('\t')`, whose tabs `memchr` finds faster than the standard search of a character.
+pub fn columns(line: &str) -> impl Iterator<Item = &str> {
+    let mut tabs = memchr::memchr_iter(b'\t', line.as_bytes());
+    let mut start = Some(0);
+    std::iter::from_fn(move || {
+        let from = start?;
+        let tab = tabs.next();
+        start = tab.map(|tab| tab + 1);
+        Some(&line[from..tab.unwrap_or(line.len())])
+    })
+}
+
+/// `reader.read_until(b'\n', line)`, whose newline `memchr` finds faster than the standard search.
+pub fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<usize> {
+    let before = line.len();
+    loop {
+        let available = match reader.fill_buf() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            available => available?,
+        };
+        let newline = memchr::memchr(b'\n', available);
+        let taken = newline.map_or(available.len(), |at| at + 1);
+        line.extend_from_slice(&available[..taken]);
+        reader.consume(taken);
+        if newline.is_some() || taken == 0 {
+            return Ok(line.len() - before);
+        }
+    }
+}
+
+/// The value of the first `END` of an INFO column.
+pub fn end_value(info: &str) -> Option<&str> {
+    let mut keys = memchr::memmem::find_iter(info.as_bytes(), b"END=");
+    let at = keys.find(|&at| at == 0 || info.as_bytes()[at - 1] == b';')?;
+    info[at + 4..].split(';').next()
 }
 
 /// What a VCF being written needs to fill its empty list elements: the INFO keys its header
@@ -112,9 +153,72 @@ pub fn fill_text(text: &str) -> Cow<'_, str> {
     ListFiller::new(text).text(text)
 }
 
+/// The bytes of a VCF's text as htsjdk writes it: `VCFEncoder.VCF_CHARSET` is ISO-8859-1, a byte a
+/// character, with `?` for one that has none there, which is what is read of a byte that is not UTF-8.
+pub fn written(text: &str) -> Cow<'_, [u8]> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text.as_bytes());
+    }
+    let byte = |character: char| u8::try_from(u32::from(character)).unwrap_or(b'?');
+    Cow::Owned(text.chars().map(byte).collect())
+}
+
+/// Text whose every byte is a character, as `TabixReader.readLine` makes it: [`written`] gives the
+/// bytes back.
+pub fn latin1(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.is_ascii() => Cow::Borrowed(text),
+        _ => Cow::Owned(bytes.iter().map(|&byte| char::from(byte)).collect()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+
+    #[test]
+    fn a_character_is_written_as_one_byte() {
+        let read = String::from_utf8_lossy(b"\xe9");
+        for (text, bytes) in [
+            ("d\u{e9}c", &b"d\xe9c"[..]),
+            ("a\u{2192}b\u{1f600}", b"a?b?"),
+            (&read, b"?"),
+        ] {
+            assert_eq!(&*super::written(text), bytes);
+        }
+        let utf8 = "\u{2192}".as_bytes();
+        assert_eq!(&*super::written(&super::latin1(utf8)), utf8);
+    }
+
+    #[test]
+    fn columns_are_what_a_split_gives_and_an_end_is_a_whole_key() {
+        for line in ["", "\t", "a", "a\tb", "\ta\t\t", "a\u{e9}\tb\t"] {
+            let split: Vec<&str> = line.split('\t').collect();
+            assert_eq!(super::columns(line).collect::<Vec<_>>(), split, "{line:?}");
+        }
+        for (info, end) in [
+            (".", None),
+            ("CIEND=1;AEND=2", None),
+            ("CIEND=1,2;END=30;END=40", Some("30")),
+            ("END=;DP=1", Some("")),
+        ] {
+            assert_eq!(super::end_value(info), end, "{info}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_read_over_the_ends_of_the_buffer() {
+        let mut reader = std::io::BufReader::with_capacity(3, &b"\nab\nabcdefg\nlast"[..]);
+        let mut lines = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            if super::read_line(&mut reader, &mut line).unwrap() == 0 {
+                break;
+            }
+            lines.push(line);
+        }
+        assert_eq!(lines, [&b"\n"[..], b"ab\n", b"abcdefg\n", b"last"]);
+    }
 
     fn fill(line: &str) -> Cow<'_, str> {
         super::fill_empty_list_elements(line, |key| key != "t0")

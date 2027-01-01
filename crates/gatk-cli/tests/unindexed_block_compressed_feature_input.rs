@@ -128,3 +128,26 @@ fn a_variant_walkers_variant_is_named_driving_variant_file() {
     let accepted = run(&["SelectVariants", "-V", &gz, "-O", &output]);
     assert_eq!(accepted.status, 0, "{}", accepted.stderr);
 }
+
+/// The two files of an `AbstractConcordanceWalker`, each a `FeatureInput` of its own name, and a
+/// truth that is not there.
+#[test]
+fn a_concordance_walkers_files_are_named_truth_and_eval() {
+    let dir = scratch("concordance");
+    let (plain, gz) = write(&dir, "calls.vcf");
+    let summary = dir.join("summary.tsv").to_string_lossy().to_string();
+    let compared = |truth: &str, eval: &str| {
+        let files = ["--truth", truth, "--evaluation", eval];
+        run(&[&["Concordance"], &files[..], &["--summary", &summary]].concat())
+    };
+    assert_eq!(compared(&plain, &plain).status, 0);
+    assert_refused(&compared(&gz, &plain), &format!("truth:{gz}"));
+    assert_refused(&compared(&plain, &gz), &format!("eval:{gz}"));
+    let absent = compared(&format!("{plain}.none"), &plain);
+    assert_eq!(absent.status, 3, "{}", absent.stderr);
+    let refusal = format!(
+        "java.lang.IllegalArgumentException: Truth variants file {plain}.none does not exist or \
+         is not readable."
+    );
+    assert!(absent.stderr.contains(&refusal), "{}", absent.stderr);
+}

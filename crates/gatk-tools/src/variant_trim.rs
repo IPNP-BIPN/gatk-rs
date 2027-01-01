@@ -5,6 +5,7 @@
 //! it over to an htsjdk record, whose genotypes hold their alleles by value and so have each one
 //! replaced by the allele at its index. A symbolic allele or a spanning deletion is never cut.
 
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::variant_context_utils::{
     trim_alleles, Allele as EngineAllele, Variant as EngineVariant,
 };
@@ -33,7 +34,7 @@ pub fn reverse_trim_alleles(vc: VariantContext) -> Result<VariantContext, String
         genotypes: Vec::new(),
         attributes: Vec::new(),
     };
-    let trimmed = trim_alleles(&engine, false, true).map_err(|error| format!("{error:?}"))?;
+    let trimmed = trim_alleles(&engine, false, true).map_err(|error| error.exception())?;
     if trimmed.alleles == engine.alleles && trimmed.stop == engine.stop {
         return Ok(vc);
     }

@@ -127,7 +127,7 @@ public class GetNormalArtifactDataDump {
         }
 
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toPath())) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }
@@ -181,7 +181,7 @@ public class GetNormalArtifactDataDump {
         }
 
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toPath())) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }

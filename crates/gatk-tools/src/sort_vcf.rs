@@ -31,12 +31,14 @@
 //! dictionary is a refusal. A file with no dictionary at all is refused unless one was supplied
 //! separately.
 
+use gatk_engine::feature_reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::comparator::VariantContextComparator;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
-use htsjdk_vcf::reader::{read_vcf_with, GenotypeParsing};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
+
+use crate::picard_gather_vcfs::{assert_same_dictionary, dictionary, Sequence};
 
 /// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +46,8 @@ pub enum SortError {
     /// An input with no contig lines and no dictionary supplied. The path is masked, as the golden
     /// masks it: the message names wherever the run happened.
     MissingDictionary,
-    /// A later input whose dictionary is not the first's.
-    DifferentDictionaries,
+    /// A later input whose dictionary is not the first's: `assertSameDictionary`'s message.
+    DifferentDictionaries(String),
     /// A later input whose sorted sample names are not the first's.
     DifferentSamples,
     /// A record on a contig the dictionary does not declare, which htsjdk meets as a null pointer.
@@ -58,7 +60,7 @@ impl SortError {
     pub fn java_class(&self) -> &str {
         match self {
             SortError::MissingDictionary
-            | SortError::DifferentDictionaries
+            | SortError::DifferentDictionaries(_)
             | SortError::DifferentSamples => "java.lang.IllegalArgumentException",
             SortError::UndeclaredContig => "java.lang.NullPointerException",
             SortError::Vcf(class, _) => class,
@@ -71,8 +73,9 @@ impl SortError {
                  VCF: <masked> Please add a sequence dictionary to this VCF or specify \
                  SEQUENCE_DICTIONARY."
                 .to_string(),
-            SortError::DifferentDictionaries => {
-                "java.lang.AssertionError: SAM dictionaries are not the same".to_string()
+            // `new IllegalArgumentException(assertionError)`: the cause's `toString` is the message.
+            SortError::DifferentDictionaries(detail) => {
+                format!("java.lang.AssertionError: {detail}")
             }
             SortError::DifferentSamples => {
                 "Input file <masked> has sample names that don't match the other files.".to_string()
@@ -83,16 +86,6 @@ impl SortError {
             SortError::Vcf(_, message) => message.clone(),
         }
     }
-}
-
-/// The contig lines of a header, as the dictionary check compares them.
-fn contig_lines(header: &VcfHeader) -> Vec<String> {
-    header
-        .lines
-        .iter()
-        .filter(|line| matches!(line, HeaderLine::Contig { .. }))
-        .map(|line| line.render())
-        .collect()
 }
 
 /// `getSampleNamesInOrder()`, which is sorted.
@@ -106,26 +99,33 @@ fn sample_names_in_order(header: &VcfHeader) -> Vec<String> {
 /// the run then writes and sorts by.
 #[derive(Default)]
 pub struct Checks {
+    given_dictionary: bool,
     headers: Vec<VcfHeader>,
     samples: Option<Vec<String>>,
-    dictionary: Option<Vec<String>>,
+    dictionary: Option<Vec<Sequence>>,
 }
 
 impl Checks {
-    pub fn new() -> Self {
-        Checks::default()
+    /// `given_dictionary` when `SEQUENCE_DICTIONARY` was given: an input still without contig lines
+    /// is then for the comparator to refuse.
+    pub fn new(given_dictionary: bool) -> Self {
+        Checks {
+            given_dictionary,
+            ..Checks::default()
+        }
     }
 
     /// The next input's header: its dictionary and its sorted samples against the first's.
     pub fn add(&mut self, header: VcfHeader) -> Result<(), SortError> {
-        let contigs = contig_lines(&header);
-        if contigs.is_empty() {
+        let contigs = dictionary(&header).unwrap_or_default();
+        if contigs.is_empty() && !self.given_dictionary {
             return Err(SortError::MissingDictionary);
         }
         match &self.dictionary {
             None => self.dictionary = Some(contigs),
-            Some(first) if *first != contigs => return Err(SortError::DifferentDictionaries),
-            Some(_) => {}
+            Some(first) => {
+                assert_same_dictionary(first, &contigs).map_err(SortError::DifferentDictionaries)?
+            }
         }
         let names = sample_names_in_order(&header);
         match &self.samples {
@@ -194,8 +194,8 @@ pub fn contig_indexes(header: &VcfHeader) -> std::collections::HashMap<String, i
 }
 
 /// `doWork()`: the whole run, every input's text in and one text out.
-pub fn sort(inputs: &[String]) -> Result<String, SortError> {
-    let mut checks = Checks::new();
+pub fn sort(inputs: &[String], given_dictionary: bool) -> Result<String, SortError> {
+    let mut checks = Checks::new(given_dictionary);
     let mut records: Vec<VariantContext> = Vec::new();
     for input in inputs {
         // `SortVcf` never looks at a sample column, so it never parses one, as `VCFFileReader` does.
@@ -224,9 +224,7 @@ pub fn sort(inputs: &[String]) -> Result<String, SortError> {
     });
 
     write_vcf(&header, &records).map_err(|error| {
-        SortError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{error:?}"),
-        )
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        SortError::Vcf(class.to_string(), message)
     })
 }

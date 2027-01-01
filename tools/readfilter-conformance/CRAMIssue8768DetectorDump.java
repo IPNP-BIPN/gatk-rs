@@ -371,7 +371,7 @@ public class CRAMIssue8768DetectorDump {
     static SAMFileHeader readHeader(final Path dict) throws Exception {
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(dict.toFile())) {
+                .open(dict)) {
             final SAMFileHeader header = reader.getFileHeader();
             header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
             return header;

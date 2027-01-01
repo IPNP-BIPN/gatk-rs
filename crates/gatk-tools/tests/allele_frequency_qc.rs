@@ -18,8 +18,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::allele_frequency_qc::{
-    chi_squared_statistic, complains, degrees_of_freedom, metrics, p_value, CALLED,
-    DEFAULT_ALLOWED_VARIANCE, DEFAULT_THRESHOLD, METRIC_TYPE,
+    bins_from_report, chi_squared_statistic, complains, degrees_of_freedom, metrics, p_value,
+    DEFAULT_ALLOWED_VARIANCE, DEFAULT_THRESHOLD, METRIC_TYPE, MODULE,
 };
 
 fn golden() -> String {
@@ -61,35 +61,12 @@ fn written(text: &str, label: &str) -> (f64, f64) {
     (column("CHI_SQ_VALUE"), column("METRIC_VALUE"))
 }
 
-/// The bins the tool grouped, taken from the report it read: the `called` rows, by allele
-/// frequency, each holding one average per eval track in the report's own order.
+/// The bins the tool grouped, taken from the report it read.
 fn bins(text: &str, label: &str) -> Vec<Vec<f64>> {
     let report = field(text, "report", label).unwrap_or_else(|| panic!("report/{label}"));
-    let mut lines = report.lines().filter(|line| !line.trim().is_empty());
-    let header: Vec<&str> = lines.next().expect("a header").split_whitespace().collect();
-    let index = |name: &str| header.iter().position(|h| *h == name).expect(name);
-    let (frequency, filter, average) =
-        (index("AlleleFrequency"), index("Filter"), index("avgVarAF"));
-    let mut order: Vec<String> = Vec::new();
-    let mut grouped: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
-    for line in lines {
-        let columns: Vec<&str> = line.split_whitespace().collect();
-        if columns[filter] != CALLED {
-            continue;
-        }
-        let key = columns[frequency].to_string();
-        if !grouped.contains_key(&key) {
-            order.push(key.clone());
-        }
-        grouped
-            .entry(key)
-            .or_default()
-            .push(columns[average].parse().expect("an average"));
-    }
-    order
-        .into_iter()
-        .map(|key| grouped.remove(&key).expect("a bin"))
-        .collect()
+    // The dump leaves out the lines that name the table.
+    let report = format!("#:GATKTable:{MODULE}:\n{}", report.trim_start_matches('\n'));
+    bins_from_report(&report, MODULE).expect("a table")
 }
 
 /// The port arrives at both numbers the tool wrote, from the report the tool read.

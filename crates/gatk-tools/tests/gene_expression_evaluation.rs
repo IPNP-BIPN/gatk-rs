@@ -16,7 +16,7 @@
 use gatk_corpus as corpus;
 use gatk_tools::gene_expression_evaluation::{
     count, in_good_pair, write_counts, BaseData, CountError, FeatureLabel, GroupingFeature,
-    Interval, MultiMapMethod, MultiOverlapMethod, Read, ReadStrands, Settings, Strand,
+    Interval, MultiMapMethod, MultiOverlapMethod, Read, ReadStrands, Settings, Span, Strand,
 };
 use std::collections::BTreeMap;
 
@@ -97,7 +97,7 @@ fn features(
                     == id
             })
             .map(|child| Interval {
-                contig: child[0].clone(),
+                contig: child[0].as_str().into(),
                 start: child[3].parse().expect("a start"),
                 end: child[4].parse().expect("an end"),
             })
@@ -120,7 +120,7 @@ fn features(
 
 /// `SAMUtils.getAlignmentBlocks`, over the operators this fixture uses: M covers reference and
 /// read, N and D cover reference alone.
-fn blocks(contig: &str, start: i32, cigar: &str) -> Vec<Interval> {
+fn blocks(start: i32, cigar: &str) -> Vec<Span> {
     let mut out = Vec::new();
     let mut position = start;
     let mut length = String::new();
@@ -133,11 +133,7 @@ fn blocks(contig: &str, start: i32, cigar: &str) -> Vec<Interval> {
         length.clear();
         match character {
             'M' | '=' | 'X' => {
-                out.push(Interval {
-                    contig: contig.to_string(),
-                    start: position,
-                    end: position + count - 1,
-                });
+                out.push((position, position + count - 1));
                 position += count;
             }
             'N' | 'D' => position += count,
@@ -148,18 +144,15 @@ fn blocks(contig: &str, start: i32, cigar: &str) -> Vec<Interval> {
 }
 
 fn reference_end(start: i32, cigar: &str) -> i32 {
-    blocks("chr1", start, cigar)
-        .last()
-        .expect("an aligned block")
-        .end
+    blocks(start, cigar).last().expect("an aligned block").1
 }
 
 /// Every read of the measured BAM, in the order the walker saw them.
-fn reads(text: &str) -> Vec<Read> {
+fn reads(text: &str) -> Vec<Read<'_>> {
     text.lines()
         .filter(|line| line.starts_with("read\t"))
         .map(|line| {
-            let name = line.split('\t').nth(1).expect("a name").to_string();
+            let name = line.split('\t').nth(1).expect("a name");
             let start: i32 = field(line, "start").parse().expect("a start");
             let cigar = field(line, "cigar");
             let optional = |part: &str| match field(line, part) {
@@ -171,20 +164,20 @@ fn reads(text: &str) -> Vec<Read> {
             let mate_cigar = optional("mate-cigar");
             Read {
                 name,
-                contig: field(line, "contig").to_string(),
+                contig: field(line, "contig"),
                 start,
-                blocks: blocks("chr1", start, cigar),
+                blocks: blocks(start, cigar),
                 end: reference_end(start, cigar),
                 reverse: field(line, "reverse") == "true",
                 paired,
                 proper_pair: field(line, "proper") == "true",
                 first_of_pair: field(line, "first") == "true",
                 mate_unmapped: false,
-                mate_contig: paired.then(|| "chr1".to_string()),
+                mate_contig: paired.then_some("chr1"),
                 mate_start,
                 mate_blocks: mate_cigar
                     .as_ref()
-                    .map(|cigar| blocks("chr1", mate_start.expect("a mate start"), cigar)),
+                    .map(|cigar| blocks(mate_start.expect("a mate start"), cigar)),
                 mate_reverse: field(line, "mate-reverse") == "true",
                 mate_quality: optional("mate-mq").map(|value| value.parse().expect("a quality")),
                 mapping_quality: 60,
@@ -364,7 +357,7 @@ fn unspliced_swallows_the_intron() {
         2,
         "two blocks, an intron between them"
     );
-    assert_eq!(spliced.blocks[0].end + 1 + 100, spliced.blocks[1].start);
+    assert_eq!(spliced.blocks[0].1 + 1 + 100, spliced.blocks[1].0);
 }
 
 /// A count of exactly one is written `1.0`: the branch that writes `1` is overwritten by the line

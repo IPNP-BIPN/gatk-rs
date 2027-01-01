@@ -32,52 +32,15 @@
 //! `-ASGF AD` is special-cased to `<reference depth>,<alternate depth>` per row, which no other
 //! field is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
 
-/// A value as the table sees it: either one string or a list, which is what decides splitting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
-    One(String),
-    /// A list, whose Java `toString` is `[a, b]` and which splits across rows when its length
-    /// matches the number of alternates.
-    Many(Vec<String>),
-}
+use gatk_annotation::pedigree::{genotype_type, GenotypeType};
+use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::genotypes_context::GenotypeError;
+use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
-impl Value {
-    /// `prettyPrintObject`, which joins a list with commas and no brackets.
-    fn pretty(&self) -> String {
-        match self {
-            Value::One(value) => value.clone(),
-            Value::Many(values) => values.join(","),
-        }
-    }
-
-    /// `Object.toString`, which is what the wildcard and the allele-specific paths see.
-    fn java_string(&self) -> String {
-        match self {
-            Value::One(value) => value.clone(),
-            Value::Many(values) => format!("[{}]", values.join(", ")),
-        }
-    }
-}
-
-/// As much of a record as the table reads.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Record {
-    pub contig: String,
-    pub start: i32,
-    pub id: String,
-    pub reference: String,
-    pub alternates: Vec<String>,
-    /// The QUAL column, absent where the file said `.`.
-    pub qual: Option<f64>,
-    /// The FILTER column: empty for `.` or `PASS`.
-    pub filters: Vec<String>,
-    /// The INFO fields in the order the record wrote them.
-    pub info: Vec<(String, Value)>,
-    /// One per sample, keyed by FORMAT field.
-    pub genotypes: Vec<Vec<(String, Value)>>,
-}
+use crate::remove_nearby_indels::{variant_type, VariantType};
 
 /// The arguments that decide the shape of the table.
 #[derive(Debug, Clone, Default)]
@@ -92,376 +55,496 @@ pub struct Arguments {
     pub error_if_missing_data: bool,
 }
 
-/// What `--error-if-missing-data` raises.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingField {
-    pub field: String,
-}
+/// The site columns that look at a record's genotypes; `NSAMPLES`, their count, needs no parse.
+const OVER_GENOTYPES: [&str; 7] = [
+    "HET",
+    "HOM-REF",
+    "HOM-VAR",
+    "NO-CALL",
+    "VAR",
+    "NCALLED",
+    "SAMPLE_NAME",
+];
 
 /// Why a record produces no rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// `--error-if-missing-data` on a field the record lacks.
-    Missing(MissingField),
-    /// `-ASGF` with `--split-multi-allelic` on a field htsjdk keeps INLINE (`GT`, `GQ`, `DP`, `PL`,
-    /// `FT`): `hasAnyAttribute` says yes, `getExtendedAttribute` returns null, and its
-    /// `toString()` is the JVM's `NullPointerException`.
-    NullExtendedAttribute,
-}
-
-impl From<MissingField> for Refusal {
-    fn from(missing: MissingField) -> Self {
-        Refusal::Missing(missing)
-    }
+    Missing { field: String },
+    /// A genotype block that does not parse, met by the first column that looks into it.
+    Genotypes(GenotypeError),
+    /// A `NullPointerException`, by the message the JVM gives it.
+    NullPointer(&'static str),
 }
 
 impl Refusal {
-    /// The `NullPointerException`'s message, as the JVM's helpful NPE spells it.
-    pub const NULL_EXTENDED_ATTRIBUTE: &'static str = "Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getExtendedAttribute(String)\" is null";
+    /// `-ASGF` with `--split-multi-allelic` on a field htsjdk keeps INLINE (`GT`, `GQ`, `DP`, `PL`,
+    /// `FT`): `hasAnyAttribute` says yes and `getExtendedAttribute` returns null.
+    pub const EXTENDED_ATTRIBUTE: Refusal = Refusal::NullPointer("Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getExtendedAttribute(String)\" is null");
+    /// `-ASGF FT` on a genotype that passes: `hasAnyAttribute` says yes for `FT` always.
+    pub const ANY_ATTRIBUTE: Refusal = Refusal::NullPointer("Cannot invoke \"Object.toString()\" because the return value of \"htsjdk.variant.variantcontext.Genotype.getAnyAttribute(String)\" is null");
+    /// `-ASF` with `--split-multi-allelic` on a field the header does not declare.
+    pub const INFO_LINE: Refusal = Refusal::NullPointer("Cannot invoke \"htsjdk.variant.vcf.VCFInfoHeaderLine.getCountType()\" because the return value of \"htsjdk.variant.vcf.VCFHeader.getInfoHeaderLine(String)\" is null");
+    /// The same for `-ASGF`.
+    pub const FORMAT_LINE: Refusal = Refusal::NullPointer("Cannot invoke \"htsjdk.variant.vcf.VCFFormatHeaderLine.getCountType()\" because the return value of \"htsjdk.variant.vcf.VCFHeader.getFormatHeaderLine(String)\" is null");
+    /// `SAMPLE_NAME` in a file with no samples.
+    pub const FIRST_GENOTYPE: Refusal = Refusal::NullPointer("Cannot invoke \"htsjdk.variant.variantcontext.Genotype.getSampleName()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getGenotype(int)\" is null");
 }
 
-/// Whether a field's declared count is `R`, which is the only thing `-ASF` treats differently.
-pub type CountTypes = std::collections::HashMap<String, bool>;
+/// The fields the header declares, and whether each one's count is `R`, which is the only thing
+/// `-ASF` and `-ASGF` treat differently.
+#[derive(Debug, Clone, Default)]
+pub struct CountTypes {
+    pub info: HashMap<String, bool>,
+    pub format: HashMap<String, bool>,
+}
 
 const MISSING_DATA: &str = "NA";
 
-/// `extractFields`: the rows one record produces.
+/// One row of the table: its cells end to end, and where each one ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Row {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl Row {
+    pub fn cells(&self) -> impl Iterator<Item = &str> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        starts
+            .zip(&self.ends)
+            .map(|(start, end)| &self.text[start..*end])
+    }
+
+    fn cell(&mut self, write: impl FnOnce(&mut String)) {
+        write(&mut self.text);
+        self.ends.push(self.text.len());
+    }
+}
+
+/// `extractFields`: the rows one record produces, in place of the ones `rows` held.
+///
+/// `samples` is where the record keeps the genotype of each sample the table has columns for: the
+/// columns are in the names' order and the genotypes in the file's.
 pub fn extract_fields(
-    record: &Record,
-    samples: &[String],
+    vc: &VariantContext,
+    samples: &[usize],
     arguments: &Arguments,
-    counts_are_per_allele: &CountTypes,
-) -> Result<Vec<Vec<String>>, Refusal> {
-    let rows = if arguments.split_multi_allelic {
-        record.alternates.len()
+    counts: &CountTypes,
+    rows: &mut Vec<Row>,
+) -> Result<(), Refusal> {
+    let split = arguments.split_multi_allelic;
+    let count = if split {
+        vc.alternate_alleles().len()
     } else {
         1
     };
-    let mut records: Vec<Vec<String>> = vec![Vec::new(); rows];
+    rows.resize_with(count, Row::default);
+    for row in rows.iter_mut() {
+        row.text.clear();
+        row.ends.clear();
+    }
 
     for field in &arguments.fields {
-        if arguments.split_multi_allelic && field == "ALT" {
-            add(&mut records, &Value::Many(record.alternates.clone()));
-        } else if let Some(value) = getter(record, field) {
-            add(&mut records, &Value::One(value));
-        } else if let Some(value) = attribute(record, field) {
-            add(&mut records, value);
+        if split && field == "ALT" {
+            let alternates = vc.alternate_alleles();
+            add_list(rows, alternates.len(), |out, i| {
+                push_allele(out, &alternates[i])
+            });
+            continue;
+        }
+        if OVER_GENOTYPES.contains(&field.as_str()) {
+            vc.genotypes.try_get().map_err(Refusal::Genotypes)?;
+        }
+        if getter(rows, vc, field)? {
+        } else if let Some(value) = attribute(vc, field) {
+            add_value(rows, value);
         } else if let Some(prefix) = field.strip_suffix('*') {
             // A `TreeSet<String>` of the VALUES, so the order is theirs and not the keys'.
-            let matched: BTreeSet<String> = record
-                .info
+            let matched: BTreeSet<String> = vc
+                .attributes
                 .iter()
                 .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(_, value)| value.java_string())
+                .map(|(_, value)| java_string(value))
                 .collect();
-            let joined = if matched.is_empty() {
-                MISSING_DATA.to_string()
+            if matched.is_empty() {
+                add(rows, |out| out.push_str(MISSING_DATA));
             } else {
-                matched.into_iter().collect::<Vec<_>>().join(",")
-            };
-            add(&mut records, &Value::One(joined));
+                add(rows, |out| push_joined(out, &matched, ","));
+            }
         } else {
-            missing(&mut records, field, arguments)?;
+            missing(rows, field, arguments)?;
         }
     }
 
     for field in &arguments.allele_specific_fields {
-        match attribute(record, field) {
-            Some(value) => {
-                // `getAttributeAsString` then `replace("[","").replace("]","")`, with no trim: the
-                // space after the comma survives into the cell.
-                let text = value.java_string();
-                let stripped = text.replace(['[', ']'], "");
-                if arguments.split_multi_allelic {
-                    let parts: Vec<String> =
-                        stripped.split(',').map(|part| part.to_string()).collect();
-                    let per_allele = if counts_are_per_allele.get(field) == Some(&true) {
-                        // An R-type field drops the reference's entry, which is what makes the
-                        // rest line up with the alternates.
-                        parts[1..].to_vec()
-                    } else {
-                        parts
-                    };
-                    add(&mut records, &Value::Many(per_allele));
-                } else {
-                    add(&mut records, &Value::One(stripped));
-                }
-            }
-            None => missing(&mut records, field, arguments)?,
+        let Some(value) = attribute(vc, field) else {
+            missing(rows, field, arguments)?;
+            continue;
+        };
+        // `getAttributeAsString` then `replace("[","").replace("]","")`, with no trim: the space
+        // after the comma survives into the cell.
+        let text = java_string(value).replace(['[', ']'], "");
+        if split {
+            let per_allele = counts.info.get(field).ok_or(Refusal::INFO_LINE)?;
+            add_allele_specific(rows, &text, *per_allele);
+        } else {
+            add(rows, |out| out.push_str(&text));
         }
     }
 
-    if !arguments.genotype_fields.is_empty()
-        || !arguments.allele_specific_genotype_fields.is_empty()
-    {
-        for (index, _) in samples.iter().enumerate() {
-            let genotype = record.genotypes.get(index);
-            for field in &arguments.genotype_fields {
-                match genotype.and_then(|fields| present(fields, field)) {
-                    // `getGenotypeString(true)` writes the BASES rather than the indices, so a
-                    // `0/1` on an `A -> C` record is `A/C` and on an indel is `ACGT/A`.
-                    Some(_) if field == "GT" => {
-                        let call = genotype_string(record, genotype.expect("a genotype"));
-                        add(&mut records, &Value::One(call));
-                    }
-                    Some(value) => add(&mut records, value),
-                    None => missing(&mut records, field, arguments)?,
-                }
+    if samples.is_empty() {
+        return Ok(());
+    }
+    // Only here: a field missing above is reported with the genotypes still as the file wrote them.
+    let genotypes: &[Genotype] = vc.genotypes.try_get().map_err(Refusal::Genotypes)?;
+    for genotype in samples.iter().map(|sample| &genotypes[*sample]) {
+        for field in &arguments.genotype_fields {
+            if !add_genotype_field(rows, genotype, field) {
+                missing(rows, field, arguments)?;
             }
-            for field in &arguments.allele_specific_genotype_fields {
-                if arguments.split_multi_allelic
-                    && genotype.is_some_and(|fields| inline_attribute_present(fields, field))
-                {
-                    return Err(Refusal::NullExtendedAttribute);
+        }
+        for field in &arguments.allele_specific_genotype_fields {
+            if !has_any_attribute(genotype, field) {
+                missing(rows, field, arguments)?;
+                continue;
+            }
+            match (field.as_str(), &genotype.ad) {
+                // The one field with its own rule: the reference depth is repeated beside each
+                // alternate's.
+                ("AD", Some(depths)) if split => {
+                    add_list(rows, depths.len().saturating_sub(1), |out, i| {
+                        let _ = write!(out, "{},{}", depths[0], depths[i + 1]);
+                    });
                 }
-                match genotype.and_then(|fields| find(fields, field)) {
-                    Some(value) => {
-                        if arguments.split_multi_allelic && field == "AD" {
-                            // The one field with its own rule: the reference depth is repeated
-                            // beside each alternate's.
-                            let depths = match value {
-                                Value::Many(values) => values.clone(),
-                                Value::One(value) => vec![value.clone()],
-                            };
-                            let pairs: Vec<String> = depths[1..]
-                                .iter()
-                                .map(|depth| format!("{},{depth}", depths[0]))
-                                .collect();
-                            add(&mut records, &Value::Many(pairs));
-                        } else if arguments.split_multi_allelic {
-                            let text = value.java_string();
-                            let parts: Vec<String> = text
-                                .replace(['[', ']'], "")
-                                .split(',')
-                                .map(|part| part.to_string())
-                                .collect();
-                            let per_allele = if counts_are_per_allele.get(field) == Some(&true) {
-                                parts[1..].to_vec()
-                            } else {
-                                parts
-                            };
-                            add(&mut records, &Value::Many(per_allele));
-                        } else {
-                            let text = value.java_string();
-                            let rendered = if field == "AD" {
-                                text.replace(['[', ']'], "").replace(' ', "")
-                            } else {
-                                text
-                            };
-                            add(&mut records, &Value::One(rendered));
+                ("AD", Some(depths)) => add(rows, |out| push_joined(out, depths, ",")),
+                ("GT" | "GQ" | "DP" | "PL" | "FT", _) if split => {
+                    return Err(Refusal::EXTENDED_ATTRIBUTE)
+                }
+                ("GT", _) => add(rows, |out| {
+                    out.push('[');
+                    for (at, allele) in genotype.alleles.iter().enumerate() {
+                        if at > 0 {
+                            out.push_str(", ");
                         }
+                        push_allele(out, allele);
                     }
-                    None => missing(&mut records, field, arguments)?,
-                }
+                    out.push(']');
+                }),
+                ("PL", _) => add(rows, |out| {
+                    out.push('[');
+                    push_joined(out, genotype.pl.iter().flatten(), ", ");
+                    out.push(']');
+                }),
+                ("FT", _) if genotype.filters.is_none() => return Err(Refusal::ANY_ATTRIBUTE),
+                _ => match genotype.get(field) {
+                    Some(value) if split => {
+                        let per_allele = counts.format.get(field).ok_or(Refusal::FORMAT_LINE)?;
+                        add_allele_specific(rows, &java_string(value), *per_allele);
+                    }
+                    Some(value) => add(rows, |out| push_java_string(out, value)),
+                    None => {
+                        add_genotype_field(rows, genotype, field);
+                    }
+                },
             }
         }
     }
-
-    Ok(records)
-}
-
-/// `addFieldValue`: a list of exactly the right length is spread, anything else is repeated.
-fn add(records: &mut [Vec<String>], value: &Value) {
-    if records.len() == 1 {
-        records[0].push(value.pretty());
-        return;
-    }
-    if let Value::Many(values) = value {
-        if values.len() == records.len() {
-            for (row, entry) in records.iter_mut().zip(values.iter()) {
-                row.push(entry.clone());
-            }
-            return;
-        }
-    }
-    let rendered = value.pretty();
-    for row in records.iter_mut() {
-        row.push(rendered.clone());
-    }
-}
-
-fn missing(
-    records: &mut [Vec<String>],
-    field: &str,
-    arguments: &Arguments,
-) -> Result<(), MissingField> {
-    if arguments.error_if_missing_data {
-        return Err(MissingField {
-            field: field.to_string(),
-        });
-    }
-    add(records, &Value::One(MISSING_DATA.to_string()));
     Ok(())
 }
 
-fn attribute<'a>(record: &'a Record, field: &str) -> Option<&'a Value> {
-    find(&record.info, field)
+/// `addFieldValue` of a value that is no list: every row gets it.
+fn add(rows: &mut [Row], write: impl Fn(&mut String)) {
+    for row in rows {
+        row.cell(&write);
+    }
 }
 
-fn find<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
-    fields
+/// `addFieldValue` of a list: one of exactly the right length is spread, any other is repeated.
+fn add_list(rows: &mut [Row], length: usize, write: impl Fn(&mut String, usize)) {
+    if rows.len() > 1 && length == rows.len() {
+        for (at, row) in rows.iter_mut().enumerate() {
+            row.cell(|out| write(out, at));
+        }
+        return;
+    }
+    add(rows, |out| {
+        for at in 0..length {
+            if at > 0 {
+                out.push(',');
+            }
+            write(out, at);
+        }
+    });
+}
+
+fn add_value(rows: &mut [Row], value: &Value) {
+    match value {
+        Value::List(items) => add_list(rows, items.len(), |out, at| {
+            push_java_string(out, &items[at])
+        }),
+        value => add(rows, |out| push_java_string(out, value)),
+    }
+}
+
+/// `addAlleleSpecificFieldValue` of a text split on its commas, less the trailing empty strings
+/// Java drops. An R-type field drops the reference's entry, which is what makes the rest line up
+/// with the alternates.
+fn add_allele_specific(rows: &mut [Row], text: &str, per_allele: bool) {
+    let mut parts: Vec<&str> = text.split(',').collect();
+    while !text.is_empty() && parts.last() == Some(&"") {
+        parts.pop();
+    }
+    let parts = parts.get(usize::from(per_allele)..).unwrap_or_default();
+    add_list(rows, parts.len(), |out, at| out.push_str(parts[at]));
+}
+
+fn missing(rows: &mut [Row], field: &str, arguments: &Arguments) -> Result<(), Refusal> {
+    if arguments.error_if_missing_data {
+        return Err(Refusal::Missing {
+            field: field.to_string(),
+        });
+    }
+    add(rows, |out| out.push_str(MISSING_DATA));
+    Ok(())
+}
+
+fn attribute<'a>(vc: &'a VariantContext, field: &str) -> Option<&'a Value> {
+    vc.attributes
         .iter()
-        .find(|(name, _)| name == key)
+        .find(|(name, _)| name == field)
         .map(|(_, value)| value)
 }
 
-/// `Genotype.hasAnyAttribute` for the keys htsjdk stores outside the extended attributes: `GT`
-/// is there unless the FORMAT lacks it, `GQ`, `DP` and `PL` unless missing, `FT` always.
-fn inline_attribute_present(fields: &[(String, Value)], key: &str) -> bool {
+/// `Object.toString` of an attribute, which for a list is `[a, b]`.
+fn push_java_string(out: &mut String, value: &Value) {
+    match value {
+        Value::Missing => out.push('.'),
+        Value::Int(value) => {
+            let _ = write!(out, "{value}");
+        }
+        Value::Double(value) => {
+            out.push_str(&gatk_engine::tsv_table::java_double_to_string(*value));
+        }
+        Value::Bool(value) => {
+            let _ = write!(out, "{value}");
+        }
+        Value::Str(text) => out.push_str(text),
+        Value::List(items) => {
+            out.push('[');
+            for (at, item) in items.iter().enumerate() {
+                if at > 0 {
+                    out.push_str(", ");
+                }
+                push_java_string(out, item);
+            }
+            out.push(']');
+        }
+    }
+}
+
+fn java_string(value: &Value) -> String {
+    let mut out = String::new();
+    push_java_string(&mut out, value);
+    out
+}
+
+/// `Allele.toString`.
+fn push_allele(out: &mut String, allele: &Allele) {
+    if allele.is_no_call() {
+        out.push('.');
+    }
+    out.push_str(&allele.display_string());
+    if allele.is_reference() {
+        out.push('*');
+    }
+}
+
+fn push_joined<T: std::fmt::Display>(
+    out: &mut String,
+    items: impl IntoIterator<Item = T>,
+    separator: &str,
+) {
+    for (at, item) in items.into_iter().enumerate() {
+        if at > 0 {
+            out.push_str(separator);
+        }
+        let _ = write!(out, "{item}");
+    }
+}
+
+/// `Genotype.hasAnyAttribute`, which says yes for `FT` always.
+fn has_any_attribute(genotype: &Genotype, key: &str) -> bool {
     match key {
+        "GT" => genotype.is_available(),
+        "GQ" => genotype.gq.is_some(),
+        "DP" => genotype.dp.is_some(),
+        "AD" => genotype.ad.is_some(),
+        "PL" => genotype.pl.is_some(),
         "FT" => true,
-        "GT" => find(fields, key).is_some(),
-        "GQ" | "DP" | "PL" => find(fields, key).is_some_and(|value| value.pretty() != "."),
-        _ => false,
+        key => genotype.get(key).is_some(),
     }
 }
 
-/// The same lookup, minus the values the reference reads as absent.
-///
-/// `getAnyAttribute("FT")` returns null for a genotype that is not filtered, and `PASS` is not
-/// filtered, so a `PASS` in the file becomes an `NA` in the table. The reference's own comment
-/// calls this out as a bug in `hasAnyAttribute`; the branch that follows it is what produces the
-/// `NA`, and this is that branch.
-fn present<'a>(fields: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
-    let value = find(fields, key)?;
-    if key == "FT" && matches!(value, Value::One(text) if text == "PASS" || text == ".") {
-        return None;
-    }
-    Some(value)
-}
-
-/// `Genotype.getGenotypeString(true)`: the alleles, spelled out, separated by `/`.
-fn genotype_string(record: &Record, fields: &[(String, Value)]) -> String {
-    calls_of(fields)
-        .into_iter()
-        .map(|allele| match allele {
-            Some(0) => record.reference.clone(),
-            Some(index) => record
-                .alternates
-                .get(index - 1)
-                .cloned()
-                .unwrap_or_else(|| ".".to_string()),
-            None => ".".to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// The columns computed from the record rather than read off it.
-fn getter(record: &Record, field: &str) -> Option<String> {
-    Some(match field {
-        "CHROM" => record.contig.clone(),
-        "POS" => record.start.to_string(),
-        "REF" => record.reference.clone(),
-        "ALT" => {
-            if record.alternates.is_empty() {
-                ".".to_string()
-            } else {
-                record.alternates.join(",")
+/// `getAnyAttribute` as `-GF` writes it; `false` for one that is absent or null, and an `FT` is
+/// null for a genotype that passes.
+fn add_genotype_field(rows: &mut [Row], genotype: &Genotype, key: &str) -> bool {
+    match key {
+        // `getGenotypeString(true)` writes the BASES rather than the indices, in the file's order.
+        "GT" if genotype.is_available() => add(rows, |out| {
+            for (at, allele) in genotype.alleles.iter().enumerate() {
+                if at > 0 {
+                    out.push(if genotype.phased { '|' } else { '/' });
+                }
+                out.push_str(&allele.base_string());
             }
+        }),
+        "GT" => return false,
+        "GQ" | "DP" => match if key == "GQ" {
+            genotype.gq
+        } else {
+            genotype.dp
+        } {
+            Some(value) => add(rows, |out| {
+                let _ = write!(out, "{value}");
+            }),
+            None => return false,
+        },
+        "AD" | "PL" => match if key == "AD" {
+            &genotype.ad
+        } else {
+            &genotype.pl
+        } {
+            Some(values) => add_list(rows, values.len(), |out, at| {
+                let _ = write!(out, "{}", values[at]);
+            }),
+            None => return false,
+        },
+        "FT" => match &genotype.filters {
+            Some(filters) => add(rows, |out| out.push_str(filters)),
+            None => return false,
+        },
+        key => match genotype.get(key) {
+            Some(value) => add_value(rows, value),
+            None => return false,
+        },
+    }
+    true
+}
+
+/// The columns computed from the record rather than read off it; `false` for any other name.
+fn getter(rows: &mut [Row], vc: &VariantContext, field: &str) -> Result<bool, Refusal> {
+    let genotypes = |rows: &mut [Row], kinds: &[GenotypeType]| {
+        let count = vc
+            .genotypes
+            .iter()
+            .filter(|genotype| kinds.contains(&genotype_type(genotype)))
+            .count();
+        add(rows, |out| push_joined(out, [count], ""));
+    };
+    match field {
+        "CHROM" => add(rows, |out| out.push_str(&vc.contig)),
+        "POS" => add(rows, |out| push_joined(out, [vc.start], "")),
+        "REF" => add(rows, |out| out.push_str(&vc.reference().display_string())),
+        "ALT" => add(rows, |out| {
+            if vc.alternate_alleles().is_empty() {
+                out.push('.');
+            }
+            for (at, allele) in vc.alternate_alleles().iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                push_allele(out, allele);
+            }
+        }),
+        "ID" => add(rows, |out| out.push_str(&vc.id)),
+        // `Double.toString` of the phred score: an integer quality is written with a `.0`, and a
+        // missing one, whose log10 error is 1, is `-10.0`.
+        "QUAL" => {
+            let qual = gatk_engine::tsv_table::java_double_to_string(vc.phred_scaled_qual());
+            add(rows, |out| out.push_str(&qual));
         }
-        "ID" => record.id.clone(),
-        // `Double.toString` of the phred score, so an integer quality is written with a `.0`.
-        "QUAL" => gatk_engine::tsv_table::java_double_to_string(record.qual.unwrap_or(0.0)),
         // `PASS` for a record whose column said `.`, which is not what the file holds.
-        "FILTER" => {
-            if record.filters.is_empty() {
-                "PASS".to_string()
-            } else {
-                record.filters.join(",")
+        "FILTER" => match vc.filters.as_deref() {
+            None | Some([]) => add(rows, |out| out.push_str("PASS")),
+            Some(filters) => {
+                let filters = filters_in_set_order(filters);
+                add(rows, |out| push_joined(out, &filters, ","));
             }
-        }
-        "TYPE" => variant_type(record),
+        },
+        "TYPE" => add(rows, |out| {
+            out.push_str(match variant_type(vc) {
+                VariantType::NoVariation => "NO_VARIATION",
+                VariantType::Snp => "SNP",
+                VariantType::Mnp => "MNP",
+                VariantType::Indel => "INDEL",
+                VariantType::Symbolic => "SYMBOLIC",
+                VariantType::Mixed => "MIXED",
+            })
+        }),
         "EVENTLENGTH" => {
+            // `Allele.length()`, which is 0 for a symbolic allele.
+            let length = |allele: &Allele| match allele.is_symbolic() {
+                true => 0,
+                false => allele.len() as i32,
+            };
             let mut longest = 0i32;
-            for alternate in &record.alternates {
-                let length = alternate.len() as i32 - record.reference.len() as i32;
-                if length.abs() > longest.abs() {
-                    longest = length;
+            for alternate in vc.alternate_alleles() {
+                let change = length(alternate) - length(vc.reference());
+                if change.abs() > longest.abs() {
+                    longest = change;
                 }
             }
-            longest.to_string()
+            add(rows, |out| push_joined(out, [longest], ""));
         }
         "TRANSITION" => {
-            if variant_type(record) == "SNP" && record.alternates.len() == 1 {
-                if is_transition(&record.reference, &record.alternates[0]) {
-                    "1".to_string()
-                } else {
-                    "0".to_string()
+            let transition = match vc.alternate_alleles() {
+                [alternate] if variant_type(vc) == VariantType::Snp => {
+                    let bases = (vc.reference().display_string(), alternate.display_string());
+                    match (&*bases.0, &*bases.1) {
+                        ("A", "G") | ("G", "A") | ("C", "T") | ("T", "C") => "1",
+                        _ => "0",
+                    }
                 }
-            } else {
-                "-1".to_string()
-            }
+                _ => "-1",
+            };
+            add(rows, |out| out.push_str(transition));
         }
-        "HET" => count(record, |calls| {
-            calls.len() > 1 && calls.iter().any(|a| a != &calls[0])
+        "HET" => genotypes(rows, &[GenotypeType::Het]),
+        "HOM-REF" => genotypes(rows, &[GenotypeType::HomRef]),
+        "HOM-VAR" => genotypes(rows, &[GenotypeType::HomVar]),
+        "NO-CALL" => genotypes(rows, &[GenotypeType::NoCall]),
+        "VAR" => genotypes(rows, &[GenotypeType::Het, GenotypeType::HomVar]),
+        "NSAMPLES" => add(rows, |out| push_joined(out, [vc.genotypes.len()], "")),
+        // `getNSamples() - getNoCallCount()`, so a genotype with no `GT` is called.
+        "NCALLED" => genotypes(
+            rows,
+            &[
+                GenotypeType::Unavailable,
+                GenotypeType::HomRef,
+                GenotypeType::Het,
+                GenotypeType::HomVar,
+                GenotypeType::Mixed,
+            ],
+        ),
+        "MULTI-ALLELIC" => add(rows, |out| {
+            push_joined(out, [vc.alternate_alleles().len() > 1], "");
         }),
-        "HOM-REF" => count(record, |calls| calls.iter().all(|a| a == &Some(0))),
-        "HOM-VAR" => count(record, |calls| {
-            calls.iter().all(|a| a.is_some_and(|index| index > 0))
-                && calls.iter().all(|a| a == &calls[0])
-        }),
-        "NO-CALL" => count(record, |calls| calls.iter().all(Option::is_none)),
-        "NSAMPLES" => record.genotypes.len().to_string(),
-        "NCALLED" => count(record, |calls| calls.iter().any(Option::is_some)),
-        "MULTI-ALLELIC" => (record.alternates.len() > 1).to_string(),
-        _ => return None,
-    })
-}
-
-/// `determineType` as far as the TYPE column needs it.
-fn variant_type(record: &Record) -> String {
-    if record.alternates.is_empty() {
-        return "NO_VARIATION".to_string();
-    }
-    let mut kind: Option<&str> = None;
-    for alternate in &record.alternates {
-        let this = if alternate.len() == record.reference.len() {
-            if record.reference.len() == 1 {
-                "SNP"
-            } else {
-                "MNP"
-            }
-        } else {
-            "INDEL"
-        };
-        match kind {
-            None => kind = Some(this),
-            Some(seen) if seen != this => return "MIXED".to_string(),
-            Some(_) => {}
+        "SAMPLE_NAME" => {
+            let first = vc.genotypes.first().ok_or(Refusal::FIRST_GENOTYPE)?;
+            add(rows, |out| out.push_str(&first.sample_name));
         }
+        _ => return Ok(false),
     }
-    kind.unwrap_or("NO_VARIATION").to_string()
+    Ok(true)
 }
 
-fn is_transition(reference: &str, alternate: &str) -> bool {
-    matches!(
-        (reference, alternate),
-        ("A", "G") | ("G", "A") | ("C", "T") | ("T", "C")
-    )
-}
-
-/// The genotype counts, over the calls this port models as allele indices.
-fn count(record: &Record, predicate: impl Fn(&[Option<usize>]) -> bool) -> String {
-    record
-        .genotypes
-        .iter()
-        .filter(|fields| {
-            let calls = calls_of(fields);
-            !calls.is_empty() && predicate(&calls)
-        })
-        .count()
-        .to_string()
-}
-
-fn calls_of(fields: &[(String, Value)]) -> Vec<Option<usize>> {
-    match find(fields, "GT") {
-        Some(Value::One(call)) => call
-            .split(['/', '|'])
-            .map(|allele| allele.parse::<usize>().ok())
-            .collect(),
-        _ => Vec::new(),
-    }
+/// `VariantContext.getFilters()`, a `HashSet`, in its own order.
+///
+/// shortcut: the file's order when a bucket holds eight or more filters, which `hash_set_order`
+/// does not lay out.
+pub fn filters_in_set_order(filters: &[String]) -> Vec<String> {
+    gatk_engine::java_hash::hash_set_order(filters).unwrap_or_else(|_| filters.to_vec())
 }
 
 /// The header line, and the sample-qualified genotype columns under it.

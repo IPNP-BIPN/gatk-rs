@@ -149,7 +149,7 @@ public class CalculateMixingFractionsDump {
         final Path bam = dir.resolve(label + ".bam");
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                .makeBAMWriter(header, true, bam.toFile())) {
+                .makeBAMWriter(header, true, bam)) {
             for (final String[] spec : reads) {
                 writer.addAlignment(read(header, spec));
             }

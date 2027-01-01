@@ -269,14 +269,50 @@ pub fn features(read: &Read, reference: &[u8], surround: Surround) -> Vec<Featur
 ///
 /// It is not the mismatch count: an `N` in the reference is a difference here even though it is
 /// not a mismatch there.
+///
+/// Only a band around the diagonal is filled: a path that leaves a band `width` wide on each side
+/// has more than `width` edits, so a distance within the band's width is the distance, and a
+/// greater one is asked again of a band twice as wide. What the two begin and end with alike costs
+/// nothing, which on most reads leaves the bases between their first and last difference.
 pub fn edit_distance(a: &[u8], b: &[u8]) -> i32 {
-    let mut previous: Vec<i32> = (0..=b.len() as i32).collect();
-    let mut current = vec![0i32; b.len() + 1];
+    let alike = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[alike..], &b[alike..]);
+    let alike = a.iter().rev().zip(b.iter().rev());
+    let alike = alike.take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[..a.len() - alike], &b[..b.len() - alike]);
+    let longest = a.len().max(b.len());
+    let mut width = a.len().abs_diff(b.len()).max(8);
+    loop {
+        let distance = edit_distance_within(a, b, width);
+        if distance as usize <= width || width >= longest {
+            return distance;
+        }
+        width *= 2;
+    }
+}
+
+fn edit_distance_within(a: &[u8], b: &[u8], width: usize) -> i32 {
+    // Far from overflow, and further than any path.
+    const OUTSIDE: i32 = i32::MAX / 2;
+    let mut previous: Vec<i32> = (0..=b.len())
+        .map(|j| if j <= width { j as i32 } else { OUTSIDE })
+        .collect();
+    let mut current = vec![OUTSIDE; b.len() + 1];
     for (i, left) in a.iter().enumerate() {
-        current[0] = i as i32 + 1;
-        for (j, right) in b.iter().enumerate() {
-            let substitution = previous[j] + i32::from(left != right);
+        let first = (i + 1).saturating_sub(width);
+        let last = (i + 1 + width).min(b.len());
+        current[first] = if first == 0 {
+            i as i32 + 1
+        } else {
+            let substitution = previous[first - 1] + i32::from(*left != b[first - 1]);
+            substitution.min(previous[first] + 1)
+        };
+        for j in first..last {
+            let substitution = previous[j] + i32::from(*left != b[j]);
             current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        if last < b.len() {
+            current[last + 1] = OUTSIDE;
         }
         std::mem::swap(&mut previous, &mut current);
     }
@@ -390,9 +426,14 @@ pub fn info_column(pairs: &[(String, String)]) -> String {
 // The run: SNVMapper over records, the flow score, the two queues and the records they emit.
 // ================================================================================================
 
-use crate::flow_based_read::{FlowArguments, FlowRead, FlowReadError};
-use htsjdk_bam::cigar::Op;
+use crate::flow_based_read::{Clipping, FlowArguments, FlowRead, FlowReadError, ReadGroupInfo};
+use crate::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
+use gatk_engine::java_hash::compare_strings;
+use gatk_engine::priority_queue::PriorityQueue;
+use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::record::BamRecord;
+use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// `LOWEST_PROB`, which stands in for a probability of zero in the log.
 const LOWEST_PROB: f64 = 0.0001;
@@ -422,6 +463,13 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Whether `apply` goes on with a read.
+    pub fn takes(&self, read: &BamRecord) -> bool {
+        !((read.flags & 0x400 != 0 && !self.include_dup_reads)
+            || (read.flags & 0x800 != 0 && !self.keep_supplementary_alignments)
+            || (read.flags & 0x200 != 0 && !self.include_qc_failed_reads))
+    }
+
     /// `SNVMapper`'s spans: zero on both sides when every base is reported or tagged.
     fn ignore_surround(&self) -> bool {
         self.report_all_alts || self.tag_bases_with_adjacent_ref_diff
@@ -454,9 +502,12 @@ impl Settings {
 }
 
 /// A read with the reference bases its context covers.
-pub struct ReadWithReference<'a> {
-    pub read: &'a BamRecord,
-    pub contig: String,
+#[derive(Debug)]
+pub struct ReadWithReference {
+    pub read: BamRecord,
+    pub contig: Arc<str>,
+    /// `getEnd()`.
+    pub end: i32,
     /// The read's own span on the reference, which is its context's window.
     pub reference: Vec<u8>,
 }
@@ -467,10 +518,6 @@ fn consumes_read(op: Op) -> bool {
 
 fn consumes_reference(op: Op) -> bool {
     matches!(op, Op::M | Op::D | Op::N | Op::Eq | Op::X)
-}
-
-fn alignment_end(read: &BamRecord) -> i32 {
-    read.alignment_start + read.cigar.reference_length() as i32 - 1
 }
 
 fn at(array: &[u8], index: i64) -> Result<u8, FlowReadError> {
@@ -497,20 +544,15 @@ fn gatk_exception(message: &str) -> FlowReadError {
     }
 }
 
-/// One feature on its way to a record.
+/// One feature of a read, on its way to a record.
 #[derive(Debug, Clone)]
 pub struct MappedFeature {
-    /// The feature's read, as an index into the traversal.
-    pub read: usize,
-    pub contig: String,
     pub read_base: u8,
     pub ref_base: u8,
     pub read_bases_offset: i32,
     pub start: i32,
     pub offset_delta: i32,
     pub score: f64,
-    pub read_count: i32,
-    pub filtered_count: i32,
     pub non_ident_m_bases_on_read: i32,
     pub features_on_read: i32,
     pub ref_edit_distance: i32,
@@ -568,13 +610,41 @@ fn calc_smq(quals: &[u8], from: i32, to: i32, median: bool) -> Result<i32, FlowR
     }
 }
 
+/// The read's bases and the reference's that an element aligns, side by side.
+///
+/// The reference walks the two by their indexes and does not look at the read's base where the
+/// reference has an `N`. So there may be fewer of the read's bases, where all it lacks are under
+/// `N`s, and any other index off either array is what the walk stops on.
+fn aligned<'a>(
+    bases: &'a [u8],
+    reference: &'a [u8],
+    (read_offset, ref_offset): (usize, usize),
+    length: usize,
+) -> Result<(&'a [u8], &'a [u8]), FlowReadError> {
+    let from = |array: &'a [u8], offset: usize| {
+        let rest = array.get(offset..).unwrap_or_default();
+        &rest[..rest.len().min(length)]
+    };
+    let read_side = from(bases, read_offset);
+    let ref_side = from(reference, ref_offset);
+    let beyond = ref_side.iter().skip(read_side.len());
+    if let Some(over) = beyond.clone().position(|base| *base != b'N') {
+        let index = read_offset + read_side.len() + over;
+        return Err(out_of_bounds(index as i64, bases.len()));
+    }
+    if ref_side.len() < length {
+        let index = ref_offset + ref_side.len();
+        return Err(out_of_bounds(index as i64, reference.len()));
+    }
+    Ok((read_side, ref_side))
+}
+
 /// `SNVMapper.forEachOnRead`: the features of one read, each with its per-read counts.
-pub fn features_on_read(
-    index: usize,
+fn features_on_read(
     entry: &ReadWithReference,
     settings: &Settings,
 ) -> Result<Vec<MappedFeature>, FlowReadError> {
-    let read = entry.read;
+    let read = &entry.read;
     let bases = &read.read_bases;
     let reference = &entry.reference;
     let elements = &read.cigar.elements;
@@ -618,20 +688,15 @@ pub fn features_on_read(
         }
         &bases[from..to]
     };
-    let ref_edit_distance = edit_distance(bases_string, reference);
-
     let mut non_ident = 0;
-    let mut read_offset = 0i64;
-    let mut ref_offset = 0i64;
+    let (mut read_offset, mut ref_offset) = (0, 0);
     for element in elements {
-        let length = element.length as i64;
+        let length = element.length as usize;
         if consumes_read(element.op) && consumes_reference(element.op) {
-            for offset in 0..length {
-                let r = at(reference, ref_offset + offset)?;
-                if r != b'N' && at(bases, read_offset + offset)? != r {
-                    non_ident += 1;
-                }
-            }
+            let offsets = (read_offset, ref_offset);
+            let (read_side, ref_side) = aligned(bases, reference, offsets, length)?;
+            let differ = |(base, r): &(&u8, &u8)| (**r != b'N') & (base != r);
+            non_ident += read_side.iter().zip(ref_side).filter(differ).count() as i32;
         }
         if consumes_read(element.op) {
             read_offset += length;
@@ -640,8 +705,12 @@ pub fn features_on_read(
             ref_offset += length;
         }
     }
+    // Every other base is like the reference's, which only `--report-all-alts` asks for.
+    if non_ident == 0 && !settings.report_all_alts {
+        return Ok(Vec::new());
+    }
     let unclipped_start = read.alignment_start - leading(&[Op::S, Op::H]);
-    let unclipped_end = alignment_end(read) + trailing(&[Op::S, Op::H]);
+    let unclipped_end = entry.end + trailing(&[Op::S, Op::H]);
     let hard_length = unclipped_end - unclipped_start + 1;
     let reverse = read.flags & 0x10 != 0;
 
@@ -671,19 +740,15 @@ pub fn features_on_read(
                     );
                     if settings.ignore_surround() || is_surrounded {
                         let mut feature = MappedFeature {
-                            read: index,
-                            contig: entry.contig.clone(),
                             read_base: at(bases, read_offset as i64)?,
                             ref_base: r,
                             read_bases_offset: read_offset,
                             start: read.alignment_start + ref_offset,
                             offset_delta: read_offset - ref_offset,
                             score: 0.0,
-                            read_count: 0,
-                            filtered_count: 0,
                             non_ident_m_bases_on_read: non_ident,
                             features_on_read: 0,
-                            ref_edit_distance,
+                            ref_edit_distance: 0,
                             index: if reverse {
                                 hard_length - read_offset
                             } else {
@@ -757,9 +822,14 @@ pub fn features_on_read(
             }
         }
     }
-    let count = features.len() as i32;
-    for feature in &mut features {
-        feature.features_on_read = count;
+    // The reference measures the distance of every read; only one with a feature shows it.
+    if !features.is_empty() {
+        let count = features.len() as i32;
+        let ref_edit_distance = edit_distance(bases_string, reference);
+        for feature in &mut features {
+            feature.features_on_read = count;
+            feature.ref_edit_distance = ref_edit_distance;
+        }
     }
     Ok(features)
 }
@@ -772,18 +842,41 @@ enum FilterStatus {
     NoFeatureAndFiltered,
 }
 
+/// What of a read the queue of reads needs: where it is, and its bases against the reference's.
+#[derive(Debug)]
+pub struct QueuedRead {
+    contig: Arc<str>,
+    start: i32,
+    end: i32,
+    cigar: Cigar,
+    bases: Vec<u8>,
+    reference: Vec<u8>,
+}
+
+impl From<ReadWithReference> for QueuedRead {
+    fn from(entry: ReadWithReference) -> Self {
+        QueuedRead {
+            contig: entry.contig,
+            start: entry.read.alignment_start,
+            end: entry.end,
+            cigar: entry.read.cigar,
+            bases: entry.read.read_bases,
+            reference: entry.reference,
+        }
+    }
+}
+
 /// `SNVMapper.noFeatureButFilterAt`, `continue` and all: a position whose surround fails goes on
 /// to the next cigar element WITHOUT advancing past the one it was in, so the offsets the rest of
 /// the walk uses are the position's own.
 fn no_feature_but_filter_at(
-    entry: &ReadWithReference,
+    read: &QueuedRead,
     start: i32,
     settings: &Settings,
 ) -> Result<FilterStatus, FlowReadError> {
-    let read = entry.read;
-    let bases = &read.read_bases;
-    let reference = &entry.reference;
-    let context_start = read.alignment_start;
+    let bases = &read.bases;
+    let reference = &read.reference;
+    let context_start = read.start;
     let mut read_offset = 0i32;
     let mut ref_offset = 0i32;
     for element in &read.cigar.elements {
@@ -834,47 +927,96 @@ fn no_feature_but_filter_at(
 /// `computeLikelihoodLocal`, which `GroundTruthScorer` also scores a read with.
 pub fn compute_likelihood_local(
     read: &FlowRead,
-    haplotype: &crate::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype,
+    haplotype: &FlowHaplotype,
     hap_key_length: usize,
 ) -> Result<f64, FlowReadError> {
-    let first = *read.flow_order.first().ok_or_else(|| out_of_bounds(0, 0))?;
-    let starting_point = haplotype
-        .flow_order
-        .iter()
-        .position(|base| *base == first)
-        .unwrap_or(0);
-    let mut result = 0.0;
-    for i in 0..read.key.len() {
-        let index = i + starting_point;
-        if index >= hap_key_length {
-            break;
-        }
-        let location = (haplotype.key[index] & 0xff).min(read.max_hmer + 1);
-        let mut prob = read.prob(i, location);
-        // Precision.equals(prob, 0.0): within one ulp of zero.
-        if prob.abs() <= f64::from_bits(1) {
-            prob = LOWEST_PROB;
-        }
-        // `Math.log10`, whose HotSpot intrinsic is correctly rounded (htsjdk-rs decision 0006);
-        // the platform's is not, and the score is printed to its last digit by GroundTruthScorer.
-        result += jmath::math::log10(prob);
-    }
-    Ok(result)
+    let order = &haplotype.flow_order;
+    likelihood(
+        read,
+        &read.unclipped(),
+        &haplotype.key,
+        order,
+        hap_key_length,
+    )
 }
 
-/// `scoreFeature(fr, altBase)`: the read's haplotype against the reference's, from the hmer before
-/// the feature to the end of the read. `alt_base` 0 is the reference's own base.
-fn score_feature(
-    feature: &MappedFeature,
+/// [`compute_likelihood_local`] for the read `clipping` leaves, and a haplotype by its key and the
+/// flow order it was made with, which is gone round as often as the key is long.
+fn likelihood(
+    read: &FlowRead,
+    clipping: &Clipping,
+    key: &[i32],
+    order: &[u8],
+    hap_key_length: usize,
+) -> Result<f64, FlowReadError> {
+    let first = read.flow_order.get(clipping.flows.clone());
+    let first = *first
+        .and_then(<[u8]>::first)
+        .ok_or_else(|| out_of_bounds(0, 0))?;
+    let mut flows = order.iter().take(key.len());
+    let starting_point = flows.position(|base| *base == first).unwrap_or(0);
+    thread_local! {
+        /// The logarithms last taken: the cells of a matrix come from the base qualities, so few
+        /// are distinct.
+        static LOGS: std::cell::RefCell<Vec<(f64, f64)>> =
+            std::cell::RefCell::new(vec![(1.0, 0.0); 1 << 10]);
+    }
+    LOGS.with_borrow_mut(|logs| {
+        let mut result = 0.0;
+        let hmers = key[..hap_key_length].iter().skip(starting_point);
+        for (flow, hmer) in (0..clipping.flows.len()).zip(hmers) {
+            let mut prob = read.clipped_prob(clipping, flow, (hmer & 0xff).min(read.max_hmer + 1));
+            // Precision.equals(prob, 0.0): within one ulp of zero.
+            if prob.abs() <= f64::from_bits(1) {
+                prob = LOWEST_PROB;
+            }
+            // `Math.log10`, whose HotSpot intrinsic is correctly rounded (htsjdk-rs decision 0006);
+            // the platform's is not, and the score is printed to its last digit by GroundTruthScorer.
+            let slot =
+                &mut logs[(prob.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize];
+            if slot.0 != prob {
+                *slot = (prob, jmath::math::log10(prob));
+            }
+            result += slot.1;
+        }
+        Ok(result)
+    })
+}
+
+/// `apply` on one read, which needs no other: the features it shows, scored, without those
+/// `filterFeature` drops.
+pub fn scored_features(
     entry: &ReadWithReference,
     header: &htsjdk_bam::header::SamHeader,
     settings: &Settings,
-    alt_base: u8,
-) -> Result<f64, FlowReadError> {
-    use crate::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
-    let read = entry.read;
-    let info = crate::flow_based_read::read_group_info(read, header)?;
+) -> Result<Vec<MappedFeature>, FlowReadError> {
+    let mut features = features_on_read(entry, settings)?;
+    if features.is_empty() {
+        return Ok(features);
+    }
+    let info = crate::flow_based_read::read_group_info(&entry.read, header)?;
+    let mut flow_read = None;
+    for feature in &mut features {
+        score_feature(feature, entry, &info, &mut flow_read, settings)?;
+    }
+    features.retain(|feature| filter_feature(feature.score, settings));
+    Ok(features)
+}
 
+/// `scoreFeature(fr)`, and `scoreFeature(fr, altBase)` for each other base `--report-all-alts`
+/// scores: the read's haplotype against the reference's, from the hmer before the feature to the
+/// end of the read.
+///
+/// The reference makes a flow read for every score and clips it. Here `flow_read` is made for the
+/// read's first score, where a refusal of it comes, and each feature only reckons the clipping.
+fn score_feature(
+    feature: &mut MappedFeature,
+    entry: &ReadWithReference,
+    info: &ReadGroupInfo,
+    flow_read: &mut Option<FlowRead>,
+    settings: &Settings,
+) -> Result<(), FlowReadError> {
+    let read = &entry.read;
     // buildHaplotypes
     let bases = &read.read_bases;
     let mut offset = feature.read_bases_offset;
@@ -891,50 +1033,69 @@ fn score_feature(
             ref_start -= 1;
         }
     }
-    let alt_bases = bases[offset as usize..].to_vec();
-    let mut ref_bases = alt_bases.clone();
-    ref_bases[ref_mod_ofs] = if alt_base != 0 {
-        alt_base
-    } else {
-        feature.ref_base
-    };
+    let alt_bases = &bases[offset as usize..];
     let hap_end = ref_start + alt_bases.len() as i32 - 1;
-    let key_error = |haplotype: &[u8]| {
-        gatk_exception(&format!(
-            "baseArrayToKey periodGuard tripped, on {}, flowOrder: {} This probably indicates the presence of a base (value) in the sequence that is not included in the provided flow order",
-            String::from_utf8_lossy(haplotype),
-            info.flow_order
-        ))
+    let flow_key = |haplotype: &[u8]| {
+        let key = crate::flow_based_read::base_array_to_key(haplotype, &info.flow_order);
+        key.ok_or_else(|| {
+            gatk_exception(&format!(
+                "baseArrayToKey periodGuard tripped, on {}, flowOrder: {} This probably indicates the presence of a base (value) in the sequence that is not included in the provided flow order",
+                String::from_utf8_lossy(haplotype),
+                info.flow_order
+            ))
+        })
     };
-    let alt =
-        FlowHaplotype::new(&alt_bases, &info.flow_order).ok_or_else(|| key_error(&alt_bases))?;
-    let reference =
-        FlowHaplotype::new(&ref_bases, &info.flow_order).ok_or_else(|| key_error(&ref_bases))?;
+    let alt = flow_key(alt_bases)?;
+    let mut ref_bases = alt_bases.to_vec();
+    ref_bases[ref_mod_ofs] = feature.ref_base;
+    let reference = flow_key(&ref_bases)?;
 
-    let mut flow_read = FlowRead::new(read, &info.flow_order, info.max_class, &settings.flow)?;
+    let flow_read = match flow_read {
+        Some(flow_read) => flow_read,
+        None => {
+            let made = FlowRead::new(read, &info.flow_order, info.max_class, &settings.flow)?;
+            flow_read.insert(made)
+        }
+    };
     let diff_left = ref_start - read.alignment_start + feature.offset_delta;
-    let diff_right = alignment_end(read) - hap_end;
-    flow_read.apply_base_clipping(
+    let diff_right = entry.end - hap_end;
+    let clipping = flow_read.base_clipping(
         diff_left.max(0),
         diff_right.max(0),
-        false,
         bases.len() as i32,
         settings.minimal_read_length(),
     )?;
-    if !flow_read.valid {
-        return Ok(-1.0);
+    let score = |reference: &[i32]| -> Result<f64, FlowReadError> {
+        // A read the clipping leaves too short is invalid.
+        let Some(clipping) = &clipping else {
+            return Ok(-1.0);
+        };
+        let hap_key_length = alt.len().min(reference.len());
+        let of = |key: &[i32]| {
+            let order = info.flow_order.as_bytes();
+            likelihood(flow_read, clipping, key, order, hap_key_length)
+        };
+        let mut score = of(&alt)? - of(reference)?;
+        if !settings.limit_score.is_nan() {
+            score = score.min(settings.limit_score);
+        }
+        if score < 0.0 && !settings.keep_negatives && score != -1.0 {
+            score = 0.0;
+        }
+        Ok(score)
+    };
+    feature.score = score(&reference)?;
+    if settings.report_all_alts {
+        let mut scores = [f64::NAN; 4];
+        for (slot, base) in VALID_BASES_UPPER.iter().enumerate() {
+            if *base != feature.read_base {
+                ref_bases[ref_mod_ofs] = *base;
+                scores[slot] = score(&flow_key(&ref_bases)?)?;
+            }
+        }
+        feature.score_for_base = Some(scores);
     }
-    let hap_key_length = alt.key.len().min(reference.key.len());
-    let read_score = compute_likelihood_local(&flow_read, &alt, hap_key_length)?;
-    let ref_score = compute_likelihood_local(&flow_read, &reference, hap_key_length)?;
-    let mut score = read_score - ref_score;
-    if !settings.limit_score.is_nan() {
-        score = score.min(settings.limit_score);
-    }
-    if score < 0.0 && !settings.keep_negatives && score != -1.0 {
-        score = 0.0;
-    }
-    Ok(score)
+    Ok(())
 }
 
 /// `filterFeature`.
@@ -946,96 +1107,152 @@ fn filter_feature(score: f64, settings: &Settings) -> bool {
     }
 }
 
-/// The run: every feature that survives, in the order the queue emits it.
-pub fn map_features(
-    entries: &[ReadWithReference],
-    header: &htsjdk_bam::header::SamHeader,
-    settings: &Settings,
-) -> Result<Vec<MappedFeature>, FlowReadError> {
-    use gatk_engine::java_hash::compare_strings;
-    use gatk_engine::priority_queue::PriorityQueue;
-    let feature_order = |a: &MappedFeature, b: &MappedFeature| {
-        compare_strings(&a.contig, &b.contig).then((a.start - b.start).cmp(&0))
-    };
-    let read_order = |a: &usize, b: &usize| {
-        let (x, y) = (&entries[*a], &entries[*b]);
-        compare_strings(&x.contig, &y.contig)
-            .then(x.read.alignment_start.cmp(&y.read.alignment_start))
-            .then(alignment_end(x.read).cmp(&alignment_end(y.read)))
-    };
-    // Two `java.util.PriorityQueue`s, through the shared heap in `gatk_engine::priority_queue`.
-    let mut features = PriorityQueue::new(feature_order);
-    let mut reads = PriorityQueue::new(read_order);
-    let mut emitted = Vec::new();
+/// A feature that waits for the reads over it: where it is, by its read's contig, and what the
+/// caller has made of it.
+struct Waiting<T> {
+    read: Arc<QueuedRead>,
+    start: i32,
+    made: T,
+}
 
-    // enrichFeature: every queued read over the feature counts, and the filtered ones twice.
-    // The queued reads are visited in the heap's array order, as the reference's iterator does.
-    let enrich = |mut feature: MappedFeature,
-                  reads: std::slice::Iter<'_, usize>|
-     -> Result<MappedFeature, FlowReadError> {
-        for index in reads {
-            let entry = &entries[*index];
-            if entry.contig == feature.contig
-                && entry.read.alignment_start <= feature.start
-                && feature.start <= alignment_end(entry.read)
+/// Whether two reads are of one contig, whose name all its reads share.
+fn same_contig(a: &QueuedRead, b: &QueuedRead) -> bool {
+    Arc::ptr_eq(&a.contig, &b.contig) || a.contig == b.contig
+}
+
+fn contig_order(a: &QueuedRead, b: &QueuedRead) -> Ordering {
+    if same_contig(a, b) {
+        return Ordering::Equal;
+    }
+    compare_strings(&a.contig, &b.contig)
+}
+
+/// The two `java.util.PriorityQueue`s' orders, through the shared heap in
+/// `gatk_engine::priority_queue`.
+fn feature_order<T>(a: &Waiting<T>, b: &Waiting<T>) -> Ordering {
+    contig_order(&a.read, &b.read).then((a.start - b.start).cmp(&0))
+}
+
+fn read_order(a: &Arc<QueuedRead>, b: &Arc<QueuedRead>) -> Ordering {
+    contig_order(a, b)
+        .then(a.start.cmp(&b.start))
+        .then(a.end.cmp(&b.end))
+}
+
+type Order<T> = fn(&T, &T) -> Ordering;
+
+/// What the queue lets go of: a feature, how many reads are over it, and how many of those show
+/// nothing there or fail the test of what is around it.
+pub struct Counted<T> {
+    pub made: T,
+    pub read_count: i32,
+    pub filtered_count: i32,
+}
+
+/// The run: every feature that survives, in the order the queue emits it, counted. It holds the
+/// reads over the features that wait, and no others. `T` is what the caller has made of a feature.
+pub struct Mapper<'a, T> {
+    settings: &'a Settings,
+    features: PriorityQueue<Waiting<T>, Order<Waiting<T>>>,
+    reads: PriorityQueue<Arc<QueuedRead>, Order<Arc<QueuedRead>>>,
+}
+
+impl<'a, T> Mapper<'a, T> {
+    pub fn new(settings: &'a Settings) -> Self {
+        Mapper {
+            settings,
+            features: PriorityQueue::new(feature_order),
+            reads: PriorityQueue::new(read_order),
+        }
+    }
+
+    /// `enrichFeature`: every queued read over the feature counts, and the filtered ones twice.
+    /// The queued reads are visited in the heap's array order, as the reference's iterator does.
+    fn enrich(&self, feature: Waiting<T>) -> Result<Counted<T>, FlowReadError> {
+        let (mut read_count, mut filtered_count) = (0, 0);
+        for read in self.reads.iter() {
+            if read.start <= feature.start
+                && feature.start <= read.end
+                && same_contig(read, &feature.read)
             {
-                feature.read_count += 1;
-                if no_feature_but_filter_at(entry, feature.start, settings)? != FilterStatus::None {
-                    feature.filtered_count += 1;
+                read_count += 1;
+                let status = no_feature_but_filter_at(read, feature.start, self.settings)?;
+                if status != FilterStatus::None {
+                    filtered_count += 1;
                 }
             }
         }
-        Ok(feature)
-    };
+        Ok(Counted {
+            made: feature.made,
+            read_count,
+            filtered_count,
+        })
+    }
 
-    for (index, entry) in entries.iter().enumerate() {
-        let read = entry.read;
-        if read.flags & 0x400 != 0 && !settings.include_dup_reads {
-            continue;
-        }
-        if read.flags & 0x800 != 0 && !settings.keep_supplementary_alignments {
-            continue;
-        }
-        if read.flags & 0x200 != 0 && !settings.include_qc_failed_reads {
-            continue;
-        }
+    /// The next read of the traversal, with its features by their starts: the features that no
+    /// later read is over are complete.
+    pub fn add(
+        &mut self,
+        read: QueuedRead,
+        features: Result<Vec<(i32, T)>, FlowReadError>,
+    ) -> Result<Vec<Counted<T>>, FlowReadError> {
+        let mut emitted = Vec::new();
         // flushQueue(read): the read is queued BEFORE the features ahead of it are written.
-        reads.push(index);
-        while let Some(head) = features.peek() {
-            if head.contig != entry.contig || head.start < read.alignment_start {
-                let feature = features.pop().expect("peeked");
-                emitted.push(enrich(feature, reads.iter())?);
+        let read = Arc::new(read);
+        self.reads.push(Arc::clone(&read));
+        while let Some(head) = self.features.peek() {
+            if !same_contig(&head.read, &read) || head.start < read.start {
+                let feature = self.features.pop().expect("peeked");
+                emitted.push(self.enrich(feature)?);
             } else {
                 break;
             }
         }
-        while let Some(head) = reads.peek() {
-            let other = &entries[*head];
-            if other.contig != entry.contig || alignment_end(other.read) < read.alignment_start {
-                reads.pop();
+        while let Some(head) = self.reads.peek() {
+            if !same_contig(head, &read) || head.end < read.start {
+                self.reads.pop();
             } else {
                 break;
             }
         }
+        for (start, made) in features? {
+            let read = Arc::clone(&read);
+            self.features.push(Waiting { read, start, made });
+        }
+        Ok(emitted)
+    }
 
-        for mut feature in features_on_read(index, entry, settings)? {
-            feature.score = score_feature(&feature, entry, header, settings, 0)?;
-            if settings.report_all_alts {
-                let mut scores = [f64::NAN; 4];
-                for (slot, base) in VALID_BASES_UPPER.iter().enumerate() {
-                    if *base != feature.read_base {
-                        scores[slot] = score_feature(&feature, entry, header, settings, *base)?;
-                    }
+    /// The features still waiting when the reads have run out.
+    pub fn finish(mut self) -> Result<Vec<Counted<T>>, FlowReadError> {
+        let mut emitted = Vec::new();
+        while let Some(feature) = self.features.pop() {
+            emitted.push(self.enrich(feature)?);
+        }
+        Ok(emitted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_band_gives_the_whole_table_s_distance() {
+        let mut random = gatk_engine::java_random::JavaRandom::new(47);
+        let mut draw = |bound: i32| random.next_int_bound(bound) as usize;
+        for _ in 0..300 {
+            let a: Vec<u8> = (0..draw(60)).map(|_| b"ACGT"[draw(4)]).collect();
+            // From a copy with a few edits to a sequence of its own.
+            let mut b = a.clone();
+            for _ in 0..draw(60) {
+                match (draw(3), b.len()) {
+                    (0, _) | (_, 0) => b.insert(draw(b.len() as i32 + 1), b"ACGT"[draw(4)]),
+                    (1, length) => drop(b.remove(draw(length as i32))),
+                    (_, length) => b[draw(length as i32)] = b"ACGT"[draw(4)],
                 }
-                feature.score_for_base = Some(scores);
             }
-            if filter_feature(feature.score, settings) {
-                features.push(feature);
-            }
+            let whole = edit_distance_within(&a, &b, a.len().max(b.len()).max(1));
+            assert_eq!(edit_distance(&a, &b), whole);
         }
     }
-    while let Some(feature) = features.pop() {
-        emitted.push(enrich(feature, reads.iter())?);
-    }
-    Ok(emitted)
 }

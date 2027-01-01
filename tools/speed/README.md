@@ -23,6 +23,7 @@ published come from the `Speed` workflow on real x86-64.
 | `Steady.java` | the reference's steady state: one JVM, the same command line `n` times |
 | `scale.json` | the scale benchmark: chr20 of a 30x WGS, pinned by sha256, and the chain run on it |
 | `scale_data.py` | derives that data from its public sources in pinned images and checks every hash |
+| `scale_special.py` | makes what the WGS is not, from its reads or its reference: flow, RNA, bisulfite and UMI reads, SV calls, a cohort's counts, a taxonomy |
 
 ## At scale
 
@@ -33,15 +34,30 @@ python3 tools/speed/bench.py --scale --port target-linux/release/gatk-rs --data 
 ```
 
 The fixtures above are tiny, so their numbers are mostly the JVM's start. `--scale` runs the
-best-practices chain in `scale.json` on chr20 of NA12878 at 30x: one run per side per step, at the
-same thread count (`--threads`, default 4), in one container limited to `--memory` (default 14g,
+best-practices chain in `scale.json` on chr20 of NA12878 at 30x: three runs per side per step
+(fewer where `--job-budget` leaves no time for a repeat), the sides taking turns, at the same thread
+count (`--threads`, default 4), in one container limited to `--memory` (default 14g,
 which leaves room on a 16 GiB runner). Each step reads the reference's outputs of the steps it
 needs, so a port failure upstream does not hide the steps below it. A side that runs out of
 memory or reaches the step's timeout is killed and recorded that way, not retried. After each step
 the two sides' files are compared one by one, under the same masks as `run_array.py` uses. A file
 that differs is reported with its first differing line (text) or decompressed byte offset
-(binary). The published numbers come from the `Speed at scale` workflow; see
+(binary). The table and `--rank` call a CPU or RSS result only when each side has three finished runs
+and the two ranges do not overlap; otherwise the row says undecided, with each side's n and range
+(`bench.py --check` holds the rule).
+
+`--other-threads 1 2` runs the port alone at those thread counts as well, compares its files with the
+reference's each time, and fits `s` in T(n) = T(1) * (s + (1 - s) / n) to its wall times: the part of
+its time no thread shortens. It is off by default; the workflow takes it as an input when started by
+hand. The published numbers come from the `Speed at scale` workflow; see
 `docs/speed/scale.md`.
+
+A step may carry a `prepare`, a shell line run once in its container before the timer starts, for
+inputs that are text or that GATK wants writable or named its way; it writes to `{prep}`. A step
+under `"image": "broad"` runs both sides in the Broad's image, whose Python or R both start, and so
+on x86-64 only. A `files` entry under `"image": "host"` is a pipeline of the pinned images and
+`scale_special.py`. Every tool of the port is a step or has its reason under `not_measured`, which
+`bench.py --check` holds.
 
 ## What a number means
 

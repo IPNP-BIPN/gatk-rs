@@ -157,7 +157,7 @@ public class HaplotypeBasedVariantRecallerDump {
         final SAMFileHeader header = readHeader();
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(
-                             header, true, file)) {
+                             header, true, file.toPath())) {
             add(writer, header, "r-spans-all", 1000, "120M", false, false, 60);
             // Ends before the insertion at 1200, so its bases column comes out empty there.
             add(writer, header, "r-short", 1000, "60M", false, false, 60);
@@ -187,7 +187,7 @@ public class HaplotypeBasedVariantRecallerDump {
         // rather than in coordinate order, and a presorted writer refuses that.
         try (final SAMFileWriter writer =
                      new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(
-                             header, false, file)) {
+                             header, false, file.toPath())) {
             // The off-centre group: the variant at 1050 sits near its start, and one of its
             // haplotypes carries the insertion at 1200.
             haplotype(writer, header, "HC_far_ref", 1040, "200M", -1);
@@ -297,8 +297,8 @@ public class HaplotypeBasedVariantRecallerDump {
     }
 
     static Path index(final Path path) throws Exception {
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(path.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(path.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(path,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(path);
         return path;
     }
 
@@ -306,7 +306,7 @@ public class HaplotypeBasedVariantRecallerDump {
     static String asSam(final Path bam) throws Exception {
         final StringBuilder text = new StringBuilder();
         try (final htsjdk.samtools.SamReader reader =
-                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam.toFile())) {
+                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam)) {
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));
             }

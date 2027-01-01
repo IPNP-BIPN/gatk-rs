@@ -26,10 +26,12 @@
 //! completes.
 
 use gatk_engine::pileup_summary::{self, PileupSummary};
+use gatk_engine::variant_getters::attribute;
 use gatk_readfilter::{self as filters, with_header, Parameterized};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_vcf::variant::{Value, VariantContext};
+use htsjdk_vcf::attributes::{as_double, AttributeError};
+use htsjdk_vcf::variant::VariantContext;
 
 /// `DEFAULT_MIN_POPULATION_AF`.
 pub const DEFAULT_MIN_POPULATION_AF: f64 = 0.01;
@@ -72,19 +74,24 @@ pub fn default_read_filter(read: &BamRecord, header: &SamHeader) -> bool {
         && with_header::wellformed(read, header)
 }
 
-/// What the tool refuses, both of them `UserException.BadInput`.
+/// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SummariesError {
     /// `onTraversalStart`: the header declares no `AF`.
     HeaderWithoutAlleleFrequency,
+    /// `apply`: an `AF` that is not one number.
+    NotANumber(AttributeError),
     /// `onTraversalSuccess`: no record carried one.
     NoRecordWithAlleleFrequency,
 }
 
 impl SummariesError {
-    /// The exception class, which is the same for both.
+    /// The exception class: `UserException.BadInput` but for what the accessor throws.
     pub fn java_class(&self) -> &'static str {
-        "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+        match self {
+            SummariesError::NotANumber(error) => error.class(),
+            _ => "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+        }
     }
 
     /// The message, with the `Bad input: ` prefix the exception adds.
@@ -95,6 +102,7 @@ impl SummariesError {
                  its header."
                     .to_string()
             }
+            SummariesError::NotANumber(error) => error.message(),
             SummariesError::NoRecordWithAlleleFrequency => {
                 "Bad input: No variants in population vcf had an allele frequency (AF) field."
                     .to_string()
@@ -103,27 +111,9 @@ impl SummariesError {
     }
 }
 
-/// `getAttributeAsDouble(AF, ...)` for this tool: the first value, or nothing.
-fn allele_frequency(variant: &VariantContext) -> Option<f64> {
-    variant
-        .attributes
-        .iter()
-        .find(|(key, _)| key == "AF")
-        .and_then(|(_, value)| first_double(value))
-}
-
-/// The first number of an INFO value, however it arrived.
-///
-/// `getAttributeAsDouble` reads a list by taking its first element and a string by parsing it, so a
-/// record whose `AF` is `0.1,0.2` answers 0.1 rather than refusing.
-fn first_double(value: &Value) -> Option<f64> {
-    match value {
-        Value::Double(number) => Some(*number),
-        Value::Int(number) => Some(*number as f64),
-        Value::Str(text) => text.split(',').next().and_then(|first| first.parse().ok()),
-        Value::List(values) => values.first().and_then(first_double),
-        Value::Missing | Value::Bool(_) => None,
-    }
+/// `getAttributeAsDouble(AF, ...)` for this tool, or nothing without the key.
+fn allele_frequency(variant: &VariantContext) -> Result<Option<f64>, AttributeError> {
+    (attribute(variant, "AF").map(|value| as_double(Some(value), -1.0))).transpose()
 }
 
 /// `isBiallelic() && isSNP()`.
@@ -131,33 +121,6 @@ fn is_biallelic_snp(variant: &VariantContext) -> bool {
     variant.alleles.len() == 2
         && crate::remove_nearby_indels::variant_type(variant)
             == crate::remove_nearby_indels::VariantType::Snp
-}
-
-/// One locus's summary, or nothing when the site is not summarised.
-///
-/// `base_counts` is `ReadPileup.getBaseCounts()` over the reads that survived the filters.
-pub fn summarise(
-    variant: &VariantContext,
-    base_counts: [i32; 4],
-    minimum: f64,
-    maximum: f64,
-) -> Option<PileupSummary> {
-    if !is_biallelic_snp(variant) {
-        return None;
-    }
-    // The bounds are strict at both ends, so a site at exactly either one is excluded.
-    let frequency = allele_frequency(variant)?;
-    if !(minimum < frequency && frequency < maximum) {
-        return None;
-    }
-    PileupSummary::from_base_counts(
-        &variant.contig,
-        variant.start as i32,
-        frequency,
-        variant.alleles[0].base_string().as_bytes()[0],
-        variant.alleles[1].base_string().as_bytes()[0],
-        base_counts,
-    )
 }
 
 /// `doWork`: the table, or the refusal.
@@ -189,10 +152,14 @@ pub struct Summaries {
     rows: Vec<PileupSummary>,
     saw_with: bool,
     saw_without: bool,
+    /// The first `AF` that is not one number, which ends GATK's run at its locus.
+    refused: Option<AttributeError>,
 }
 
 impl Summaries {
-    /// `apply` at a locus whose first overlapping record is `variant`.
+    /// `apply` at a locus whose first overlapping record is `variant`: its row, where the site is
+    /// summarised. `base_counts` is `ReadPileup.getBaseCounts()` over the reads that survived the
+    /// filters.
     pub fn add(
         &mut self,
         variant: &VariantContext,
@@ -200,16 +167,33 @@ impl Summaries {
         minimum: f64,
         maximum: f64,
     ) {
+        if self.refused.is_some() || !is_biallelic_snp(variant) {
+            return;
+        }
         // The two flags are set by `alleleFrequencyInRange`, which is only reached for a biallelic
         // SNP: a triallelic record with no AF sets neither.
-        if is_biallelic_snp(variant) {
-            match allele_frequency(variant) {
-                Some(_) => self.saw_with = true,
-                None => self.saw_without = true,
+        let frequency = match allele_frequency(variant) {
+            Ok(Some(frequency)) => frequency,
+            Ok(None) => {
+                self.saw_without = true;
+                return;
             }
-        }
-        if let Some(summary) = summarise(variant, base_counts, minimum, maximum) {
-            self.rows.push(summary);
+            Err(error) => {
+                self.refused = Some(error);
+                return;
+            }
+        };
+        self.saw_with = true;
+        // The bounds are strict at both ends, so a site at exactly either one is excluded.
+        if minimum < frequency && frequency < maximum {
+            self.rows.extend(PileupSummary::from_base_counts(
+                &variant.contig,
+                variant.start as i32,
+                frequency,
+                variant.alleles[0].base_string().as_bytes()[0],
+                variant.alleles[1].base_string().as_bytes()[0],
+                base_counts,
+            ));
         }
     }
 
@@ -221,6 +205,9 @@ impl Summaries {
     ) -> Result<String, SummariesError> {
         if !header_declares_allele_frequency {
             return Err(SummariesError::HeaderWithoutAlleleFrequency);
+        }
+        if let Some(error) = self.refused {
+            return Err(SummariesError::NotANumber(error));
         }
         // The second check, after the traversal rather than before it.
         if self.saw_without && !self.saw_with {

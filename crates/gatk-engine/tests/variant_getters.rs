@@ -91,7 +91,7 @@ fn array_cases() -> Vec<(&'static str, Option<Value>)> {
 }
 
 fn rendered(
-    result: Result<Option<Vec<f64>>, gatk_engine::variant_getters::NonDoubleValue>,
+    result: Result<Option<Vec<f64>>, gatk_engine::variant_getters::NonNumericValue>,
 ) -> String {
     match result {
         Ok(None) => "null".to_string(),

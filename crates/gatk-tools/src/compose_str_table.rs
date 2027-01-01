@@ -190,12 +190,7 @@ fn split_on_whitespace(line: &str) -> Vec<&str> {
     fields
 }
 
-/// `Nucleotide.same`, which compares the decoded values and is false for anything undecodable.
-fn same(left: u8, right: u8) -> bool {
-    decode(left).is_some() && decode(left) == decode(right)
-}
-
-/// `decode` for every byte, zero where it is `None`: the scan asks once per base and period.
+/// `decode` for every byte, zero where it is `None`: the scan codes each base with it.
 const DECODED: [u8; 256] = {
     let mut table = [0u8; 256];
     let letters = b"ACGTUMRWSYKVHDBN";
@@ -219,12 +214,28 @@ fn decode(base: u8) -> Option<u8> {
     }
 }
 
-/// `Nucleotide.isStandard`.
+/// `Nucleotide.isStandard`, of a base or of its code.
 fn is_standard(base: u8) -> bool {
-    matches!(
-        decode(base),
-        Some(b'A') | Some(b'C') | Some(b'G') | Some(b'T')
-    )
+    const STANDARD: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            table[byte] = matches!(DECODED[byte], b'A' | b'C' | b'G' | b'T');
+            byte += 1;
+        }
+        table
+    };
+    STANDARD[base as usize]
+}
+
+/// A contig's bases coded so that `Nucleotide.same` of two of them is an equality of bytes: the
+/// decoded letters, and for a byte that decodes to none, which is the same as nothing, not even
+/// itself, one of 128 values that the bytes within a period of it do not share.
+fn coded(mut bases: Vec<u8>) -> Vec<u8> {
+    for (at, base) in bases.iter_mut().enumerate() {
+        *base = decode(*base).unwrap_or(0x80 | (at & 0x7f) as u8);
+    }
+    bases
 }
 
 /// `BestPeriodRepeat`.
@@ -246,70 +257,60 @@ impl Best {
             end,
         }
     }
-
-    fn update_if_better(&mut self, period: usize, start: i64, end: i64) {
-        let repeats = ((end - start + 1) / period as i64) as usize;
-        if repeats > self.repeats || (repeats == self.repeats && period < self.period) {
-            *self = Best {
-                period,
-                repeats,
-                start,
-                end,
-            };
-        }
-    }
 }
 
-/// `findBestPeriodRepeatCombination`, over a one-based position.
-pub fn find_best(bases: &[u8], pos: i64, max_period: usize) -> Option<Best> {
-    let length = bases.len() as i64;
-    let at = |index: i64| bases[(index - 1) as usize];
-    // copyBytesAt gives back how many bases it could copy, which is short near the end.
-    let max_period_at_pos = std::cmp::min(max_period as i64, length - pos + 1) as usize;
-    let first = at(pos);
-    if !is_standard(first) {
+/// How many bases before `at`, and from it on, are the same as the one `period` further.
+///
+/// Eight bases at once each way, which is as far as nearly every run goes.
+fn runs(codes: &[u8], at: usize, period: usize) -> (usize, usize) {
+    let (mut before, mut after) = (0, 0);
+    if at >= 8 && at + period + 8 <= codes.len() {
+        let word = |from: usize| {
+            let bytes = codes[from..from + 8].try_into().expect("eight bytes");
+            u64::from_le_bytes(bytes)
+        };
+        before = (word(at - 8) ^ word(at - 8 + period)).leading_zeros() as usize / 8;
+        after = (word(at) ^ word(at + period)).trailing_zeros() as usize / 8;
+        if before < 8 && after < 8 {
+            return (before, after);
+        }
+    }
+    while before < at && codes[at - before - 1] == codes[at - before - 1 + period] {
+        before += 1;
+    }
+    while at + after + period < codes.len() && codes[at + after] == codes[at + after + period] {
+        after += 1;
+    }
+    (before, after)
+}
+
+/// `findBestPeriodRepeatCombination`, over a one-based position of a contig's [`coded`] bases.
+///
+/// The reference walks the unit cyclically away from the position on both sides, for as long as it
+/// goes on; as far as it does, each base is the one a period away.
+fn find_best(codes: &[u8], pos: i64, max_period: usize) -> Option<Best> {
+    let at = (pos - 1) as usize;
+    if !is_standard(codes[at]) {
         return None;
     }
-    let mut beg = pos - 1;
-    while beg >= 1 && same(at(beg), first) {
-        beg -= 1;
-    }
-    beg += 1;
-    let mut end = pos + 1;
-    while end <= length && same(at(end), first) {
-        end += 1;
-    }
-    end -= 1;
-    let mut best = Best::new(1, beg, end);
-
-    for period in 2..=max_period_at_pos {
-        let unit = &bases[(pos - 1) as usize..(pos - 1) as usize + period];
+    let mut best = Best {
+        period: 0,
+        repeats: 0,
+        start: pos,
+        end: pos,
+    };
+    // copyBytesAt gives back how many bases it could copy, which is short near the end.
+    for period in 1..=max_period.min(codes.len() - at) {
         // The search stops at the first period whose unit reaches a base that is not ACGT.
-        if !is_standard(unit[period - 1]) {
+        if !is_standard(codes[at + period - 1]) {
             break;
         }
-        let mut beg = pos - 1;
-        let mut cmp = period - 1;
-        while beg >= 1 && same(at(beg), unit[cmp]) {
-            beg -= 1;
-            if cmp == 0 {
-                cmp = period - 1;
-            } else {
-                cmp -= 1;
-            }
+        let (before, after) = runs(codes, at, period);
+        // One repeat more than the best has: of two periods with as many, the shorter is kept.
+        if before + after >= period * best.repeats {
+            let (start, end) = (pos - before as i64, pos + (period - 1 + after) as i64);
+            best = Best::new(period, start, end);
         }
-        beg += 1;
-        let mut cmp = 0usize;
-        let mut end = pos + period as i64;
-        while end <= length && same(at(end), unit[cmp]) {
-            end += 1;
-            cmp += 1;
-            if cmp == period {
-                cmp = 0;
-            }
-        }
-        end -= 1;
-        best.update_if_better(period, beg, end);
     }
     Some(best)
 }
@@ -395,8 +396,8 @@ impl ScanRefusal {
 /// nothing there, so the unit buffer still holds the last base copied in this interval (zero, not
 /// a base, in a fresh one): a standard base runs upstream from the end as a period-one site that
 /// ends at `pos`, and a position further out reads past the end, which `byteAt` refuses.
-fn find_best_past_the_end(bases: &[u8], pos: i64, stale: u8) -> Result<Option<Best>, ScanRefusal> {
-    let length = bases.len() as i64;
+fn find_best_past_the_end(codes: &[u8], pos: i64, stale: u8) -> Result<Option<Best>, ScanRefusal> {
+    let length = codes.len() as i64;
     if !is_standard(stale) {
         return Ok(None);
     }
@@ -404,7 +405,7 @@ fn find_best_past_the_end(bases: &[u8], pos: i64, stale: u8) -> Result<Option<Be
         return Err(ScanRefusal::InvalidLocation);
     }
     let mut beg = pos - 1;
-    while beg >= 1 && same(bases[(beg - 1) as usize], stale) {
+    while beg >= 1 && codes[(beg - 1) as usize] == stale {
         beg -= 1;
     }
     Ok(Some(Best::new(1, beg + 1, pos)))
@@ -418,7 +419,7 @@ fn find_best_past_the_end(bases: &[u8], pos: i64, stale: u8) -> Result<Option<Be
 /// `dictionary_length` is the master dictionary's, which an emitted site may not end past.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_contig(
-    bases: &[u8],
+    bases: Vec<u8>,
     dictionary_length: i64,
     contig_index: usize,
     intervals: &[(i64, i64)],
@@ -431,7 +432,10 @@ pub fn scan_contig(
         max_period,
         max_repeat,
     } = settings;
-    let length = bases.len() as i64;
+    let codes = coded(bases);
+    let length = codes.len() as i64;
+    // The sites decimation removes, by period and repeats, but for the few with 64 and more.
+    let mut removed = vec![[0i64; 64]; max_period + 1];
     for (start, stop) in intervals {
         let mut pos = *start;
         // `traverseInterval`'s unit buffer, new per interval: its first byte is all a position
@@ -439,20 +443,23 @@ pub fn scan_contig(
         let mut stale = 0u8;
         while pos <= *stop {
             let found = if pos <= length {
-                stale = bases[(pos - 1) as usize];
-                find_best(bases, pos, max_period)
+                stale = codes[(pos - 1) as usize];
+                find_best(&codes, pos, max_period)
             } else {
-                find_best_past_the_end(bases, pos, stale)?
+                find_best_past_the_end(&codes, pos, stale)?
             };
             if let Some(best) = found {
                 pos = best.end;
                 let effective = std::cmp::min(max_repeat, best.repeats);
                 let mask = i64::from(masks.next(contig_index, best.period, effective));
                 if table.decimate(mask, best.period, best.repeats) {
-                    *into
-                        .decimated
-                        .entry((best.period, best.repeats))
-                        .or_default() += 1;
+                    match removed[best.period].get_mut(best.repeats) {
+                        Some(count) => *count += 1,
+                        None => {
+                            let key = (best.period, best.repeats);
+                            *into.decimated.entry(key).or_default() += 1;
+                        }
+                    }
                 } else {
                     // `DragstrLocus.make` casts the length to a short, and the end is read back
                     // from that cast.
@@ -474,6 +481,11 @@ pub fn scan_contig(
                 }
             }
             pos += 1;
+        }
+    }
+    for (period, counts) in removed.iter().enumerate() {
+        for (repeats, count) in counts.iter().enumerate().filter(|(_, count)| **count > 0) {
+            *into.decimated.entry((period, repeats)).or_default() += count;
         }
     }
     Ok(())
@@ -500,7 +512,7 @@ pub fn scan<E>(
             let bases = bases_of(index)?;
             let whole = [(1, lengths[index])];
             scan_contig(
-                &bases,
+                bases,
                 lengths[index],
                 index,
                 &whole,
@@ -524,7 +536,7 @@ pub fn scan<E>(
         }
         let bases = bases_of(index)?;
         scan_contig(
-            &bases,
+            bases,
             lengths[index],
             index,
             &chosen,
@@ -694,7 +706,7 @@ mod tests {
         let mut masks = Masks::new(1, 8, 20);
         let mut scan = Scan::default();
         scan_contig(
-            bases,
+            bases.to_vec(),
             interval.1,
             0,
             &[interval],
@@ -740,7 +752,7 @@ mod tests {
         };
         let run = |dictionary_length: i64| {
             scan_contig(
-                b"ACGTTTTT",
+                b"ACGTTTTT".to_vec(),
                 dictionary_length,
                 0,
                 &[(1, dictionary_length)],
@@ -759,7 +771,7 @@ mod tests {
     fn a_site_longer_than_a_short_is_refused() {
         let bases = vec![b'A'; 40000];
         let refused = scan_contig(
-            &bases,
+            bases,
             40000,
             0,
             &[(1, 40000)],
@@ -772,6 +784,57 @@ mod tests {
             &mut Scan::default(),
         );
         assert_eq!(refused, Err(ScanRefusal::NonPositiveLength));
+    }
+    /// The runs of matches find what walking the unit away from the position does, on sequences
+    /// made of short repeats, with bases that are not ACGT and both cases, from every position.
+    #[test]
+    fn the_runs_are_the_walk_of_the_unit() {
+        let same = |a: u8, b: u8| decode(a).is_some() && decode(a) == decode(b);
+        let walked = |bases: &[u8], at: usize| {
+            let mut best: Option<(usize, usize, usize, usize)> = None;
+            for period in 1..=8.min(bases.len() - at) {
+                let unit = &bases[at..at + period];
+                if !is_standard(unit[period - 1]) {
+                    break;
+                }
+                let before = (0..at)
+                    .take_while(|i| same(bases[at - 1 - i], unit[period - 1 - i % period]))
+                    .count();
+                let after = (0..bases.len() - at - period)
+                    .take_while(|i| same(bases[at + period + i], unit[i % period]))
+                    .count();
+                let repeats = (before + period + after) / period;
+                if best.is_none_or(|(_, most, ..)| repeats > most) {
+                    best = Some((period, repeats, at + 1 - before, at + period + after));
+                }
+            }
+            best
+        };
+        let mut state = 1u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % below
+        };
+        let mut found = 0;
+        for _ in 0..200 {
+            let mut bases = Vec::new();
+            while bases.len() < 120 {
+                let unit: Vec<u8> = (0..1 + random(9))
+                    .map(|_| b"ACGTacgtACGTACGTNR.-"[random(20) as usize])
+                    .collect();
+                for _ in 0..1 + random(5) {
+                    bases.extend(&unit);
+                }
+            }
+            let codes = coded(bases.clone());
+            for at in 0..bases.len() {
+                let best = find_best(&codes, at as i64 + 1, 8);
+                let best = best.map(|b| (b.period, b.repeats, b.start as usize, b.end as usize));
+                assert_eq!(best, walked(&bases, at), "{at}");
+                found += usize::from(best.is_some_and(|(period, ..)| period > 1));
+            }
+        }
+        assert!(found > 5000, "{found}");
     }
     /// The table is the scan of the sixteen letters it replaced, byte for byte.
     #[test]

@@ -305,6 +305,15 @@ fn both_tags_are_the_reference_tags() {
         let mate = add_oa::mate_contig_value(&record, &header).expect("this read is paired");
         assert_eq!(mate, row[3], "XM of {}", record.read_name);
         let _ = add_oa::add_tags(&mut record, &header);
+        // `mateIsUnmapped` is true of a mate without a contig, whatever its flag says.
+        record.flags &= !0x8;
+        record.mate_reference_index = -1;
+        let mate = add_oa::mate_contig_value(&record, &header).expect("this read is paired");
+        assert_eq!(
+            mate, "*",
+            "XM of {} without a mate contig",
+            record.read_name
+        );
         compared += 1;
     }
     assert_eq!(compared, rows.len(), "every tag row compared");

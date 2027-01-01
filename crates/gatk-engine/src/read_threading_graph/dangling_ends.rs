@@ -104,7 +104,11 @@ impl ReadThreadingGraph {
         aligner: &dyn SmithWatermanAligner,
         parameters: &SwParameters,
     ) -> Result<(), GraphError> {
-        self.validate_recovery(prune_factor, min_dangling_branch_length)?;
+        self.validate_recovery(
+            "recoverDanglingTails",
+            prune_factor,
+            min_dangling_branch_length,
+        )?;
         // Only edges are added, so the vertex set iterated is the one the loop started with.
         for vertex in 0..self.vertices.len() {
             if self.vertex_alive[vertex]
@@ -133,7 +137,11 @@ impl ReadThreadingGraph {
         aligner: &dyn SmithWatermanAligner,
         parameters: &SwParameters,
     ) -> Result<(), GraphError> {
-        self.validate_recovery(prune_factor, min_dangling_branch_length)?;
+        self.validate_recovery(
+            "recoverDanglingHeads",
+            prune_factor,
+            min_dangling_branch_length,
+        )?;
         let heads: Vec<usize> = self
             .vertex_ids()
             .filter(|&v| self.in_degree(v) == 0 && !self.is_ref_source(v))
@@ -151,21 +159,26 @@ impl ReadThreadingGraph {
         Ok(())
     }
 
-    fn validate_recovery(&self, prune_factor: i32, min_branch: i32) -> Result<(), GraphError> {
+    fn validate_recovery(
+        &self,
+        method: &str,
+        prune_factor: i32,
+        min_branch: i32,
+    ) -> Result<(), GraphError> {
         if prune_factor < 0 {
-            return Err(GraphError::IllegalArgument(
-                "pruneFactor must be non-negative",
-            ));
+            return Err(GraphError::IllegalArgument(format!(
+                "pruneFactor must be non-negative but was {prune_factor}"
+            )));
         }
         if min_branch < 0 {
-            return Err(GraphError::IllegalArgument(
-                "minDanglingBranchLength must be non-negative",
-            ));
+            return Err(GraphError::IllegalArgument(format!(
+                "minDanglingBranchLength must be non-negative but was {min_branch}"
+            )));
         }
         if !self.already_built {
-            return Err(GraphError::IllegalState(
-                "recovering dangling ends requires the graph be already built",
-            ));
+            return Err(GraphError::IllegalState(format!(
+                "{method} requires the graph be already built"
+            )));
         }
         Ok(())
     }
@@ -181,8 +194,8 @@ impl ReadThreadingGraph {
         parameters: &SwParameters,
     ) -> Result<i32, GraphError> {
         if self.out_degree(vertex) != 0 {
-            return Err(GraphError::IllegalState(
-                "dangling tail with out-degree > 0",
+            return Err(GraphError::Unmet(
+                "a dangling tail to recover has an edge out of it",
             ));
         }
         let merge = self.generate_cigar_against_downwards_reference_path(
@@ -212,7 +225,9 @@ impl ReadThreadingGraph {
         parameters: &SwParameters,
     ) -> Result<i32, GraphError> {
         if self.in_degree(vertex) != 0 {
-            return Err(GraphError::IllegalState("dangling head with in-degree > 0"));
+            return Err(GraphError::Unmet(
+                "a dangling head to recover has an edge into it",
+            ));
         }
         let merge = self.generate_cigar_against_upwards_reference_path(
             vertex,
@@ -240,7 +255,7 @@ impl ReadThreadingGraph {
         let last = elements[elements.len() - 1];
         if last.op != Op::M {
             return Err(GraphError::IllegalArgument(
-                "The last Cigar element must be an M",
+                "The last Cigar element must be an M".to_string(),
             ));
         }
         let last_ref_index = merge.cigar.reference_length() as i32 - 1;
@@ -283,7 +298,7 @@ impl ReadThreadingGraph {
         let first = merge.cigar.elements[0];
         if first.op != Op::M {
             return Err(GraphError::IllegalArgument(
-                "The first Cigar element must be an M",
+                "The first Cigar element must be an M".to_string(),
             ));
         }
         let index = self.best_prefix_match_legacy(
@@ -315,7 +330,7 @@ impl ReadThreadingGraph {
         let elements = merge.cigar.elements.clone();
         if elements[0].op != Op::M {
             return Err(GraphError::IllegalArgument(
-                "The first Cigar element must be an M",
+                "The first Cigar element must be an M".to_string(),
             ));
         }
         let (ref_index, read_index) = self.best_prefix_match(
@@ -639,7 +654,8 @@ impl ReadThreadingGraph {
             [edge] => Ok(*edge),
             [] => Err(GraphError::NoSuchElement),
             _ => Err(GraphError::IllegalArgument(
-                "Cannot get a single incoming edge for a vertex with multiple incoming edges",
+                "Cannot get a single incoming edge for a vertex with multiple incoming edges"
+                    .to_string(),
             )),
         }
     }

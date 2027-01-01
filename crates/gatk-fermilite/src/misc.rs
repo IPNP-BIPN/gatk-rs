@@ -1,10 +1,10 @@
 //! `misc.c`: `fml_assemble` and the stages it strings together.
 
 use crate::bfc::fml_correct_core;
+use crate::bwt::bwt;
 use crate::khash::Hash64;
 use crate::mag::{edge_is_del, mag_g_clean, mag_g_merge, Mag};
 use crate::rld::Rld;
-use crate::rope::{rle_dec1, rle_nptr, Mrope};
 use crate::unitig::fml_fmi2mag_core;
 use crate::{cvttsd2si, seq_nt6_signed, seq_revcomp6, seq_reverse, Bseq, Contig, FmlOpt, FmlOvlp};
 
@@ -49,7 +49,6 @@ fn is_rev_same(s: &[u8]) -> bool {
 
 /// `fml_fmi_gen`, single-threaded.
 fn fml_fmi_gen(seqs: Vec<Bseq>) -> Rld {
-    let mut mr = Mrope::new();
     let mut str_: Vec<u8> = Vec::new();
     for mut s in seqs {
         if s.l_seq == 0 {
@@ -71,20 +70,7 @@ fn fml_fmi_gen(seqs: Vec<Bseq>) -> Rld {
         str_.extend_from_slice(&s.seq);
         str_.push(0);
     }
-    mr.insert_multi(&str_);
-    drop(str_);
-
-    let (mut e, mut di) = Rld::new();
-    mr.for_each_block(|block| {
-        let mut q = 2;
-        let end = 2 + rle_nptr(block);
-        while q < end {
-            let (c, l) = rle_dec1(block, &mut q);
-            e.enc(&mut di, l, c as u8);
-        }
-    });
-    e.enc_finish(&mut di);
-    e
+    Rld::new(&bwt(&str_))
 }
 
 /// `fml_mag_clean`; `mag_g_trim_open` returns at once with `trim_len` 0.

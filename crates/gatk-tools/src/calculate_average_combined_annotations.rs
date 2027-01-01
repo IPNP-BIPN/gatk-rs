@@ -22,10 +22,19 @@
 //! # The header gains a line per REQUESTED annotation
 //!
 //! Whether any record carries it or not, and whether the input declared it or not. A run asking
-//! for an annotation the file never mentions still declares `AVERAGE_` for it.
+//! for an annotation the file never mentions still declares `AVERAGE_` for it. A line the input has
+//! under that ID already stays, whatever it says.
+//!
+//! # What is no number stops the run
+//!
+//! A count or an annotation that `Double.parseDouble` refuses, a list where one value was wanted and
+//! a `RAW_GT_COUNT` of fewer than three counts each end it with Java's own exception.
 
+use crate::variant_recalibrator_model::java_parse_double;
+use htsjdk_vcf::attributes::parse_vcf_double;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Value, VariantContext};
+use std::collections::BTreeMap;
 
 /// `GATKVCFConstants.RAW_GENOTYPE_COUNT_KEY`.
 pub const RAW_GENOTYPE_COUNT_KEY: &str = "RAW_GT_COUNT";
@@ -35,14 +44,19 @@ pub const RAW_GENOTYPE_COUNT_KEY: &str = "RAW_GT_COUNT";
 pub enum AverageError {
     /// A record with no `RAW_GT_COUNT`, which names the site.
     MissingCounts { contig: String, start: i64 },
+    /// What Java throws, by its class and its message.
+    Java(&'static str, String),
     /// No annotation given at all. The parser refuses first, so this is unreachable from a
     /// command line and kept because it is the tool's own.
     NoAnnotations,
 }
 
 impl AverageError {
-    pub fn java_class(&self) -> &str {
-        "org.broadinstitute.hellbender.exceptions.UserException"
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            AverageError::Java(class, _) => class,
+            _ => "org.broadinstitute.hellbender.exceptions.UserException",
+        }
     }
 
     pub fn message(&self) -> String {
@@ -50,6 +64,7 @@ impl AverageError {
             AverageError::MissingCounts { contig, start } => {
                 format!("Need annotation {RAW_GENOTYPE_COUNT_KEY} at site {contig}:{start}")
             }
+            AverageError::Java(_, message) => message.clone(),
             AverageError::NoAnnotations => {
                 "--summed-annotation-to-divide must be provided.".to_string()
             }
@@ -82,7 +97,9 @@ pub fn header_with_averages(
     }
     let mut out = header.clone();
     for annotation in annotations {
-        out.lines.push(average_header_line(annotation));
+        if !out.has_info_line(&format!("AVERAGE_{annotation}")) {
+            out.lines.push(average_header_line(annotation));
+        }
     }
     Ok(out)
 }
@@ -110,49 +127,70 @@ fn render(value: &Value) -> String {
     }
 }
 
-/// `getAttributeAsDouble(annot, 0)`.
-fn attribute_as_double(record: &VariantContext, key: &str) -> Option<f64> {
-    record
-        .attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| match value {
-            Value::Double(number) => Some(*number),
-            Value::Int(number) => Some(*number as f64),
-            Value::Str(text) => text.parse().ok(),
-            _ => None,
-        })
+/// `Double.parseDouble`.
+fn parse_double(text: &str) -> Result<f64, AverageError> {
+    java_parse_double(text).ok_or_else(|| {
+        let message = match text.trim() {
+            "" => "empty String".to_string(),
+            text => format!("For input string: \"{text}\""),
+        };
+        AverageError::Java("java.lang.NumberFormatException", message)
+    })
+}
+
+/// `getAttributeAsDouble(annot, 0)` of an attribute that is there: `VCFUtils.parseVcfDouble` takes
+/// the format's own spellings of no number and of infinity too.
+fn as_double(value: &Value) -> Result<f64, AverageError> {
+    let cast = |class: &str, module: &str| {
+        let message = format!(
+            "class {class} cannot be cast to class java.lang.String ({class} and java.lang.String \
+             are in module {module} of loader 'bootstrap')"
+        );
+        Err(AverageError::Java("java.lang.ClassCastException", message))
+    };
+    match value {
+        Value::Double(number) => Ok(*number),
+        Value::Int(number) => Ok(*number as f64),
+        Value::Bool(_) => cast("java.lang.Boolean", "java.base"),
+        Value::List(_) => cast("java.util.ArrayList", "java.base"),
+        value => {
+            let text = render(value);
+            parse_vcf_double(&text).or_else(|_| parse_double(&text))
+        }
+    }
 }
 
 /// `apply` for one record: the record the writer is handed.
 pub fn apply(
-    record: &VariantContext,
+    record: VariantContext,
     annotations: &[String],
 ) -> Result<VariantContext, AverageError> {
-    let counts = counts(record).ok_or_else(|| AverageError::MissingCounts {
+    let counts = counts(&record).ok_or_else(|| AverageError::MissingCounts {
         contig: record.contig.clone(),
         start: record.start,
     })?;
-    let divisor: f64 = counts
-        .get(1)
-        .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(0.0)
-        + counts
-            .get(2)
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(0.0);
-    if divisor <= 0.0 {
-        // `if (counter > 0)`, and the else branch adds the variant as it stands.
-        return Ok(record.clone());
-    }
-    let mut out = record.clone();
-    for annotation in annotations {
-        if let Some(value) = attribute_as_double(record, annotation) {
-            out.attributes.push((
-                format!("AVERAGE_{annotation}"),
-                Value::Double(value / divisor),
-            ));
+    // `getAttributeAsStringList(key, "")` has the default for a missing count.
+    let count = |index: usize| match counts.get(index).map(String::as_str) {
+        Some(".") => parse_double(""),
+        Some(text) => parse_double(text),
+        None => Err(AverageError::Java(
+            "java.lang.IndexOutOfBoundsException",
+            format!("Index {index} out of bounds for length {}", counts.len()),
+        )),
+    };
+    let divisor = count(1)? + count(2)?;
+    let mut averages = BTreeMap::new();
+    if divisor > 0.0 {
+        for (name, value) in &record.attributes {
+            if annotations.contains(name) {
+                let average = Value::Double(as_double(value)? / divisor);
+                averages.insert(format!("AVERAGE_{name}"), average);
+            }
         }
     }
+    let mut out = record;
+    out.attributes
+        .retain(|(name, _)| !averages.contains_key(name));
+    out.attributes.extend(averages);
     Ok(out)
 }

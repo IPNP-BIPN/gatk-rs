@@ -110,7 +110,7 @@ public class DumpTabixIndexDump {
         final Path compressed = dir.resolve(file.getFileName() + ".gz");
         try (final var in = Files.newInputStream(file);
              final var out = new htsjdk.samtools.util.BlockCompressedOutputStream(
-                     compressed.toFile())) {
+                     compressed.toString())) {
             in.transferTo(out);
         }
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()

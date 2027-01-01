@@ -216,25 +216,14 @@ pub fn is_n(base: u8) -> bool {
 
 /// `filterBinsContainingOnlyNs`: a bin survives on one base that is not an N.
 ///
-/// `bases` is the whole contig, one-based positions indexing from 1, which is what a reference
-/// query hands back a slice of.
+/// `bases` reads a bin of the reference. The bins move forward along each contig, so a source that
+/// reads ahead reads each contig once.
 pub fn filter_bins_containing_only_ns(
     bins: &[Interval],
-    bases: impl Fn(&str) -> Vec<u8>,
+    mut bases: impl FnMut(&Interval) -> Vec<u8>,
 ) -> Vec<Interval> {
-    // Fetched once per run of bins on one contig, not once per bin: a chr20 run copied the whole
-    // contig 64,444 times and timed out at 1800 s where GATK takes 2 s (#1453).
-    let mut current: Option<(&str, Vec<u8>)> = None;
     bins.iter()
-        .filter(|bin| {
-            if current.as_ref().map(|(name, _)| *name) != Some(bin.contig.as_str()) {
-                current = Some((bin.contig.as_str(), bases(&bin.contig)));
-            }
-            let contig = &current.as_ref().expect("just fetched").1;
-            let from = (bin.start - 1) as usize;
-            let to = (bin.end as usize).min(contig.len());
-            !contig[from..to].iter().all(|base| is_n(*base))
-        })
+        .filter(|bin| !bases(bin).into_iter().all(is_n))
         .cloned()
         .collect()
 }
@@ -247,7 +236,7 @@ pub fn preprocess(
     sequences: &[Sequence],
     bin_length: i32,
     padding: i32,
-    bases: impl Fn(&str) -> Vec<u8>,
+    bases: impl FnMut(&Interval) -> Vec<u8>,
 ) -> Result<String, PreprocessError> {
     if bin_length < 0 {
         return Err(PreprocessError::BinLengthOutOfRange(bin_length));
@@ -282,23 +271,20 @@ mod tests {
     }
 
     #[test]
-    fn each_run_of_one_contig_is_fetched_once_and_the_n_filter_holds() {
-        let fetches = std::cell::Cell::new(0);
+    fn each_bin_is_read_once_and_the_n_filter_holds() {
+        let mut fetches = 0;
         let bins = [
             bin("a", 1, 2),
             bin("a", 3, 4),
             bin("b", 1, 2),
             bin("a", 1, 2),
         ];
-        let kept = filter_bins_containing_only_ns(&bins, |contig| {
-            fetches.set(fetches.get() + 1);
-            if contig == "a" {
-                b"NNAc".to_vec()
-            } else {
-                b"nN".to_vec()
-            }
+        let kept = filter_bins_containing_only_ns(&bins, |bin| {
+            fetches += 1;
+            let contig: &[u8] = if bin.contig == "a" { b"NNAc" } else { b"nN" };
+            contig[bin.start as usize - 1..bin.end as usize].to_vec()
         });
-        assert_eq!(fetches.get(), 3);
+        assert_eq!(fetches, bins.len());
         assert_eq!(kept, vec![bin("a", 3, 4)]);
     }
 }

@@ -279,3 +279,57 @@ fn the_report_never_changes_the_record() {
         assert_eq!(alignment, expected, "alignment/{label}");
     }
 }
+
+/// `ReferenceContext.getBases` ends its window with the contig, and only the bases before the
+/// record are read. A symbolic allele is no indel, whatever the length of its text.
+#[test]
+fn a_record_is_aligned_by_the_bases_before_it() {
+    let record = |start: i32, stop: i32, alleles: [&str; 2], end: &[&str]| Variant {
+        contig: "c".to_string(),
+        start,
+        stop,
+        alleles: vec![
+            Allele::new(alleles[0].as_bytes(), true),
+            Allele::new(alleles[1].as_bytes(), false),
+        ],
+        attributes: (end.iter())
+            .map(|end| ("END".to_string(), end.to_string()))
+            .collect(),
+        ..Variant::default()
+    };
+    let align = |record: &Variant| {
+        left_align_and_trim(record, b"TTGAAAAC", 1000, true)
+            .map_err(|error| (error.class(), error.message()))
+    };
+    for whole in [
+        record(3, 900, ["G", "<DEL>"], &["900"]),
+        record(3, 4, ["GA", "G]c:7]"], &[]),
+        record(7, 900, ["AC", "A"], &["900"]),
+    ] {
+        assert_eq!(align(&whole).as_ref(), Ok(&whole));
+    }
+    assert_eq!(
+        align(&record(6, 7, ["AA", "A"], &[])),
+        Ok(record(3, 4, ["GA", "G"], &[]))
+    );
+    for (refused, class, message) in [
+        (
+            record(6, 7, ["AA", "A"], &["7"]),
+            "htsjdk.tribble.TribbleException",
+            "Badly formed variant context at location c:3; getEnd() was 4 but this VariantContext \
+             contains an END key with value 7",
+        ),
+        (
+            record(12, 13, ["AT", "A"], &[]),
+            "java.lang.ArrayIndexOutOfBoundsException",
+            "arraycopy: last source index 10 out of bounds for byte[7]",
+        ),
+        (
+            record(30, 31, ["AT", "A"], &[]),
+            "java.lang.IllegalArgumentException",
+            "Invalid interval. Contig:c start:20 end:8",
+        ),
+    ] {
+        assert_eq!(align(&refused), Err((class, message.to_string())));
+    }
+}

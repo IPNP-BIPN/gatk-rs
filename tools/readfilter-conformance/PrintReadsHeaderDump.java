@@ -125,7 +125,7 @@ public class PrintReadsHeaderDump {
     static void fixture(final Path dir, final Path bam, final String label) throws Exception {
         System.out.printf("fixture\t%s\t%s%n", label, base64(bam));
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(bam.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(bam)) {
             System.out.printf("inputheader\t%s\t%s%n", label,
                     ReferenceQueryDump.escape(reader.getFileHeader().getSAMString()));
         }
@@ -183,7 +183,7 @@ public class PrintReadsHeaderDump {
         System.out.printf("builtvn\t%s\t%s%n", file.getName(), header.getAttribute("VN"));
 
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().makeBAMWriter(header, true, file.toPath())) {
             if (reads) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName("r0");

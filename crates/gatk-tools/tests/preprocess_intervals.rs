@@ -65,7 +65,7 @@ fn sequences() -> Vec<Sequence> {
 ///
 /// chr1 is upper-case `ACGT` to 60, lower-case to 120, sixty Ns to 180 and upper-case again to
 /// 240; chr2 is all N but for an `AC` at 150 and 151, its second line in lower case.
-fn bases(contig: &str) -> Vec<u8> {
+fn contig_bases(contig: &str) -> Vec<u8> {
     let mut sequence = Vec::with_capacity(CONTIG_LENGTH as usize);
     for position in 1..=CONTIG_LENGTH {
         let base = match (contig, position) {
@@ -82,6 +82,10 @@ fn bases(contig: &str) -> Vec<u8> {
         sequence.push(base);
     }
     sequence
+}
+
+fn bases(bin: &Interval) -> Vec<u8> {
+    contig_bases(&bin.contig)[bin.start as usize - 1..bin.end as usize].to_vec()
 }
 
 fn interval(contig: &str, start: i32, end: i32) -> Interval {

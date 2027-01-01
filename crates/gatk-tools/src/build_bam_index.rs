@@ -32,10 +32,10 @@ use std::io::Read;
 
 use gatk_engine::bgzf::decompress_all;
 use gatk_engine::lean_record::{Fields, Lean};
-use gatk_engine::reads::{ask_for_cigar, decoded, ReadsError};
-use htsjdk_bam::build_index::BuildIndexError;
+use gatk_engine::read_validation::{decode_header, report, Validation};
+use gatk_engine::reads::{ask_for_cigar, decoded, ends_early, ReadsError, SAM_FORMAT};
 use htsjdk_bam::index::{BamIndexer, Chunk};
-use htsjdk_bam::reader::{BamStreamError, BamStreamReader};
+use htsjdk_bam::reader::BamStreamReader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::text_parse::ValidationStringency;
 
@@ -105,17 +105,24 @@ impl Indexer {
             .ok()
     }
 
+    /// What `processAlignment` says of a read it has just refused, with the cause where that is a
+    /// read of another reference than the one it has come to.
+    pub fn refusal(&self, record: &BamRecord, names: &[String]) -> String {
+        let read = htsjdk_bam::text::sam_string(record, names);
+        let mut refusal = format!("Exception creating BAM index for record {read}");
+        if record.reference_index < self.reference {
+            refusal += &format!(
+                "\nCaused by: htsjdk.samtools.SAMException: Unexpected reference {} when \
+                 constructing index for {} for record {read}",
+                record.reference_index, self.reference
+            );
+        }
+        refusal
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.indexer.finish()
     }
-}
-
-/// What `BAMIndexer.processAlignment` says of a read it refuses.
-pub fn not_indexed(record: &BamRecord, names: &[String]) -> String {
-    format!(
-        "Exception creating BAM index for record {}",
-        htsjdk_bam::text::sam_string(record, names)
-    )
 }
 
 /// `FileExtensions.BAI_INDEX`.
@@ -142,9 +149,13 @@ pub fn is_bam(file: &[u8]) -> bool {
 
 /// `doWork()`: the index of one file, its reads indexed as they are read, or the refusal it earns.
 ///
-/// Unless `stringency` is SILENT every read is validated, its tags with it. shortcut: a damaged tag is
-/// all that is looked for, until `SAMRecord.isValid` is ported for the reads of a BAM.
-pub fn build(file: impl Read, stringency: ValidationStringency) -> Result<Vec<u8>, IndexError> {
+/// Unless `stringency` is SILENT the header is validated, and every read, its tags with it. `name`
+/// is what a refusal of the header calls the file.
+pub fn build(
+    file: impl Read,
+    name: &str,
+    stringency: ValidationStringency,
+) -> Result<Vec<u8>, IndexError> {
     // `bam.type()` is decided by what the reader could open, so a file that is not bgzf at all is
     // not a BAM either: a sam file fails to decompress and earns the same refusal as one that
     // decompresses without the magic.
@@ -154,37 +165,52 @@ pub fn build(file: impl Read, stringency: ValidationStringency) -> Result<Vec<u8
         return Err(IndexError::NotBam);
     }
     let header = BamStreamReader::new(Read::chain(&magic[..], &mut reader))
-        .map_err(|error| match error {
-            BamStreamError::Read(error) => IndexError::Unreadable(format!("{error:?}")),
-            BamStreamError::Io(error) => IndexError::Unreadable(format!("{error:?}")),
-        })?
+        .map_err(|_| IndexError::Unreadable("the header of the BAM does not read".to_string()))?
         .header;
+    let text = decode_header(&header.raw_text)
+        .and_then(|(text, errors)| report(&errors, Some(name), stringency).map(|()| text))
+        .map_err(refused)?;
     // `getSortOrder()` reads `SO` and defaults to `unsorted` when the header has none.
-    if header.text.attributes.get("SO") != Some("coordinate") {
+    if text.attributes.get("SO") != Some("coordinate") {
         return Err(IndexError::NotCoordinateSorted);
     }
-    let tags: &[[u8; 2]] = match stringency {
-        ValidationStringency::Silent => &[],
-        // To look for one is to go through them all.
-        _ => const { &[*b"RG"] },
-    };
-    index_reads(&mut reader, header.binary_sequences, tags)
+    let validation = Validation::new(&text, stringency, false);
+    index_reads(
+        &mut reader,
+        name,
+        header.binary_sequences,
+        validation.as_deref(),
+    )
+}
+
+fn refused(error: ReadsError) -> IndexError {
+    match error {
+        ReadsError::Thrown { class, message } => IndexError::Read(class, message),
+        error => IndexError::Unreadable(format!("{error}")),
+    }
 }
 
 /// `BAMIndexer` over the reads `reader` stands at the first of, as
 /// [`htsjdk_bam::build_index::build_bam_index`] feeds it from a whole file, refusals included.
 fn index_reads(
     reader: &mut htsjdk_bgzf::BgzfReader<impl Read>,
+    name: &str,
     sequences: Vec<(String, i32)>,
-    tags: &'static [[u8; 2]],
+    validation: Option<&Validation>,
 ) -> Result<Vec<u8>, IndexError> {
-    let unreadable = |error: BuildIndexError| IndexError::Unreadable(format!("{error:?}"));
-    let truncated = |_| unreadable(BuildIndexError::Truncated);
+    let unreadable = || IndexError::Unreadable("a read of the BAM is cut".to_string());
+    let truncated = |_| unreadable();
     let (names, lengths): (Vec<String>, Vec<i32>) = sequences.into_iter().unzip();
     let mut indexer = Indexer::new(lengths);
     let mut bytes = Vec::new();
-    // Of a read, the index takes where it lies.
-    let mut lean = Lean::new(Fields { bases: false, tags });
+    // Of a read, the index takes where it lies, and its validation the read group.
+    let mut lean = Lean::new(Fields {
+        bases: false,
+        tags: validation.map_or(&[], |_| const { &[*b"RG"] }),
+    });
+    let mut read = 0;
+    // What refuses a read, which the iterator hands out once it has read the next.
+    let mut refusal = None;
     loop {
         // The chunk spans the record's own bytes, its length word included.
         let start = reader.virtual_pos();
@@ -193,6 +219,13 @@ fn index_reads(
             0 => break,
             read => reader.read_exact(&mut bytes[read..]).map_err(truncated)?,
         }
+        // The block that was next is not the one read: it was empty.
+        // shortcut: so is a block of the length's four bytes alone, which no writer makes.
+        let block = |pointer| htsjdk_bgzf::vfp::block_address(pointer);
+        if block(reader.virtual_pos()) != block(start) && htsjdk_bgzf::vfp::block_offset(start) == 0
+        {
+            return Err(refused(ends_early(name)));
+        }
         let size = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         // A negative length is `decode`'s to refuse.
         bytes.resize(4 + size.max(0) as usize, 0);
@@ -200,9 +233,8 @@ fn index_reads(
         let end = reader.virtual_pos();
         let whole = || match decoded(&bytes) {
             Ok(Some(record)) => Ok(record),
-            Ok(None) => Err(unreadable(BuildIndexError::Truncated)),
-            Err(ReadsError::Thrown { class, message }) => Err(IndexError::Read(class, message)),
-            Err(error) => Err(IndexError::Unreadable(format!("{error:?}"))),
+            Ok(None) => Err(unreadable()),
+            Err(error) => Err(refused(error)),
         };
         let decoded;
         let record = match lean.decode(&bytes) {
@@ -221,6 +253,15 @@ fn index_reads(
                 ));
             }
         }
+        if let Some(validation) = validation {
+            read += 1;
+            validation
+                .check(record, read, true)
+                .map_err(|refusal| IndexError::Read(SAM_FORMAT, refusal))?;
+        }
+        if refusal.is_some() {
+            break;
+        }
         let indexed = indexer.process(
             record.reference_index,
             (record.alignment_start, record.alignment_end()),
@@ -228,9 +269,9 @@ fn index_reads(
             Chunk { start, end },
         );
         if indexed.is_none() {
-            let refusal = not_indexed(&whole()?, &names);
-            return Err(IndexError::Read("htsjdk.samtools.SAMException", refusal));
+            let message = indexer.refusal(&whole()?, &names);
+            refusal = Some(IndexError::Read("htsjdk.samtools.SAMException", message));
         }
     }
-    Ok(indexer.finish())
+    refusal.map_or_else(|| Ok(indexer.finish()), Err)
 }

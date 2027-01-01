@@ -11,17 +11,22 @@ Every number is read from a committed source, and a number that no source holds 
   vendors, which carry no goldens, so their records read `not vendored`);
 * records and files, by counting the golden's lines. A golden that labels its rows by `argv` is
   counted per tool; one that does not is counted for the suite, and the column says `suite`;
-* argument coverage and the `t` level, from each port's `measured.json`;
+* argument coverage and the `t` level, from each port's `measured.json`; one measured on other rows
+  than this repository's committed array holds is shown as such and meets no criterion;
 * inputs and held-out arguments, from `tools/coverage/fixtures.json`. An argument with no values is
   one no array varies, and the entry's `$why` says why;
 * quarantined fields, from each suite's `compare` rules, less those `tools/reports/limits.json`
-  proves the reference itself does not reproduce; its entries are the known limits;
+  proves the reference itself does not reproduce, or keeps by a decision (`"decision": true`); its
+  entries are the known limits;
 * fuzzer coverage, from each port's `tools/fuzz/measured.json` (a sibling's as the dashboard
   vendors it): the reference's JaCoCo probes the covering
   array's rows reach, how many more the fuzzer's mutants reach, and on how many kept cases the
   port diverged;
-* the reference's own integration tests, from `tools/coverage/test_resources/measured.json` once a
-  CI run has frozen it (#1478);
+* test resources, from `tools/coverage/test_resources/measured.json`: of the invocations the
+  reference's `*IntegrationTest.java` make (`tools/coverage/test_resources.py`), how many the port
+  answered identically, and how many were excluded in writing or could not be read statically;
+* what the comparisons of the covering arrays and of the replayed tests set aside, rule by rule, with
+  the rows of the replay each rule went over, from the same measurements;
 * whether the tool meets ROADMAP.md's "What 100% repro means", criterion by criterion.
 
     python3 tools/reports/generate.py            # writes docs/VALIDATION.md
@@ -54,7 +59,7 @@ PORTS = REPO / "tools" / "dashboard" / "ports"
 LIMITS = REPO / "tools" / "reports" / "limits.json"
 REPORT = REPO / "docs" / "VALIDATION.md"
 sys.path.insert(0, str(REPO / "tools" / "coverage"))
-from run_array import NORMALISATIONS  # noqa: E402
+from run_array import NORMALISATIONS, on_an_older_array  # noqa: E402
 
 
 def golden_rows(path):
@@ -104,9 +109,16 @@ def gather():
     measured_file = json.loads(MEASURED.read_text())
     measured = measured_file.get("tools", {})
     t3 = measured_file.get("t3", {})
-    replayed = json.loads(REPLAYED.read_text()).get("tools", {}) if REPLAYED.exists() else None
+    replayed_file = json.loads(REPLAYED.read_text()) if REPLAYED.exists() else {}
+    # GATK's tests (`tools`), and Picard's for the Picard tools carried here (`picard`, from
+    # `picard_tests.py`): each section is measured, or not, on its own.
+    replayed = replayed_file.get("tools")
+    replayed_picard = replayed_file.get("picard", {}).get("tools")
     # The stronger arrays, measured on the critical path only: `t3` beside the t=2 `tools`.
     stronger = {key: value for key, value in measured_file.items() if re.fullmatch(r"t\d+", key)}
+    for level in (measured, *stronger.values()):
+        for name, value in level.items():
+            value["older"] = on_an_older_array(name, value)
     fixtures = json.loads(FIXTURES.read_text()).get("per_tool", {})
     fuzzed = json.loads(FUZZED.read_text()).get("tools", {}) if FUZZED.exists() else {}
     tools = {}
@@ -114,8 +126,11 @@ def gather():
         name = entry["name"] if isinstance(entry, dict) else entry
         tools[name] = {"name": name, "suites": [], "records": 0, "files": 0, "by_suite": False, "quarantine": set(),
                        "port": None, "coverage": None, "fuzz": fuzzed.get(name), "t3": t3.get(name),
-                       # Absent from a frozen replay means no integration test names the tool.
-                       "tests": None if replayed is None else replayed.get(name, {})}
+                       # Absent from GATK's frozen replay, a GATK tool is one no integration test
+                       # names. A Picard tool is measured by the replay of Picard's own tests, here
+                       # or in the port that carries it, and is not measured until then.
+                       "tests": (None if replayed is None else replayed.get(name, {})) if entry["origin"] == "gatk"
+                       else (None if replayed_picard is None else replayed_picard.get(name))}
     for suite in manifest["suites"]:
         records, files, per_tool = count_suite(suite)
         for name in suite.get("tools", []):
@@ -152,6 +167,10 @@ def gather():
         for name, value in port.get("fuzz", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["fuzz"] = value
+        for name, value in port.get("tests", {}).items():
+            if name in tools and tools[name]["port"] == path.stem:
+                tools[name]["tests"] = value
+                tools[name]["rule_kinds"] = (path.stem, port.get("normalisations", {}))
     for name, value in measured.items():
         if name in tools and tools[name]["coverage"] is None:
             tools[name]["coverage"] = value
@@ -161,17 +180,26 @@ def gather():
         recorded = [entry.get("normalised") for entry in (tool["coverage"] or {}, tool["t3"]) if entry is not None]
         fired = None if None in recorded else sorted(set().union(*recorded))
         tool["normalised"] = fired
-        if "rule_kinds" in tool:
-            port, kinds = tool["rule_kinds"]
-            tool["quarantine"].update(f"{port}:run_array:{rule}" for rule in fired or () if kinds.get(rule) != "decode")
-        else:
-            tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
+        # rule: whether an array's row went through it, and how many of the replayed tests' did. The
+        # replay reads an answer with the arrays' rules, so a limit holds for both.
+        tool["aside"] = aside = {}
+        port, kinds = tool.get("rule_kinds", (None, {rule: kind for rule, (kind, *_) in NORMALISATIONS.items()}))
+        replayed_rules = (tool["tests"] or {}).get("normalised", {})
+        for rule in {*(fired or ()), *replayed_rules}:
+            if kinds.get(rule) != "decode":
+                aside[f"{port}:run_array:{rule}" if port else f"run_array:{rule}"] = (
+                    rule in (fired or ()), replayed_rules.get(rule, 0))
+        tool["quarantine"].update(aside)
     for level in sorted(stronger, key=lambda key: int(key[1:])):
         for name, value in stronger[level].items():
             if name in tools:
                 tools[name]["stronger"] = value
     limits = json.loads(LIMITS.read_text())["limits"]
     for limit in limits:
+        if "tools" not in limit:
+            limit["tools"] = sorted(name for name, tool in tools.items() if not tool["aside"].keys().isdisjoint(limit["rules"]))
+            if not limit["tools"]:
+                raise SystemExit(f"limits.json: {limit['id']} names no tool, and its rules fired on none")
         for name in limit["tools"]:
             tool = tools[name]
             # A covering-array mask fires only on the rows that write its file, so one that did not
@@ -182,6 +210,16 @@ def gather():
             tool["quarantine"] -= set(limit.get("rules", []))
             tool.setdefault("limits", []).append(limit["id"])
     return inventory, tools, fixtures, limits
+
+
+def whole(coverage):
+    """Whether every row of the committed array matched."""
+    return bool(coverage) and coverage.get("matched") == coverage.get("rows") and not coverage.get("older")
+
+
+def replay_masks_unmeasured(tests):
+    """Whether a tool's tests were not replayed, or by a replay that did not record its masks: not "none"."""
+    return tests is None or bool(tests.get("replayed")) and "normalised" not in tests
 
 
 def missing(tool, held):
@@ -195,16 +233,16 @@ def missing(tool, held):
     if tests is None or tests and (tests["matched"] < tests["replayed"] or tests["unextracted"]):
         gaps.append("tests")
     coverage = tool["coverage"]
-    if not coverage or coverage.get("matched") != coverage.get("rows"):
+    if not whole(coverage):
         gaps.append("t=2")
     if held:
         gaps.append("held-out")
-    if tool["name"] in CRITICAL_PATH and not (tool["t3"] and tool["t3"]["matched"] == tool["t3"]["rows"]):
+    if tool["name"] in CRITICAL_PATH and not whole(tool["t3"]):
         gaps.append("t=3")
     fuzz = tool["fuzz"]
     if not fuzz or fuzz.get("diverged", 0):
         gaps.append("fuzzer")
-    if coverage and tool.get("normalised") is None:
+    if coverage and tool.get("normalised") is None or tests and replay_masks_unmeasured(tests):
         gaps.append("masks unmeasured")
     if tool["quarantine"]:
         gaps.append("quarantine")
@@ -217,6 +255,8 @@ def coverage_text(value, stronger=None):
         return "not measured", "-"
     def rows_text(entry):
         share, rows, matched = entry.get("share"), entry.get("rows"), entry.get("matched")
+        if entry.get("older"):
+            return f"{matched}/{rows} on an older array"
         return f"{matched}/{rows} ({share:.1%})" if share is not None else f"{matched}/{rows}"
     if stronger:
         return f"{rows_text(value)}; t={stronger['t']}: {rows_text(stronger)}", str(stronger["t"])
@@ -231,6 +271,37 @@ def fuzz_text(value):
     if "diverged" in value:
         text += f", {value['diverged']}/{value['replayed']} diverge"
     return text
+
+
+def tests_text(value, port):
+    """The integration tests' invocations the port reproduced, and what was set aside."""
+    if value is None:
+        return "not measured"
+    if not value:
+        return "no invocation"
+    text = f"{value['matched']}/{value['replayed']}"
+    notes = [f"{value[k]} {k}" for k in ("excluded", "unextracted", "inapplicable") if value.get(k)]
+    return text + (f" ({', '.join(notes)})" if notes else "")
+
+
+def aside_table(tools, limits):
+    """Every mask of the covering arrays and of the replayed tests: where it fired, and its limit."""
+    lines = ["| rule | covering arrays | replayed tests, rows | limit |", "|---|---|---|---|"]
+    for rule in sorted({rule for tool in tools.values() for rule in tool["aside"]}):
+        over = {name: tool["aside"][rule] for name, tool in sorted(tools.items()) if rule in tool["aside"]}
+        arrays = [name for name, (in_array, _) in over.items() if in_array]
+        rows = {name: count for name, (_, count) in over.items() if count}
+        unread = [name for name in over if replay_masks_unmeasured(tools[name]["tests"])]
+        replayed = [f"{sum(rows.values())}: " + ", ".join(f"{n} {c}" for n, c in rows.items())] if rows else []
+        replayed += ["not measured" + ("" if unread == list(over) else f" for {', '.join(unread)}")] if unread else []
+        of = {limit["id"]: set(limit["tools"]) for limit in limits if rule in limit.get("rules", [])}
+        bare = sorted(set(over) - set().union(*of.values()))
+        held = [f"[{i}](#{i})" for i, names in of.items() if names & set(over)]
+        held += [f"**none for {', '.join(bare)}**"] if bare else []
+        lines.append(f"| `{rule}` | {', '.join(arrays) or '-'} "
+                     f"| {'; '.join(replayed) or '-'} "
+                     f"| {', '.join(held)} |")
+    return lines
 
 
 def fixture_summary(entry):
@@ -269,10 +340,14 @@ def render(inventory, tools, fixtures, limits):
         "the pinned container on every run, and the files among them, compared byte for byte. A "
         "count marked `suite` belongs to a suite the tool shares, or whose golden does not label "
         "its runs per tool. **Argument rows** are the rows of the tool's covering array whose "
-        "outcome matched the reference, at the **t** level shown. **Fuzzer branches** are the reference's JaCoCo "
+        "outcome matched the reference, at the **t** level shown; *on an older array*, the committed one "
+        "has other rows than those measured, and counts as not measured. **Fuzzer branches** are the reference's JaCoCo "
         "probes reached (a proxy for branches, not a percentage), how many of them only the "
         "fuzzer's mutants reached, and how many of the cases it kept the port answered "
-        "differently, re-run out of process (`tools/fuzz/run_fuzz.py`). A sibling port's goldens are not vendored "
+        "differently, re-run out of process (`tools/fuzz/run_fuzz.py`). **Test resources** are the "
+        "invocations the reference's own integration tests make on `src/test/resources`, read from "
+        "their sources and replayed on both sides (`tools/coverage/test_resources.py`): matched over "
+        "replayed, then those excluded in writing and those the extractor could not read. A sibling port's goldens are not vendored "
         "here, so its counts read `not vendored`; its own repository holds them.",
         "",
         "Each run's inputs, toolchain and container are in the `provenance` artefact CI keeps "
@@ -283,21 +358,24 @@ def render(inventory, tools, fixtures, limits):
         "it, written down with its proof under [Known limits](#known-limits), whose verdict says what is "
         "claimed; where a field the tool writes is set aside, the ROADMAP calls the tool bio-identical.",
         "",
-        "**100%** is ROADMAP.md's \"What 100% repro means\": `yes`, or the criteria not met yet. "
+        "**100%** is ROADMAP.md's \"What 100% repro means\": `yes`, bit-identical; `yes, same calls`, "
+        "where every criterion is met and a **decision** limit still sets a field aside; or the criteria "
+        "not met yet. "
         "`tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the "
         "covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, "
         "`fuzzer` the differential fuzzer, `quarantine` a field set aside (a `run_array:` entry is one "
-        "of the covering array's own masks, declared in `tools/coverage/run_array.py`), and `masks "
-        "unmeasured` a covering array whose run did not record which masks fired. A criterion nothing "
+        "of the masks of the covering arrays, or of the replayed tests, declared in `tools/coverage/run_array.py`), and `masks "
+        "unmeasured` a covering array or a replay whose run did not record which masks fired. A criterion nothing "
         "has measured is not met.",
         "",
         "HUNDRED",
         "",
-        "| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | quarantined | 100% |",
-        "|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---|",
+        "| tool | port | state | records | files | argument rows | t | fuzzer branches | test resources | inputs | held-out arguments | quarantined | 100% |",
+        "|---|---|---|---:|---:|---:|---:|---|---|---:|---:|---|---|",
     ]
     details = []
-    complete = 0
+    decided = {limit["id"] for limit in limits if limit.get("decision")}
+    complete = same_calls = 0
     for name in sorted(tools):
         tool = tools[name]
         states = {status for _, status in tool["suites"]}
@@ -320,11 +398,13 @@ def render(inventory, tools, fixtures, limits):
         if tool.get("limits"):
             quarantine += "; limit " + ", ".join(f"[{i}](#{i})" for i in tool["limits"])
         gaps = missing(tool, held)
+        by_decision = not gaps and not decided.isdisjoint(tool.get("limits", []))
         complete += not gaps
+        same_calls += by_decision
         lines.append(
             f"| {name} | {tool['port'] or '-'} | {state} | {records} | {files} | {covered} | {level} "
-            f"| {fuzz_text(tool['fuzz'])} | {len(inputs)} | {len(held)} | {quarantine} "
-            f"| {', '.join(gaps) or 'yes'} |"
+            f"| {fuzz_text(tool['fuzz'])} | {tests_text(tool['tests'], tool['port'])} | {len(inputs)} | {len(held)} | {quarantine} "
+            f"| {', '.join(gaps) or ('yes, same calls' if by_decision else 'yes')} |"
         )
         entry = fixtures.get(name)
         if entry:
@@ -340,7 +420,18 @@ def render(inventory, tools, fixtures, limits):
                 block.extend(["", why])
             block.append("")
             details.extend(block)
-    lines[lines.index("HUNDRED")] = f"**{complete} of {len(tools)} tools are at 100%.**"
+    lines[lines.index("HUNDRED")] = (
+        f"**{complete} of {len(tools)} tools are at 100%: {complete - same_calls} bit-identical, "
+        f"{same_calls} with the same calls under a listed decision.**")
+    replays = [tool["tests"] for tool in tools.values() if (tool["tests"] or {}).get("replayed")]
+    unread = sum(map(replay_masks_unmeasured, replays))
+    lines.extend(["", "## What the comparisons set aside", "",
+                  "Every declared mask that changed something on a covering array, or on the replay of the "
+                  "reference's own tests, with the rows of the replay it went over. Those rows are an upper bound: "
+                  "a mask that changed both sides alike is counted too. *Not measured* is a replay that has not "
+                  f"recorded its masks, as for {unread} of the {len(replays)} tools with replayed rows. A tool the last "
+                  "column names has no limit for the rule: the rule stands in its **quarantined** column and "
+                  "keeps it from 100%.", "", *aside_table(tools, limits)])
     lines.extend(["", "## Known limits", "", "From `tools/reports/limits.json`.", ""])
     for limit in limits:
         lines.extend([f"### {limit['id']}", "", f"**{limit['title']}.** Tools: "

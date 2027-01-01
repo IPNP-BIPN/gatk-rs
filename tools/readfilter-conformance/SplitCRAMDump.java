@@ -159,7 +159,7 @@ public class SplitCRAMDump {
     static SAMFileHeader readHeader(final Path dict) throws Exception {
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(dict.toFile())) {
+                .open(dict)) {
             final SAMFileHeader header = reader.getFileHeader();
             header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
             return header;
@@ -214,7 +214,7 @@ public class SplitCRAMDump {
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .referenceSequence(fasta)
                 .validationStringency(ValidationStringency.SILENT)
-                .open(shard.toFile())) {
+                .open(shard)) {
             for (final SAMRecord record : reader) {
                 names.add(record.getReadName());
             }

@@ -179,7 +179,37 @@ fn the_charts_are_fed_the_tables_the_tools_wrote() {
         assert_eq!(fed, std::fs::read(&metrics).expect("the metrics"), "{tool}");
     }
 
-    // No histogram, no chart, as GATK.
+    // GATK adds its histogram to the file whether it holds a base or not, so the script runs on a file
+    // without a table (MeanQualityByCycleSpark.java:227 and 237).
+    let nothing = [
+        "--read-filter",
+        "ReadLengthReadFilter",
+        "--min-read-length",
+        "100000",
+        "--max-read-length",
+        "100001",
+    ];
+    for tool in ["MeanQualityByCycleSpark", "QualityScoreDistributionSpark"] {
+        let (before, metrics) = (calls_made(&calls), format!("out/none-{tool}.metrics"));
+        let mut args = vec![
+            tool,
+            "-I",
+            "in/reads.bam",
+            "-O",
+            &metrics,
+            "--chart",
+            "out/none.pdf",
+        ];
+        args.extend(spark);
+        args.extend(nothing);
+        let ran = run(&args);
+        assert_eq!(ran.status, 0, "{tool}: {}", ran.stderr);
+        assert_eq!(calls_made(&calls), before + 1, "{tool} did not draw");
+        let fed = String::from_utf8(last_call(&calls).1).expect("the metrics");
+        assert!(!fed.contains("## HISTOGRAM"), "{tool}: {fed}");
+    }
+
+    // No histogram added, no chart, as GATK.
     let before = calls_made(&calls);
     let mut args = vec![
         "CollectBaseDistributionByCycleSpark",
@@ -354,6 +384,27 @@ fn the_charts_are_fed_the_tables_the_tools_wrote() {
         );
         eprintln!("skipping the real scripts: no Rscript with ggplot2 and cowplot");
     } else {
+        // GATK's scripts and these fail alike where there is no table to read.
+        for tool in ["MeanQualityByCycleSpark", "QualityScoreDistributionSpark"] {
+            let mut args = vec![
+                tool,
+                "-I",
+                "in/reads.bam",
+                "-O",
+                "out/r-none.metrics",
+                "--chart",
+                "out/r-none.pdf",
+            ];
+            args.extend(spark);
+            args.extend(nothing);
+            let ran = run(&args);
+            assert_eq!(ran.status, 3, "{tool}: {}", ran.stderr);
+            assert!(
+                ran.stderr.contains("RScriptExecutorException"),
+                "{tool}: {}",
+                ran.stderr
+            );
+        }
         let mut expected: Vec<(PathBuf, usize)> = Vec::new();
         for tool in ["MeanQualityByCycleSpark", "QualityScoreDistributionSpark"] {
             let (metrics, chart) = (format!("out/r-{tool}.metrics"), format!("out/r-{tool}.pdf"));

@@ -123,6 +123,19 @@ pub enum BuildError {
     Unreadable(std::io::ErrorKind),
 }
 
+impl BuildError {
+    /// What BWA prints before it exits, or what the system says of the FASTA.
+    pub fn message(&self) -> String {
+        match self {
+            BuildError::AmbiguousBaseIsWhiteSpace => {
+                "[bns_restore_core] Parse error reading the .amb file: an ambiguous base is white space"
+                    .to_string()
+            }
+            BuildError::Unreadable(kind) => kind.to_string(),
+        }
+    }
+}
+
 impl From<std::io::Error> for BuildError {
     fn from(error: std::io::Error) -> Self {
         BuildError::Unreadable(error.kind())
@@ -433,5 +446,10 @@ mod tests {
         assert_eq!(build_image(fasta.as_bytes()).unwrap().len(), 1333);
         let fasta = format!(">chr1\n{}\n", "ACGTTGCA".repeat(20));
         assert_eq!(build_image(fasta.as_bytes()).unwrap().len(), 1551);
+    }
+    #[test]
+    fn an_ambiguous_base_that_is_white_space_is_what_bwa_stops_at() {
+        let refused = build_image(b">chr1\nACGT\x0bACGT\n").unwrap_err();
+        assert!(refused.message().contains("ambiguous base is white space"));
     }
 }

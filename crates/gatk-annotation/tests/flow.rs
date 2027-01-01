@@ -115,6 +115,44 @@ fn every_flow_key_matches_the_reference() {
     println!("{count} flow keys identical");
 }
 
+/// `baseArrayToKey` as the reference walks it, a flow at a time, and the flow of each base.
+fn walked(bases: &[u8], order: &[u8]) -> Option<(Vec<i32>, Vec<usize>)> {
+    let (mut key, mut flows) = (Vec::new(), Vec::new());
+    let mut zeros = 0;
+    while flows.len() < bases.len() {
+        let (before, flow) = (flows.len(), key.len());
+        let read = |base: &u8| *base == order[flow % order.len()] || *base == b'N';
+        let run = bases[before..].iter().take_while(|base| read(base)).count();
+        key.push(run as i32);
+        flows.resize(before + run, flow);
+        zeros = if run == 0 { zeros + 1 } else { 0 };
+        if zeros > order.len() {
+            return None;
+        }
+    }
+    Some((key, flows))
+}
+
+/// The key and each base's flow, for every sequence of up to five letters under orders that read
+/// each base once, twice, or not at all.
+#[test]
+fn every_short_sequence_has_the_key_a_walk_over_the_flows_gives() {
+    let letters = b"ACGTNx";
+    for order in ["TGCA", "ACGT", "TG", "TACGTC", "TGCAN"] {
+        for length in 0..=5 {
+            for number in 0..letters.len().pow(length) {
+                let digit = |at| number / letters.len().pow(at) % letters.len();
+                let bases: Vec<u8> = (0..length).map(|at| letters[digit(at)]).collect();
+                let mut flows = Vec::new();
+                let each = |flow| flows.push(flow);
+                let key = flow::base_array_to_key_and_flows(&bases, order, each);
+                let ours = key.map(|key| (key, flows));
+                assert_eq!(ours, walked(&bases, order.as_bytes()), "{bases:?} {order}");
+            }
+        }
+    }
+}
+
 #[test]
 fn every_annotation_answers_as_the_reference_answers() {
     let text = golden();
@@ -135,15 +173,19 @@ fn every_annotation_answers_as_the_reference_answers() {
             bases: BASES.as_bytes(),
         };
         let computed = flow::annotate(&vc, &window, flow::DEFAULT_FLOW_ORDER);
+        let hmer = || {
+            computed
+                .hmer
+                .clone()
+                .unwrap()
+                .expect("bases after the site")
+        };
         let ours = match name {
-            "VariantType" => format!(
-                "VARIANT_TYPE={}",
-                computed.variant_type.clone().unwrap_or_default()
-            ),
+            "VariantType" => format!("VARIANT_TYPE={}", computed.variant_type.clone().unwrap()),
             "IndelClassify" => format!("X_IC={}", plain_list(&computed.indel)),
             "IndelLength" => format!("X_IL={}", list(&computed.indel_length)),
-            "HmerIndelLength" => format!("X_HIL={}", plain_list(&computed.hmer_indel_length)),
-            "HmerIndelNuc" => format!("X_HIN={}", list(&computed.hmer_indel_nuc)),
+            "HmerIndelLength" => format!("X_HIL={}", plain_list(&hmer().length)),
+            "HmerIndelNuc" => format!("X_HIN={}", list(&hmer().nuc)),
             "HmerMotifs" => {
                 // The two motifs are put into the attribute map independently, so a left motif
                 // that ran off the window leaves the right one in place rather than dropping
@@ -152,7 +194,7 @@ fn every_annotation_answers_as_the_reference_answers() {
                 if let Some(left) = &computed.left_motif {
                     parts.push(format!("X_LM={}", plain_list(left)));
                 }
-                if let Some(right) = &computed.right_motif {
+                if let Some(right) = &computed.right_motif.clone().unwrap() {
                     parts.push(format!("X_RM={}", list(right)));
                 }
                 parts.join(";")
@@ -168,16 +210,12 @@ fn every_annotation_answers_as_the_reference_answers() {
                     // argument supplied one, so a successful computation still produces nothing.
                     Ok(_) => String::new(),
                     // But the motif lists are dereferenced before that check, so a variant whose
-                    // left motif ran off the window throws first.
-                    Err(gatk_annotation::flow::CycleSkipError::MissingMotifList) => {
+                    // left motif ran off the window throws first. A null motif entry becomes the
+                    // literal "null" in the concatenation, whose characters are not bases, so the
+                    // flow key's period guard trips instead.
+                    Err(refusal) => {
                         cycle_skip_throws += 1;
-                        "E:java.lang.NullPointerException".to_string()
-                    }
-                    // A null motif entry becomes the literal "null" in the concatenation, whose
-                    // characters are not bases, so the flow key's period guard trips instead.
-                    Err(gatk_annotation::flow::CycleSkipError::KeyFromNullMotif) => {
-                        cycle_skip_throws += 1;
-                        "E:org.broadinstitute.hellbender.exceptions.GATKException".to_string()
+                        format!("E:{}", refusal.java_class())
                     }
                 }
             }

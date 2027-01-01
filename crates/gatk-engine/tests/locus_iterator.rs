@@ -10,8 +10,11 @@
 //! and the reverse-strand comparison is `position <= boundary`.
 
 use gatk_corpus as corpus;
-use gatk_engine::locus_iterator::{self, LocusIteratorOptions};
-use gatk_engine::read_states::{DownsamplingInfo, ReadStateManager};
+use gatk_engine::alignment_state::MalformedRead;
+use gatk_engine::java_random::JavaRandom;
+use gatk_engine::locus_iterator::{self, elements_of, LocusIteratorOptions};
+use gatk_engine::pileup::PileupElement;
+use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
 use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -157,4 +160,122 @@ fn every_pileup_matches_the_reference() {
         "{compared} pileups over {} runs, all identical",
         labels.len()
     );
+}
+
+/// The pileups as `HaplotypeCaller` has them, deletions in and `N`s out.
+fn pileups(
+    reads: &[BamRecord],
+    each: &mut dyn FnMut(i32, &PileupElement<'_>),
+) -> Result<(), ReadStateError> {
+    let samples = vec![Some("sampleA".to_string()), Some("sampleB".to_string())];
+    let states = ReadStateManager::new(samples.clone(), DownsamplingInfo::NONE)?;
+    let options = LocusIteratorOptions {
+        include_deletions: true,
+        include_ns: false,
+    };
+    for context in locus_iterator::contexts(reads, samples, &header(), options, states)? {
+        for element in &context.pileup.elements {
+            each(context.position, element);
+        }
+    }
+    Ok(())
+}
+
+/// A pileup element as text, everything it holds.
+fn text(element: &PileupElement<'_>) -> String {
+    format!(
+        "{} {} {:?} {} {}",
+        element.read.read_name,
+        element.offset,
+        element.current_cigar_element,
+        element.current_cigar_offset,
+        element.offset_in_current_cigar
+    )
+}
+
+/// What a read brings to the pileups over a window is what [`elements_of`] gives of it: with the
+/// reads by start, one sample's after the other's, each locus gets its pileup, in its order.
+#[test]
+fn reads_one_after_the_other_make_the_pileups() {
+    let mut random = JavaRandom::new(11);
+    let mut compared = 0;
+    for _ in 0..300 {
+        let mut pick = |bound: i32| random.next_int_bound(bound);
+        let mut reads: Vec<BamRecord> = Vec::new();
+        for i in 0..15 {
+            let mut cigar =
+                ["", "", "2H", "3S", "1H2S", "2I", "3S2I", "4N"][pick(8) as usize].to_string();
+            for between in 0..1 + pick(4) {
+                if between > 0 {
+                    cigar += ["2D", "1I", "5N", "1I2D", "2D1I", "1P", "3N1D"][pick(7) as usize];
+                }
+                cigar += &format!("{}M", 1 + pick(12));
+            }
+            cigar += ["", "", "4S", "3H", "2I", "2S1H"][pick(6) as usize];
+            let (group, start) = (["rg1", "rg2"][pick(2) as usize], 1 + pick(60));
+            // Reverse with an adaptor boundary inside, in half of the reads.
+            let mut read = read(&format!("r{i}"), group, &cigar, start, 60 * pick(2));
+            if pick(3) == 0 {
+                // Forward, its fragment shorter than it may be.
+                read.flags = 0x1 | 0x2 | 0x20;
+                read.mate_reference_index = 0;
+                read.mate_alignment_start = start;
+                read.inferred_insert_size = 1 + pick(40);
+            }
+            reads.push(read);
+        }
+        reads.sort_by_key(|read| read.alignment_start);
+        let first = 1 + pick(80);
+        let last = first + pick(60);
+
+        let mut expected = vec![Vec::new(); (last - first + 1) as usize];
+        pileups(&reads, &mut |position, element| {
+            if (first..=last).contains(&position) {
+                expected[(position - first) as usize].push(text(element));
+            }
+        })
+        .expect("no malformed read");
+        let mut got = vec![Vec::new(); expected.len()];
+        for sample in ["rg1", "rg2"] {
+            let of_sample = |read: &&BamRecord| {
+                read.tags.get(Tag::new(b"RG")) == Some(&TagValue::Str(sample.to_string()))
+            };
+            for read in reads.iter().filter(of_sample) {
+                elements_of(read, (first, last), |position, element| {
+                    got[(position - first) as usize].push(text(&element));
+                })
+                .expect("no malformed read");
+            }
+        }
+        assert_eq!(got, expected);
+        compared += got.iter().map(Vec::len).sum::<usize>();
+    }
+    assert!(compared > 10_000, "only {compared} elements");
+}
+
+/// The reads the state machine refuses are refused, as far as the window reaches.
+#[test]
+fn reads_with_a_deletion_at_an_end_are_refused() {
+    let elements = |cigar: &str, window: (i32, i32)| {
+        let mut count = 0;
+        elements_of(&read("r", "rg1", cigar, 10, 0), window, |_, _| count += 1).map(|()| count)
+    };
+    for (cigar, edge, refusal) in [
+        ("3D4M", "starts", MalformedRead::StartsWithDeletion),
+        ("2H3D4M", "starts", MalformedRead::StartsWithDeletion),
+        ("4M3D", "ends", MalformedRead::EndsWithDeletion),
+    ] {
+        let walked = pileups(&[read("r", "rg1", cigar, 10, 0)], &mut |_, _| ());
+        // `AlignmentStateMachine`'s own words.
+        let said = format!(
+            "Read r chr1:10-16 is malformed: read {edge} with deletion. Cigar: {cigar}. Although \
+             the SAM spec technically permits such reads, this is often indicative of malformed \
+             files."
+        );
+        assert_eq!(walked, Err(ReadStateError::Malformed(said)), "{cigar}");
+        assert_eq!(elements(cigar, (1, 50)), Err(refusal), "{cigar}");
+    }
+    // The deletion's last locus is past the window, and the read past the other.
+    assert_eq!(elements("4M3D", (1, 15)), Ok(6));
+    assert_eq!(elements("3D4M", (1, 9)), Ok(0));
 }

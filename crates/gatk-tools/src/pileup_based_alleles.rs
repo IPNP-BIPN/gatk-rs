@@ -29,6 +29,7 @@
 
 use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_result_set::{AssemblyResultSet, ResultSetError};
+use gatk_engine::caller_errors::AsException;
 use gatk_engine::cigar_utils::calculate_cigar;
 use gatk_engine::event_map::Event;
 use gatk_engine::haplotype::Haplotype;
@@ -36,6 +37,7 @@ use gatk_engine::java_hash::{byte_array_hash_code, JavaHashCode, JavaHashMap};
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::read::flags;
 use gatk_engine::read_utils::{self, read_index_for_reference_coordinate, READ_INDEX_NOT_FOUND};
+use gatk_engine::reference::ContigBases;
 use gatk_engine::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
@@ -127,14 +129,13 @@ pub struct LocusSummary {
 }
 
 impl LocusSummary {
-    /// The counting half of `goodAndBadPileupEvents` for one locus, over `contig_bases` (the whole
-    /// contig, 0-based) for the reads' mismatch rates. `None` for a locus that counts nothing and
+    /// The counting half of `goodAndBadPileupEvents` for one locus, over `contig_bases` for the reads' mismatch rates. `None` for a locus that counts nothing and
     /// whose score does not matter to the locus before it, as one no read covers always is.
     pub fn new(
         context: &AlignmentContext<'_>,
         activity_score: f64,
         ref_base: u8,
-        contig_bases: &[u8],
+        contig_bases: ContigBases<'_>,
         min_base_quality_score: i32,
         arguments: &PileupDetectionArguments,
     ) -> Option<LocusSummary> {
@@ -187,21 +188,25 @@ impl LocusSummary {
 /// `addMismatchPercentageToRead`: an `MZ` the read already carries, else the mismatches (the `NM`
 /// tag, or `calculateSamNmTag` over the reference) less the indel bases, per thousand aligned
 /// bases.
-pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
-    if let Some(TagValue::Int(value)) = read.tags.get(Tag::new(&MISMATCH_BASES_PERCENTAGE_TAG)) {
+pub fn mismatch_percentage(read: &BamRecord, contig_bases: ContigBases<'_>) -> i32 {
+    let tag = |name| read.tags.find(Tag::new(name));
+    if let Some(TagValue::Int(value)) = tag(&MISMATCH_BASES_PERCENTAGE_TAG).as_deref() {
         return *value as i32;
     }
-    let nm = match read.tags.get(Tag::new(b"NM")) {
+    let nm = match tag(b"NM").as_deref() {
         Some(TagValue::Int(value)) => *value as i32,
         _ => {
             let blocks =
                 htsjdk_bam::alignment_block::alignment_blocks(&read.cigar, read.alignment_start);
+            let start = read.alignment_start.max(1);
+            let end = gatk_engine::read_utils::end(read).min(contig_bases.length());
+            let bases = contig_bases.bases(start, end.max(start));
             htsjdk_bam::sequence::calculate_sam_nm_tag(
                 &read.read_bases,
                 &blocks,
                 &read.cigar,
-                contig_bases,
-                0,
+                &bases,
+                start - 1,
                 read.flags & flags::READ_REVERSE_STRAND != 0,
                 false,
             )
@@ -227,7 +232,7 @@ pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
 pub struct SeenReads {
     reads: HashMap<String, Vec<(u16, i32, i32)>>,
     /// The last pileup seen: its position, and where its reads keep their names.
-    last: (i32, Vec<*const u8>),
+    last: (i32, Vec<usize>),
 }
 
 impl SeenReads {
@@ -239,7 +244,7 @@ impl SeenReads {
         for read in elements.iter().map(|element| element.read) {
             // A name's address is its read's own while the read lives, and one freed since goes to
             // a read that starts later.
-            let name = read.read_name.as_ptr();
+            let name = read.read_name.as_ptr().addr();
             if read.alignment_start <= last_position && !read.read_name.is_empty() {
                 if let Some(at) = last.iter().position(|&before| before == name) {
                     last = &last[at + 1..];
@@ -250,7 +255,7 @@ impl SeenReads {
         }
         let names = elements
             .iter()
-            .map(|element| element.read.read_name.as_ptr());
+            .map(|element| element.read.read_name.as_ptr().addr());
         self.last = (context.position, names.collect());
     }
 
@@ -275,6 +280,18 @@ impl SeenReads {
         })
     }
 
+    /// The reads `later` saw too.
+    pub fn append(&mut self, later: SeenReads) {
+        for (name, reads) in later.reads {
+            let known = self.reads.entry(name).or_default();
+            for read in reads {
+                if !known.contains(&read) {
+                    known.push(read);
+                }
+            }
+        }
+    }
+
     /// Drops the reads that end before `position`.
     pub fn forget_before(&mut self, position: i32) {
         self.reads.retain(|_, reads| {
@@ -293,7 +310,7 @@ impl SeenReads {
 pub fn tag_mismatch_percentage(
     region: &mut gatk_engine::assembly_region::AssemblyRegion,
     seen: &SeenReads,
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
 ) {
     for read in region.reads_mut() {
         if read
@@ -327,8 +344,7 @@ fn is_bad_pileup_read(
         return true;
     }
     if arguments.bad_read_secondary_or_supplementary
-        && (read.flags & flags::NOT_PRIMARY_ALIGNMENT != 0
-            || read.tags.get(Tag::new(b"SA")).is_some())
+        && (read.flags & flags::NOT_PRIMARY_ALIGNMENT != 0 || read.tags.contains(Tag::new(b"SA")))
     {
         return true;
     }
@@ -419,13 +435,13 @@ fn to_event_map<K: JavaHashCode + PartialEq + Clone>(
 }
 
 /// `goodAndBadPileupEvents(alignmentData, args, header, minBaseQualityScore)`: the good and the bad
-/// events, each in its `HashSet`'s iteration order. `contig_bases` is the whole of `contig`, for
+/// events, each in its `HashSet`'s iteration order. `contig_bases` are `contig`'s, for
 /// the deletions' reference alleles.
 pub fn good_and_bad_pileup_events(
     contig: &str,
     loci: &[LocusSummary],
     arguments: &PileupDetectionArguments,
-    contig_bases: &[u8],
+    contig_bases: ContigBases<'_>,
 ) -> Result<(Vec<Event>, Vec<Event>), String> {
     let mut good: JavaHashMap<EventKey, ()> = JavaHashMap::new();
     let mut bad: JavaHashMap<EventKey, ()> = JavaHashMap::new();
@@ -470,14 +486,14 @@ pub fn good_and_bad_pileup_events(
                 increment(&mut deletions, length as i32, element);
             }
         }
-        let reference = || Allele::create(&[locus.ref_base], true).map_err(|e| format!("{e:?}"));
+        let reference = || Allele::create(&[locus.ref_base], true).map_err(|e| e.exception());
         let event = |r: Allele, a: Allele| {
             Event::new(contig, locus.position, r, a).map_err(|e| e.message())
         };
         let snp_events = to_event_map(&snps, |base| {
             event(
                 reference()?,
-                Allele::create(&[base.0], false).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&[base.0], false).map_err(|e| e.exception())?,
             )
         })?;
         let insertion_events = to_event_map(&insertions, |bases| {
@@ -485,15 +501,15 @@ pub fn good_and_bad_pileup_events(
             alt.extend_from_slice(bases.as_bytes());
             event(
                 reference()?,
-                Allele::create(&alt, false).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&alt, false).map_err(|e| e.exception())?,
             )
         })?;
         let deletion_events = to_event_map(&deletions, |length| {
-            let from = locus.position as usize - 1;
-            let to = (from + 1 + *length as usize).min(contig_bases.len());
+            let to = (locus.position + *length).min(contig_bases.length());
+            let bases = contig_bases.bases(locus.position, to);
             event(
-                Allele::create(&contig_bases[from..to], true).map_err(|e| format!("{e:?}"))?,
-                Allele::create(&[locus.ref_base], false).map_err(|e| format!("{e:?}"))?,
+                Allele::create(&bases, true).map_err(|e| e.exception())?,
+                Allele::create(&[locus.ref_base], false).map_err(|e| e.exception())?,
             )
         })?;
         for map in [&snp_events, &insertion_events, &deletion_events] {
@@ -638,7 +654,7 @@ pub fn inject_pileup_events(
     if good.is_empty() {
         return Ok(());
     }
-    let error = |e: ResultSetError| format!("{e:?}");
+    let error = |e: ResultSetError| e.exception();
     let reference = assembly
         .reference_haplotype()
         .cloned()
@@ -751,7 +767,7 @@ pub(crate) fn make_haplotype_with_inserted_event(
     let Some(bases) = insert_allele(base, event)? else {
         return Ok(None);
     };
-    let mut inserted = Haplotype::non_reference(&bases).map_err(|e| format!("{e:?}"))?;
+    let mut inserted = Haplotype::non_reference(&bases).map_err(|e| e.exception())?;
     let cigar = calculate_cigar(
         &reference.bases(),
         &bases,
@@ -759,9 +775,9 @@ pub(crate) fn make_haplotype_with_inserted_event(
         haplotype_to_reference_sw,
         SwOverhangStrategy::Indel,
     )
-    .map_err(|e| format!("{e:?}"))?
+    .map_err(|e| e.exception())?
     .ok_or_else(|| "java.lang.NullPointerException".to_string())?;
-    inserted.set_cigar(&cigar).map_err(|e| format!("{e:?}"))?;
+    inserted.set_cigar(&cigar).map_err(|e| e.exception())?;
     if let Some(location) = reference.genome_location() {
         inserted.set_genome_location(location.clone());
     }

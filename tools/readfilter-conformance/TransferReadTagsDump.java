@@ -189,7 +189,7 @@ public class TransferReadTagsDump {
 
     static void readsOf(final Path bam, final String label) throws Exception {
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(bam.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(bam)) {
             for (final SAMRecord record : reader) {
                 final StringBuilder tags = new StringBuilder();
                 for (final SAMRecord.SAMTagAndValue tag : record.getAttributes()) {
@@ -236,7 +236,7 @@ public class TransferReadTagsDump {
     static void buildUnmapped(final File file, final String[] names, final String withoutTag) {
         final SAMFileHeader header = header(SAMFileHeader.SortOrder.queryname);
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().makeBAMWriter(header, true, file.toPath())) {
             for (final String name : names) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName(name);
@@ -270,7 +270,7 @@ public class TransferReadTagsDump {
         final SAMFileHeader header = header(order);
         int start = 1;
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().makeBAMWriter(header, true, file.toPath())) {
             for (final String name : names) {
                 if (swapPairOrder && name.equals(names[0])) {
                     // Second of pair first, which is the order the comparator undoes.
@@ -326,7 +326,7 @@ public class TransferReadTagsDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

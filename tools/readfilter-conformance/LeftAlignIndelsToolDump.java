@@ -148,7 +148,7 @@ public class LeftAlignIndelsToolDump {
     static void referenceWindows(final Path fasta, final Path bam) throws Exception {
         try (final ReferenceDataSource reference = new ReferenceFileSource(fasta);
              final SamReader reader = SamReaderFactory.makeDefault()
-                     .validationStringency(ValidationStringency.SILENT).open(bam.toFile())) {
+                     .validationStringency(ValidationStringency.SILENT).open(bam)) {
             for (final SAMRecord record : reader) {
                 if (record.getReadUnmappedFlag()) {
                     System.out.printf("refwindow\t%s\t*\t0\t0\t-%n", record.getReadName());
@@ -167,7 +167,7 @@ public class LeftAlignIndelsToolDump {
     static void reads(final Path dir, final String label) throws Exception {
         final Path output = dir.resolve("LeftAlignIndels." + label + ".bam");
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(output.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(output)) {
             for (final SAMRecord record : reader) {
                 System.out.printf("reads\t%s\t%s\t%d\t%s\t%d\t%s%n", label, record.getReadName(),
                         record.getFlags(), record.getReferenceName(), record.getAlignmentStart(),
@@ -206,7 +206,7 @@ public class LeftAlignIndelsToolDump {
         header.addProgramRecord(existing);
 
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // A deleted A inside the A homopolymer: it left-aligns to the front of the read's own
             // window, is dropped, and the read moves right.
             writer.addAlignment(read(header, "r0", 6, "4M1D5M", "AAAATTTTT"));
@@ -267,7 +267,7 @@ public class LeftAlignIndelsToolDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

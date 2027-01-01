@@ -65,52 +65,62 @@ impl<T, F: Fn(&T, &T) -> Ordering> PriorityQueue<T, F> {
 
     /// `add` / `offer`.
     pub fn push(&mut self, element: T) {
-        self.elements.push(element);
-        let mut index = self.elements.len() - 1;
-        while index > 0 {
-            let parent = (index - 1) / 2;
-            // Strictly less, so an element equal to its parent stays below it.
-            if (self.compare)(&self.elements[index], &self.elements[parent]) != Ordering::Less {
-                break;
-            }
-            self.elements.swap(index, parent);
-            index = parent;
-        }
+        push(&mut self.elements, element, &self.compare);
     }
 
     /// `poll`: removes and returns the root, `None` when empty.
     pub fn pop(&mut self) -> Option<T> {
-        // `?` returns `None` early when the queue is empty.
-        let last = self.elements.pop()?;
-        if self.elements.is_empty() {
-            return Some(last);
+        pop(&mut self.elements, &self.compare)
+    }
+}
+
+/// [`PriorityQueue::push`] on the array alone, for a comparator that looks its elements up in what
+/// the caller holds beside them.
+pub fn push<T>(elements: &mut Vec<T>, element: T, compare: impl Fn(&T, &T) -> Ordering) {
+    elements.push(element);
+    let mut index = elements.len() - 1;
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        // Strictly less, so an element equal to its parent stays below it.
+        if compare(&elements[index], &elements[parent]) != Ordering::Less {
+            break;
         }
-        let root = std::mem::replace(&mut self.elements[0], last);
-        let len = self.elements.len();
-        let mut index = 0;
-        loop {
-            let left = 2 * index + 1;
-            if left >= len {
-                break;
-            }
-            let right = left + 1;
-            // The left child unless it is strictly greater than the right one.
-            let child = if right < len
-                && (self.compare)(&self.elements[left], &self.elements[right]) == Ordering::Greater
-            {
+        elements.swap(index, parent);
+        index = parent;
+    }
+}
+
+/// [`PriorityQueue::pop`] on the array alone, under the comparator every push had.
+pub fn pop<T>(elements: &mut Vec<T>, compare: impl Fn(&T, &T) -> Ordering) -> Option<T> {
+    // `?` returns `None` early when the queue is empty.
+    let last = elements.pop()?;
+    if elements.is_empty() {
+        return Some(last);
+    }
+    let root = std::mem::replace(&mut elements[0], last);
+    let len = elements.len();
+    let mut index = 0;
+    loop {
+        let left = 2 * index + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        // The left child unless it is strictly greater than the right one.
+        let child =
+            if right < len && compare(&elements[left], &elements[right]) == Ordering::Greater {
                 right
             } else {
                 left
             };
-            // Strictly greater, so the moving element stops above a child it is equal to.
-            if (self.compare)(&self.elements[index], &self.elements[child]) != Ordering::Greater {
-                break;
-            }
-            self.elements.swap(index, child);
-            index = child;
+        // Strictly greater, so the moving element stops above a child it is equal to.
+        if compare(&elements[index], &elements[child]) != Ordering::Greater {
+            break;
         }
-        Some(root)
+        elements.swap(index, child);
+        index = child;
     }
+    Some(root)
 }
 
 #[cfg(test)]

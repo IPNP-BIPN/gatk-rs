@@ -420,3 +420,120 @@ fn the_cumulative_tables_and_per_sample_summaries_match_the_golden() {
     }
     assert!(compared >= 12, "{compared} tables compared");
 }
+
+/// The window counts a read at a time what the pileups count a locus at a time: every cigar
+/// operator, a short fragment on either strand, the quality bounds and lower-case bases.
+#[test]
+fn the_window_counts_what_the_pileups_count() {
+    use gatk_tools::depth_of_coverage::{count_pileup, Element, Locus, Window};
+    use gatk_tools::locus_walker;
+    use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
+    use htsjdk_bam::record::BamRecord;
+    use htsjdk_bam::tag::{Tag, TagValue, Tags};
+
+    let mut header = SamHeader::default();
+    header.sequences.push(SequenceRecord::new("chr1", 20_000));
+    for (id, sample) in [("rg0", "sampleA"), ("rg1", "sampleB")] {
+        let mut group = ReadGroup::new(id);
+        group.attributes.set("SM", sample);
+        header.read_groups.push(group);
+    }
+    // Start, cigar, flags, insert size, mate start.
+    let cases = [
+        (100, "3S10M", 0, 0, 0),
+        (100, "10M", 1 | 32, 8, 98),
+        (101, "10M", 1 | 16, -8, 104),
+        (102, "4M3D4M2S", 0, 0, 0),
+        (103, "4M2I4M", 1 | 32, 300, 390),
+        (104, "2H4M20N4M", 0, 0, 0),
+        (104, "5N4M3N2D1M", 0, 0, 0),
+        (104, "2S5N4M1P2=2X", 0, 0, 0),
+        (9_000, "6M", 0, 0, 0),
+    ];
+    let reads: Vec<BamRecord> = cases
+        .iter()
+        .enumerate()
+        .map(|(at, (start, cigar, flags, insert, mate))| {
+            let cigar = htsjdk_bam::text_parse::parse_cigar(cigar).expect("a cigar");
+            let length = cigar.read_length() as usize;
+            let mut tags = Tags::new();
+            tags.insert(Tag::new(b"RG"), TagValue::Str(format!("rg{}", at % 2)));
+            BamRecord {
+                read_name: format!("r{at}"),
+                flags: *flags,
+                reference_index: 0,
+                alignment_start: *start,
+                mapping_quality: 60,
+                cigar,
+                mate_reference_index: 0,
+                mate_alignment_start: *mate,
+                inferred_insert_size: *insert,
+                read_bases: (0..length).map(|i| b"ACGTNacgt"[(i + at) % 9]).collect(),
+                base_qualities: (0..length).map(|i| [30, 5, 60, 10][(i + at) % 4]).collect(),
+                tags,
+            }
+        })
+        .collect();
+    let columns = [[0usize], [1]];
+    let mut counted = 0;
+    for deletions in [false, true] {
+        let options = locus_walker::Options {
+            include_deletions: deletions,
+            include_ns: true,
+            ..Default::default()
+        };
+        let mut piled = std::collections::HashMap::new();
+        for context in
+            locus_walker::stream(&reads, &header, options, &|_| true).expect("a traversal")
+        {
+            let context = context.expect("a pileup");
+            let elements = context.pileup.elements.iter().map(|element| Element {
+                columns: &columns[element.read.read_name[1..].parse::<usize>().unwrap() % 2],
+                base: element.base(),
+                quality: i32::from(element.qual()),
+                deletion: element.is_deletion(),
+            });
+            let locus = count_pileup("chr1", context.position, 2, elements, 10, 40);
+            piled.insert(context.position, locus);
+        }
+        let mut window = Window::new(2, true, 10..=40, deletions);
+        let mut next = 1;
+        for (at, read) in reads.iter().enumerate() {
+            assert!(Window::takes(read), "{}", cases[at].1);
+            let mut check = |window: &Window, before: i32| {
+                for position in next..before {
+                    let empty = count_pileup("chr1", position, 2, [], 0, 0);
+                    let mut locus = Locus {
+                        depths: vec![9; 2],
+                        base_counts: vec![[9; 6]; 2],
+                        ..empty.clone()
+                    };
+                    window.read(position, &mut locus);
+                    let expected = piled.get(&position).unwrap_or(&empty);
+                    assert_eq!(locus, *expected, "deletions {deletions}");
+                    counted += locus.total_depth();
+                }
+                next = before;
+            };
+            check(&window, read.alignment_start);
+            window.forget_before(read.alignment_start);
+            window.add(read, &columns[at % 2]);
+            if at + 1 == reads.len() {
+                check(&window, 10_000);
+            }
+        }
+    }
+    assert!(counted > 100, "{counted}");
+
+    // What the locus iterator refuses, and a read whose lengths disagree, are left to it.
+    for (cigar, length) in [("2D6M", 6), ("6M2D", 6), ("6M", 5), ("3N2D6M", 6)] {
+        let read = BamRecord {
+            alignment_start: 100,
+            cigar: htsjdk_bam::text_parse::parse_cigar(cigar).expect("a cigar"),
+            read_bases: vec![b'A'; length],
+            base_qualities: vec![30; length],
+            ..Default::default()
+        };
+        assert!(!Window::takes(&read), "{cigar}");
+    }
+}

@@ -19,7 +19,8 @@ use gatk_annotation::pedigree::{
     genotype_type, is_violation, possible_de_novo, transmitted_singleton, GenotypeType, Trio,
 };
 use htsjdk_vcf::allele::Allele;
-use htsjdk_vcf::variant::{Genotype, VariantContext};
+use htsjdk_vcf::attributes::AttributeError;
+use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
 const START: i64 = 105;
 
@@ -161,7 +162,7 @@ fn de_novo_context(label: &str) -> VariantContext {
 }
 
 /// The dump's singleton fixtures, with the `AC` attribute they carry.
-fn singleton_context(label: &str) -> (VariantContext, i32) {
+fn singleton_context(label: &str) -> VariantContext {
     let mut vc = VariantContext::new("chr1", START, vec![reference(), alternate()]);
     vc.stop = START;
     let mut allele_count = 2;
@@ -211,7 +212,8 @@ fn singleton_context(label: &str) -> (VariantContext, i32) {
         }
         other => panic!("{other} has no singleton fixture"),
     }
-    (vc, allele_count)
+    vc.attributes = vec![("AC".to_string(), Value::Int(allele_count))];
+    vc
 }
 
 /// `key=[a, b][java.util.ArrayList]` joined with `;`, in the map's insertion order.
@@ -261,7 +263,9 @@ fn every_mendelian_violation_matches_the_reference() {
         let father = genotype("dad", kinds[1], Some(50), Some(30));
         let child = genotype("kid", kinds[2], Some(50), Some(30));
         assert_eq!(
-            is_violation(&mother, &father, &child).to_string(),
+            is_violation(&mother, &father, &child)
+                .expect("a diploid child")
+                .to_string(),
             expected,
             "violation of {label}"
         );
@@ -286,7 +290,8 @@ fn every_de_novo_call_matches_the_reference() {
         let vc = de_novo_context(label);
         let trio_count = if label == "two-trios" { 2 } else { 1 };
         // The defaults: a parent GQ threshold of twenty and a depth threshold of zero.
-        let ours = rendered(&possible_de_novo(&vc, &trios(trio_count), 20, 0));
+        let calls = possible_de_novo(&vc, &trios(trio_count), 20, 0);
+        let ours = rendered(&calls.expect("a diploid child"));
         assert_eq!(ours, expected, "de novo on {label}");
         count += 1;
     }
@@ -306,8 +311,8 @@ fn every_singleton_call_matches_the_reference() {
             Some(pair) => pair,
             None => (rest, ""),
         };
-        let (vc, allele_count) = singleton_context(label);
-        let ours = rendered(&transmitted_singleton(&vc, &trios(1), allele_count));
+        let vc = singleton_context(label);
+        let ours = rendered(&transmitted_singleton(&vc, &trios(1)).expect("an AC"));
         assert_eq!(ours, expected, "singleton on {label}");
         count += 1;
     }
@@ -319,8 +324,16 @@ fn every_singleton_call_matches_the_reference() {
 fn the_parents_depths_are_never_read() {
     // The same trio, once with shallow parents and once with a shallow child. Only the second
     // changes the answer, which is the reference's copy-paste and not an accident of this fixture.
-    let (shallow_parents, ac) = singleton_context("shallow-parents");
-    let (shallow_child, _) = singleton_context("shallow-child");
-    assert!(!transmitted_singleton(&shallow_parents, &trios(1), ac).is_empty());
-    assert!(transmitted_singleton(&shallow_child, &trios(1), ac).is_empty());
+    let singletons = |vc: &VariantContext| transmitted_singleton(vc, &trios(1));
+    let mut shallow_parents = singleton_context("shallow-parents");
+    let mut shallow_child = singleton_context("shallow-child");
+    assert_eq!(singletons(&shallow_parents).map(|found| found.len()), Ok(1));
+    assert_eq!(singletons(&shallow_child).map(|found| found.len()), Ok(0));
+    // Nor is a malformed `AC`, unless the child is deep enough.
+    for vc in [&mut shallow_parents, &mut shallow_child] {
+        vc.attributes[0].1 = Value::Str("1,0".to_string());
+    }
+    let refused = AttributeError::NumberFormat("For input string: \"1,0\"".to_string());
+    assert_eq!(singletons(&shallow_parents), Err(refused));
+    assert_eq!(singletons(&shallow_child), Ok(Vec::new()));
 }

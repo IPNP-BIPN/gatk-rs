@@ -28,8 +28,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-hc-flow");
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -74,7 +74,7 @@ fn write_bam(dir: &std::path::Path, sam: &str) -> String {
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("gatk-cli-hc-flow");
     let contigs = vec![("chr1", section(&text, "fasta", "chr1"))];
     let reference = write_reference(&dir, &contigs);
     let bam = write_bam(&dir, &section(&text, "sam", "input"));
@@ -362,5 +362,121 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .map(|line| format!("{line}\n"))
             .collect();
         assert_eq!(body, section(&text, "out", case), "{case}");
+    }
+}
+
+/// `HaplotypeBasedVariantRecaller` over the haplotypes of a `--flow-mode STANDARD` run: the first
+/// read of each variant as GATK 4.7.0.0 writes it on x86-64, and as many lines in all.
+#[test]
+fn the_recaller_scores_flow_reads() {
+    let text = golden();
+    let dir = scratch("gatk-cli-hbvr-flow");
+    let contigs = vec![("chr1", section(&text, "fasta", "chr1"))];
+    let reference = write_reference(&dir, &contigs);
+    let bam = write_bam(&dir, &section(&text, "sam", "input"));
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let (calls, haplotypes, matrix) = (
+        path("calls.vcf.gz"),
+        path("haplotypes.bam"),
+        path("matrix.csv"),
+    );
+    for args in [
+        vec![
+            "HaplotypeCaller",
+            "-O",
+            &calls,
+            "--flow-mode",
+            "STANDARD",
+            "-bamout",
+            &haplotypes,
+            "--bam-writer-type",
+            "ALL_POSSIBLE_HAPLOTYPES",
+        ],
+        vec![
+            "HaplotypeBasedVariantRecaller",
+            "--alleles-file-vcf",
+            &calls,
+            "--haplotypes-file-bam",
+            &haplotypes,
+            "--likelihood-calculation-engine",
+            "FlowBased",
+            "--matrix-file-csv",
+            &matrix,
+        ],
+    ] {
+        let args: Vec<String> = args
+            .into_iter()
+            .chain(["-I", &bam, "-R", &reference])
+            .map(str::to_string)
+            .collect();
+        let outcome = gatk_cli::run(&args);
+        assert_eq!(outcome.status, 0, "{}: {}", args[0], outcome.stderr);
+    }
+    // Without `-I`, which its parser lets out, GATK opens every other file and then has no reader.
+    let line = format!(
+        "HaplotypeBasedVariantRecaller --alleles-file-vcf {calls} --haplotypes-file-bam {haplotypes} \
+         --matrix-file-csv {} -R {reference}",
+        path("none.csv")
+    );
+    let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+    let outcome = gatk_cli::run(&args);
+    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+    let refusal = "java.lang.IndexOutOfBoundsException: Index: 0, Size: 0";
+    assert!(outcome.stderr.contains(refusal), "{}", outcome.stderr);
+    assert_eq!(std::fs::read(path("none.csv")).expect("the matrix"), b"");
+    let written = std::fs::read_to_string(&matrix).expect("the matrix");
+    let lines: Vec<&str> = written.lines().collect();
+    assert_eq!(lines.len(), 137);
+    let firsts: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with('#'))
+        .flat_map(|(at, _)| lines[at..at + 2].iter().copied())
+        .collect();
+    assert_eq!(
+        firsts,
+        [
+            "#chr1:300 chr1:280-320 C* G",
+            "r67 44 0 1 60 -8.385764245951442 -2.396250356776186 G 1 f1",
+            "#chr1:600-601 chr1:519-682 GA* G",
+            "r199 119 0 1 60 -4.994834489469179 -3.20323531530918 GA 96 f1",
+            "#chr1:625 chr1:519-682 G* T",
+            "r207 89 0 1 60 -9.022411001835458 -3.0688192776329872 T 96 f1",
+            "#chr1:900 chr1:819-981 A* AC",
+            "r268 133 0 0 60 -3.224704821816899 -3.224704821816899 A 95 f1",
+        ]
+    );
+}
+
+/// `FlowBasedRead` reads any tag as a string; the port refuses a `t0` that is none, as itself.
+#[test]
+fn a_t0_that_is_no_string_is_refused_as_a_limitation() {
+    let text = golden();
+    let dir = scratch("gatk-cli-hc-flow-t0");
+    let reference = write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]);
+    let sam: String = (section(&text, "sam", "input").lines())
+        .map(|line| {
+            let fields = line
+                .split('\t')
+                .map(|field| match field.starts_with("t0:Z:") {
+                    true => "t0:i:5",
+                    false => field,
+                });
+            fields.collect::<Vec<_>>().join("\t") + "\n"
+        })
+        .collect();
+    assert!(sam.contains("t0:i:5"));
+    let bam = write_bam(&dir, &sam);
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+            .args([tool, "-R", &reference, "-I", &bam, "-O"])
+            .arg(dir.join("out.vcf"))
+            .args(["--likelihood-calculation-engine", "FlowBased"])
+            .output()
+            .expect("the binary runs");
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{tool}: {log}");
+        assert!(log.contains("a t0 tag that is not a string"), "{log}");
+        assert!(log.contains("the port's own and not GATK's"), "{log}");
     }
 }

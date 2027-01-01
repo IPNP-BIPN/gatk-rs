@@ -83,7 +83,7 @@ impl SlippageError {
     pub fn class(&self) -> Option<&'static str> {
         match self {
             SlippageError::NumberFormat { .. } => Some("java.lang.NumberFormatException"),
-            SlippageError::AlleleDepth(_) => Some("java.lang.ArrayIndexOutOfBoundsException"),
+            SlippageError::AlleleDepth(error) => Some(error.class()),
             SlippageError::NonFiniteSum(error) => Some(error.class()),
             _ => None,
         }

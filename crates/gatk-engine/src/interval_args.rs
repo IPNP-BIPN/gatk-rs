@@ -101,12 +101,15 @@ pub enum IntervalArgumentError {
     /// The removed `-L "a;b"` syntax, which is refused rather than split.
     LegacySemicolonSyntax(String),
     /// `UserException.MalformedFile`, the wrapper `featureFileToIntervals` puts around an
-    /// `IllegalArgumentException` a codec threw. Only that one exception type is caught, which is
-    /// why a codec's other refusals do not become this.
+    /// `IllegalArgumentException` a codec threw, whole message. Only that one exception type is
+    /// caught, which is why a codec's other refusals do not become this.
     FeatureFileMalformed(String),
-    /// A `TribbleException` from a codec, which `featureFileToIntervals` does **not** catch: it
-    /// leaves the engine as itself, without a path or a hint attached.
-    FeatureCodecRefused(String),
+    /// What a codec or its reader throws otherwise, which `featureFileToIntervals` does **not**
+    /// catch: it leaves the engine as itself.
+    FeatureCodecRefused {
+        class: &'static str,
+        message: String,
+    },
     /// `GATKException`: the engine could not build a Feature reader for the file at all, which is
     /// what a header the codec refuses produces. It is neither a `UserException` nor the codec's
     /// own exception, so a malformed VCF **header** and a malformed VCF **record** in the same
@@ -402,8 +405,8 @@ pub fn parse_interval_arguments(
     Ok(vec![parsed])
 }
 
-/// `GenomeLocParser.validateGenomeLoc` with `mustBeOnReference` true, reduced to the check the
-/// dictionary can make: the stop is on the contig.
+/// `GenomeLocParser.validateGenomeLoc` with `mustBeOnReference` true, reduced to the checks the
+/// dictionary can make: the stop is on the contig, and an open one is not before the start.
 ///
 /// The start is already at least one, because `SimpleInterval::is_valid` refused anything else
 /// before this is reached.
@@ -411,6 +414,12 @@ pub(crate) fn validate_on_reference(
     interval: &SimpleInterval,
     header: &SamHeader,
 ) -> Result<(), IntervalArgumentError> {
+    if interval.end < interval.start {
+        return Err(IntervalArgumentError::MalformedGenomeLoc(format!(
+            "The stop position {} is less than start {} in contig {}",
+            interval.end, interval.start, interval.contig
+        )));
+    }
     match contig_length(header, &interval.contig) {
         // `UNKNOWN_SEQUENCE_LENGTH`, which a dictionary synthesized from an index carries, is
         // not a length the stop is checked against.

@@ -48,6 +48,7 @@
 //! called small.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use crate::priority_queue::PriorityQueue;
 
@@ -187,109 +188,120 @@ pub fn choose_dictionary(
     chosen.ok_or(WalkerError::NoDictionary)
 }
 
-/// One entry of the queue: a feature, its contig's index, and the input it came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    input: usize,
-    contig_index: i32,
-    feature: Located,
+/// Where a feature is, which is all the merge reads of it.
+pub trait Placed {
+    fn contig(&self) -> &str;
+    fn start(&self) -> i32;
+    fn end(&self) -> i32;
 }
 
-impl Entry {
-    /// `PQEntry.compareTo`: contig index, then start, then end. The index rather than the name, so
-    /// the dictionary's order is the file's.
-    fn compare(&self, other: &Entry) -> Ordering {
-        self.contig_index
-            .cmp(&other.contig_index)
-            .then(self.feature.start.cmp(&other.feature.start))
-            .then(self.feature.end.cmp(&other.feature.end))
+impl Placed for &Located {
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.start
+    }
+    fn end(&self) -> i32 {
+        self.end
     }
 }
 
-/// `MergingIterator` run to exhaustion: every feature in the order the walk hands it over.
+/// One entry of the queue: a feature, its contig's index, and the input it came from.
+struct Entry<T> {
+    input: usize,
+    contig_index: i32,
+    feature: T,
+}
+
+impl<T: Placed> Entry<T> {
+    /// `PQEntry.compareTo`: contig index, then start, then end, and nothing after.
+    fn compare(&self, other: &Entry<T>) -> Ordering {
+        self.contig_index
+            .cmp(&other.contig_index)
+            .then(self.feature.start().cmp(&other.feature.start()))
+            .then(self.feature.end().cmp(&other.feature.end()))
+    }
+}
+
+type EntryOrder<T> = fn(&Entry<T>, &Entry<T>) -> Ordering;
+
+/// `MergingIterator`: one feature of each input held at a time, handed over in dictionary order.
 ///
 /// The inputs are offered in the order given, which is `FeatureManager.getAllInputs()`'s order.
+/// `refuse` is the caller's error for an input out of order.
+pub struct Merge<'a, T, I, E> {
+    inputs: Vec<I>,
+    refuse: fn(WalkerError) -> E,
+    indices: HashMap<&'a str, i32>,
+    heap: PriorityQueue<Entry<T>, EntryOrder<T>>,
+}
+
+impl<'a, T: Placed, E, I: Iterator<Item = Result<T, E>>> Merge<'a, T, I, E> {
+    pub fn new(
+        inputs: Vec<I>,
+        dictionary: &'a DictSource,
+        refuse: fn(WalkerError) -> E,
+    ) -> Result<Self, E> {
+        let mut merge = Merge {
+            inputs,
+            refuse,
+            indices: dictionary
+                .contigs
+                .iter()
+                .enumerate()
+                .map(|(index, contig)| (contig.as_str(), index as i32))
+                .collect(),
+            heap: PriorityQueue::new(Entry::compare as EntryOrder<T>),
+        };
+        for input in 0..merge.inputs.len() {
+            if let Some(entry) = merge.read(input)? {
+                merge.heap.push(entry);
+            }
+        }
+        Ok(merge)
+    }
+
+    fn read(&mut self, input: usize) -> Result<Option<Entry<T>>, E> {
+        let feature = self.inputs[input].next().transpose()?;
+        Ok(feature.map(|feature| Entry {
+            input,
+            contig_index: self.indices.get(feature.contig()).copied().unwrap_or(-1),
+            feature,
+        }))
+    }
+
+    /// The next feature and the index of the input it came from: `PQEntry.getHeader`, which is how
+    /// a tool learns whose sample list a record is written against. The feature after it is read
+    /// first, so an input that goes backwards is refused before the last one in order is handed
+    /// over.
+    pub fn next_feature(&mut self) -> Result<Option<(usize, T)>, E> {
+        let Some(entry) = self.heap.pop() else {
+            return Ok(None);
+        };
+        if let Some(replacement) = self.read(entry.input)? {
+            if replacement.compare(&entry) == Ordering::Less {
+                return Err((self.refuse)(WalkerError::NotSorted {
+                    contig: replacement.feature.contig().to_string(),
+                    start: replacement.feature.start(),
+                }));
+            }
+            self.heap.push(replacement);
+        }
+        Ok(Some((entry.input, entry.feature)))
+    }
+}
+
+/// [`Merge`] run to exhaustion over features already read.
 pub fn merge(
     inputs: &[Vec<Located>],
     dictionary: &DictSource,
 ) -> Result<Vec<Located>, WalkerError> {
-    Ok(merge_with_sources(inputs, dictionary)?
-        .into_iter()
-        .map(|(_, feature)| feature)
-        .collect())
-}
-
-/// What the walk hands over before it refuses: every feature up to the one whose replacement went
-/// backwards, which a tool that prints as it goes has already printed. The whole stream when the
-/// walk does not refuse.
-pub fn merge_prefix(inputs: &[Vec<Located>], dictionary: &DictSource) -> Vec<Located> {
-    let mut cursors: Vec<usize> = vec![0; inputs.len()];
-    let mut heap = PriorityQueue::new(Entry::compare);
-    for (index, input) in inputs.iter().enumerate() {
-        if let Some(feature) = input.first() {
-            cursors[index] = 1;
-            heap.push(entry_for(index, feature, dictionary));
-        }
-    }
-    let mut handed = Vec::new();
-    while let Some(entry) = heap.pop() {
-        let input = entry.input;
-        if let Some(feature) = inputs[input].get(cursors[input]) {
-            cursors[input] += 1;
-            let replacement = entry_for(input, feature, dictionary);
-            let compared = replacement.compare(&entry);
-            heap.push(replacement);
-            if compared == Ordering::Less {
-                // `next()` throws before it returns `entry`, so the entry is never handed over.
-                return handed;
-            }
-        }
-        handed.push(entry.feature);
-    }
-    handed
-}
-
-/// [`merge`], each feature paired with the index of the input it came from: `PQEntry.getHeader`,
-/// which is how a tool learns whose sample list a record is written against.
-pub fn merge_with_sources(
-    inputs: &[Vec<Located>],
-    dictionary: &DictSource,
-) -> Result<Vec<(usize, Located)>, WalkerError> {
-    let mut cursors: Vec<usize> = vec![0; inputs.len()];
-    let mut heap = PriorityQueue::new(Entry::compare);
-    for (index, input) in inputs.iter().enumerate() {
-        if let Some(feature) = input.first() {
-            cursors[index] = 1;
-            heap.push(entry_for(index, feature, dictionary));
-        }
-    }
+    let inputs = inputs.iter().map(|input| input.iter().map(Ok)).collect();
+    let mut merge = Merge::new(inputs, dictionary, |error| error)?;
     let mut written = Vec::new();
-    while !heap.is_empty() {
-        let entry = heap.pop().expect("a non-empty heap");
-        // The replacement is drawn from the SAME input, and compared against what was just
-        // returned rather than against the head of the queue.
-        let input = entry.input;
-        if let Some(feature) = inputs[input].get(cursors[input]) {
-            cursors[input] += 1;
-            let replacement = entry_for(input, feature, dictionary);
-            let compared = replacement.compare(&entry);
-            heap.push(replacement);
-            if compared == Ordering::Less {
-                return Err(WalkerError::NotSorted {
-                    contig: feature.contig.clone(),
-                    start: feature.start,
-                });
-            }
-        }
-        written.push((input, entry.feature));
+    while let Some((_, feature)) = merge.next_feature()? {
+        written.push(feature.clone());
     }
     Ok(written)
-}
-
-fn entry_for(input: usize, feature: &Located, dictionary: &DictSource) -> Entry {
-    Entry {
-        input,
-        contig_index: dictionary.sequence_index(&feature.contig),
-        feature: feature.clone(),
-    }
 }

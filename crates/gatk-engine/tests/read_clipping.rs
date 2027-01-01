@@ -84,7 +84,7 @@ fn run(
         "softToRegion" => {
             let (start, stop) = argument.split_once(',').unwrap();
             clipping::soft_clip_to_region_including_clipped_bases(
-                read,
+                read.clone(),
                 header,
                 start.parse().unwrap(),
                 stop.parse().unwrap(),
@@ -93,7 +93,7 @@ fn run(
         "softBothEnds" => {
             let (left, right) = argument.split_once(',').unwrap();
             clipping::soft_clip_both_ends_by_reference_coordinates(
-                read,
+                read.clone(),
                 header,
                 left.parse().unwrap(),
                 right.parse().unwrap(),
@@ -102,7 +102,7 @@ fn run(
         "softByRead" => {
             let (start, stop) = argument.split_once(',').unwrap();
             clipping::soft_clip_by_read_coordinates(
-                read,
+                read.clone(),
                 header,
                 start.parse().unwrap(),
                 stop.parse().unwrap(),

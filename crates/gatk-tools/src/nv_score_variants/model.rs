@@ -5,7 +5,8 @@
 //! `tools/nvscorevariants/dump_layers.py` is the other half of.
 
 use super::kernels::{
-    batch_norm, conv2d, linear, max_pool_height, relu, BatchNorm, ConvWeights, Shape, Terms,
+    batch_norm, conv2d, conv2d_relu, linear, max_pool_height, relu, BatchNorm, ConvWeights, Shape,
+    Terms,
 };
 use super::weights::Weights;
 use std::collections::HashMap;
@@ -31,8 +32,9 @@ fn convolution(
     src: &[f32],
     shape: Shape,
     threads: usize,
+    trace: &mut Trace,
 ) -> (Vec<f32>, Shape) {
-    convolve(weights, prefix, src, shape, threads, false)
+    convolve(weights, prefix, src, shape, threads, trace, false)
 }
 
 /// The 2D model's convolutions, which oneDNN gives to a different implementation.
@@ -42,16 +44,19 @@ fn brg_convolution(
     src: &[f32],
     shape: Shape,
     threads: usize,
+    trace: &mut Trace,
 ) -> (Vec<f32>, Shape) {
-    convolve(weights, prefix, src, shape, threads, true)
+    convolve(weights, prefix, src, shape, threads, trace, true)
 }
 
+/// A convolution and the `ReLU` every one of them has after it, with the trace of what is between.
 fn convolve(
     weights: &Weights,
     prefix: &str,
     src: &[f32],
     shape: Shape,
     threads: usize,
+    trace: &mut Trace,
     bias_last: bool,
 ) -> (Vec<f32>, Shape) {
     let weight_name = format!("{prefix}.weight");
@@ -70,7 +75,13 @@ fn convolve(
         bias: weights.get(&format!("{prefix}.bias")),
         bias_last,
     };
-    conv2d(src, shape, &parameters, threads)
+    if !trace.keep {
+        return conv2d_relu(src, shape, &parameters, threads);
+    }
+    let (mut x, shape) = conv2d(src, shape, &parameters, threads);
+    trace.store(prefix, &x);
+    relu(&mut x);
+    (x, shape)
 }
 
 fn normalize(weights: &Weights, prefix: &str, src: &[f32], eps: f64) -> Vec<f32> {
@@ -158,15 +169,9 @@ pub fn forward_1d(
             }
         }
     }
-    let (mut x, shape) = convolution(weights, "conv.0", &planar, shape, threads);
-    trace.store("conv.0", &x);
-    relu(&mut x);
-    let (mut x, shape) = convolution(weights, "conv.2", &x, shape, threads);
-    trace.store("conv.2", &x);
-    relu(&mut x);
-    let (mut x, shape) = convolution(weights, "conv.5", &x, shape, threads);
-    trace.store("conv.5", &x);
-    relu(&mut x);
+    let (x, shape) = convolution(weights, "conv.0", &planar, shape, threads, trace);
+    let (x, shape) = convolution(weights, "conv.2", &x, shape, threads, trace);
+    let (x, shape) = convolution(weights, "conv.5", &x, shape, threads, trace);
     let flattened = channels_last(&x, shape);
     let row = flattened.len() / batch;
 
@@ -235,19 +240,11 @@ pub fn forward_2d(
         height,
         width,
     };
-    let (mut x, shape) = brg_convolution(weights, "conv.0", &planar, shape, threads);
-    trace.store("conv.0", &x);
-    relu(&mut x);
-    let (mut x, shape) = brg_convolution(weights, "conv.3", &x, shape, threads);
-    trace.store("conv.3", &x);
-    relu(&mut x);
-    let (mut x, shape) = brg_convolution(weights, "conv.6", &x, shape, threads);
-    trace.store("conv.6", &x);
-    relu(&mut x);
+    let (x, shape) = brg_convolution(weights, "conv.0", &planar, shape, threads, trace);
+    let (x, shape) = brg_convolution(weights, "conv.3", &x, shape, threads, trace);
+    let (x, shape) = brg_convolution(weights, "conv.6", &x, shape, threads, trace);
     let (x, shape) = max_pool_height(&x, shape, 3);
-    let (mut x, shape) = brg_convolution(weights, "conv.10", &x, shape, threads);
-    trace.store("conv.10", &x);
-    relu(&mut x);
+    let (x, shape) = brg_convolution(weights, "conv.10", &x, shape, threads, trace);
     let (x, shape) = max_pool_height(&x, shape, 3);
     let flattened = channels_last(&x, shape);
     let row = flattened.len() / batch;

@@ -110,7 +110,7 @@ public class CountingWalkersDump {
     static void buildFull(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // Plain, unpaired, mapped: contributes to mapped and to nothing paired.
             writer.addAlignment(read(header, "plain", 1, "10M", 0, 0, 100, 60));
             // A deletion: ten bases, twelve reference positions.
@@ -140,7 +140,7 @@ public class CountingWalkersDump {
     static void buildEmpty(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // Nothing at all.
             final int keepTheWriterHonest = 0;
             if (keepTheWriterHonest != 0) {
@@ -153,7 +153,7 @@ public class CountingWalkersDump {
     static void buildMalformed(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             writer.addAlignment(read(header, "short-cigar", 1, "5M", 0, 0, 100, 60));
             writer.addAlignment(read(header, "long-cigar", 3, "15M", 0, 0, 100, 60));
         }

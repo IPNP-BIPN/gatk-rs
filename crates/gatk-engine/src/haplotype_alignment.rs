@@ -51,7 +51,10 @@ pub enum HaplotypeTrimError {
     /// `NullPointerException`: no genome location or no CIGAR.
     Missing(&'static str),
     /// `IllegalArgumentException`: a span the haplotype does not contain.
-    NotContained,
+    NotContained {
+        own: String,
+        wanted: String,
+    },
     Alignment(AlignmentError),
     Cigar(HaplotypeCigarError),
     Allele(htsjdk_vcf::allele::AlleleError),
@@ -166,11 +169,14 @@ impl Haplotype {
     ) -> Result<Option<Haplotype>, HaplotypeTrimError> {
         let location = self
             .genome_location()
-            .ok_or(HaplotypeTrimError::Missing("genomeLocation"))?;
+            .ok_or(HaplotypeTrimError::Missing("location"))?;
         if !location.contains(loc) {
-            return Err(HaplotypeTrimError::NotContained);
+            return Err(HaplotypeTrimError::NotContained {
+                own: crate::assembly_region::render_interval(location),
+                wanted: crate::assembly_region::render_interval(loc),
+            });
         }
-        let cigar = self.cigar().ok_or(HaplotypeTrimError::Missing("cigar"))?;
+        let cigar = self.cigar().ok_or(HaplotypeTrimError::Missing("CIGAR"))?;
         let new_start = loc.start - location.start;
         let new_stop = new_start + loc.end - loc.start;
         let bases = self.bases();

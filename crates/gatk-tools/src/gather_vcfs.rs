@@ -23,13 +23,15 @@
 //! is relabelled. Both are reproduced here, because a port that refused where the reference writes
 //! would not be the reference.
 
+use crate::picard_gather_vcfs::{assert_same_dictionary, Sequence};
+
 /// One input file, as far as gathering reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shard {
     /// The name the messages use, which is a URI in the reference.
     pub name: String,
     /// The sequence dictionary from the header: empty where the file has no `##contig` line.
-    pub dictionary: Vec<String>,
+    pub dictionary: Vec<Sequence>,
     pub samples: Vec<String>,
     /// `(contig, position)` for each record, in file order.
     pub records: Vec<(String, i32)>,
@@ -51,6 +53,7 @@ pub struct Arguments {
     pub output_is_block_compressed: bool,
     /// Whether every input is block compressed, which is the other half.
     pub inputs_are_block_compressed: bool,
+    pub create_index: bool,
 }
 
 impl Arguments {
@@ -72,6 +75,7 @@ impl Default for Arguments {
             disable_contig_ordering_check: false,
             output_is_block_compressed: false,
             inputs_are_block_compressed: false,
+            create_index: true,
         }
     }
 }
@@ -79,8 +83,18 @@ impl Default for Arguments {
 /// What the gather refuses, each with the class the reference throws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatherError {
-    /// The first file has no `##contig` line, which the INDEXER refuses after validation passed.
+    /// The first file has no `##contig` line and an index is asked for.
     NoDictionary,
+    /// It has none, and the validation asks for one.
+    NothingToValidateBy,
+    /// It has none, and the comparator of the records written asks for one.
+    NothingToCompareBy,
+    /// Another file has no `##contig` line.
+    NullDictionary,
+    /// Another file's dictionary is not the first one's.
+    DifferentDictionaries(String),
+    /// A record on a contig the first file does not declare.
+    UnknownContig,
     /// Two files whose sample lists differ, named in both directions.
     DifferentSamples {
         first_only: Vec<String>,
@@ -113,6 +127,24 @@ impl GatherError {
         match self {
             GatherError::NoDictionary => {
                 "In order to index the resulting VCF, the input VCFs must contain ##contig lines."
+                    .to_string()
+            }
+            GatherError::NothingToValidateBy => {
+                "The first VCF specified is missing the required sequence dictionary. This is \
+                 required to perform validation.  You can skip this validation using \
+                 --ignore-safety-checks but ignoring safety checks can result in invalid output."
+                    .to_string()
+            }
+            GatherError::NothingToCompareBy => {
+                "One or more header lines must be in the header line collection.".to_string()
+            }
+            GatherError::NullDictionary => {
+                "Cannot read field \"mSequences\" because \"that\" is null".to_string()
+            }
+            GatherError::DifferentDictionaries(message) => message.clone(),
+            GatherError::UnknownContig => {
+                "Cannot invoke \"java.lang.Integer.intValue()\" because the return value of \
+                 \"java.util.Map.get(Object)\" is null"
                     .to_string()
             }
             GatherError::DifferentSamples {
@@ -158,7 +190,11 @@ impl GatherError {
     pub fn java_class(&self) -> &'static str {
         match self {
             GatherError::NoDictionary => "org.broadinstitute.hellbender.exceptions.UserException",
-            GatherError::BlockCopyImpossible => {
+            GatherError::NullDictionary | GatherError::UnknownContig => {
+                "java.lang.NullPointerException"
+            }
+            GatherError::DifferentDictionaries(_) => "java.lang.AssertionError",
+            GatherError::BlockCopyImpossible | GatherError::NothingToValidateBy => {
                 "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
             }
             GatherError::RecordsOverlap { .. } | GatherError::PositionsOverlap { .. } => {
@@ -174,24 +210,7 @@ impl GatherError {
 /// The records are returned as `(shard, index)` rather than copied, since block gathering copies
 /// bytes and conventional gathering re-encodes: what both agree on is which record goes where.
 pub fn gather(shards: &[Shard], arguments: &Arguments) -> Result<Vec<(usize, usize)>, GatherError> {
-    if arguments.gather_type == GatherType::Block
-        && !(arguments.inputs_are_block_compressed && arguments.output_is_block_compressed)
-    {
-        return Err(GatherError::BlockCopyImpossible);
-    }
-
-    if !arguments.ignore_safety_checks {
-        validate(shards, arguments)?;
-    }
-
-    // The indexer's refusal, which arrives after the validation has passed.
-    if shards
-        .first()
-        .is_some_and(|first| first.dictionary.is_empty())
-    {
-        return Err(GatherError::NoDictionary);
-    }
-
+    check(shards, arguments)?;
     // A block copy writes no record of its own, so the writer's check on the last record written
     // is never made: "Will not be able to validate position non-overlap of files."
     if arguments.copies_blocks() {
@@ -204,21 +223,22 @@ pub fn gather(shards: &[Shard], arguments: &Arguments) -> Result<Vec<(usize, usi
         if let (Some(last), Some(first)) = (&last, shard.records.first()) {
             // The writer's own check, on the LAST record written, which honours the same flag as
             // the validation and says something different when it is set.
-            if arguments.disable_contig_ordering_check {
-                if last.0 == first.0 && first.1 <= last.1 {
-                    return Err(GatherError::PositionsOverlap {
-                        file: shard.name.clone(),
+            if !follows(first, last, &shards[0].dictionary, arguments)? {
+                let (file, previous) = (shard.name.clone(), shards[index - 1].name.clone());
+                return Err(if arguments.disable_contig_ordering_check {
+                    GatherError::PositionsOverlap {
+                        file,
                         at: first.1,
-                        previous: shards[index - 1].name.clone(),
+                        previous,
                         last: last.1,
-                    });
-                }
-            } else if !after(first, last, &dictionary_of(shards)) {
-                return Err(GatherError::RecordsOverlap {
-                    file: shard.name.clone(),
-                    at: first.clone(),
-                    previous: shards[index - 1].name.clone(),
-                    last: last.clone(),
+                    }
+                } else {
+                    GatherError::RecordsOverlap {
+                        file,
+                        at: first.clone(),
+                        previous,
+                        last: last.clone(),
+                    }
                 });
             }
         }
@@ -232,16 +252,59 @@ pub fn gather(shards: &[Shard], arguments: &Arguments) -> Result<Vec<(usize, usi
     Ok(written)
 }
 
-/// `assertSameSamplesAndValidOrdering`: the samples, then the first records.
+/// What the gather refuses before it writes, which reads no further than the shards' first records.
+pub fn check(shards: &[Shard], arguments: &Arguments) -> Result<(), GatherError> {
+    let undeclared = (shards.first()).is_some_and(|first| first.dictionary.is_empty());
+    if arguments.create_index && undeclared {
+        return Err(GatherError::NoDictionary);
+    }
+    if !arguments.ignore_safety_checks {
+        validate(shards, arguments)?;
+    }
+    if arguments.gather_type == GatherType::Block
+        && !(arguments.inputs_are_block_compressed && arguments.output_is_block_compressed)
+    {
+        return Err(GatherError::BlockCopyImpossible);
+    }
+    if undeclared && !arguments.copies_blocks() {
+        return Err(GatherError::NothingToCompareBy);
+    }
+    Ok(())
+}
+
+/// Whether a shard whose first record is at `first` may follow one whose last is at `last`.
+pub fn follows(
+    first: &(String, i32),
+    last: &(String, i32),
+    dictionary: &[Sequence],
+    arguments: &Arguments,
+) -> Result<bool, GatherError> {
+    if arguments.disable_contig_ordering_check {
+        // The weakened check: positions only, and only within one contig. A different contig is not
+        // compared at all, which is what lets an unordered file out.
+        Ok(last.0 != first.0 || first.1 > last.1)
+    } else {
+        after(first, last, dictionary)
+    }
+}
+
+/// `assertSameSamplesAndValidOrdering`: each file's dictionary, its samples, then its first record.
 fn validate(shards: &[Shard], arguments: &Arguments) -> Result<(), GatherError> {
     let first = match shards.first() {
         None => return Ok(()),
         Some(first) => first,
     };
-    let dictionary = first.dictionary.clone();
+    if first.dictionary.is_empty() {
+        return Err(GatherError::NothingToValidateBy);
+    }
 
     let mut previous: Option<(&Shard, (String, i32))> = None;
     for shard in shards {
+        if shard.dictionary.is_empty() {
+            return Err(GatherError::NullDictionary);
+        }
+        assert_same_dictionary(&first.dictionary, &shard.dictionary)
+            .map_err(GatherError::DifferentDictionaries)?;
         if shard.samples != first.samples {
             let unique = |left: &[String], right: &[String]| {
                 let mut names: Vec<String> = left
@@ -261,14 +324,7 @@ fn validate(shards: &[Shard], arguments: &Arguments) -> Result<(), GatherError> 
 
         if let Some(record) = shard.records.first() {
             if let Some((previous_shard, previous_record)) = &previous {
-                let out_of_order = if arguments.disable_contig_ordering_check {
-                    // The weakened check: positions only, and only within one contig. A different
-                    // contig is not compared at all, which is what lets an unordered file out.
-                    previous_record.0 == record.0 && previous_record.1 >= record.1
-                } else {
-                    !after(record, previous_record, &dictionary)
-                };
-                if out_of_order {
+                if !follows(record, previous_record, &first.dictionary, arguments)? {
                     return Err(GatherError::FirstRecordNotAfter {
                         file: shard.name.clone(),
                         previous: previous_shard.name.clone(),
@@ -281,29 +337,18 @@ fn validate(shards: &[Shard], arguments: &Arguments) -> Result<(), GatherError> 
     Ok(())
 }
 
-fn dictionary_of(shards: &[Shard]) -> Vec<String> {
-    shards
-        .first()
-        .map(|shard| shard.dictionary.clone())
-        .unwrap_or_default()
-}
-
 /// `VariantContextComparator`: is `left` strictly after `right`? Contig order is the DICTIONARY'S,
-/// then position, and a contig the dictionary lacks compares as equal, which is the reference's own
-/// `indexOf` of -1 for both.
-fn after(left: &(String, i32), right: &(String, i32), dictionary: &[String]) -> bool {
-    let index = |contig: &String| {
-        dictionary
-            .iter()
-            .position(|name| name == contig)
-            .map_or(-1i64, |at| at as i64)
+/// then position, and a contig the dictionary lacks is a null unboxed.
+fn after(
+    left: &(String, i32),
+    right: &(String, i32),
+    dictionary: &[Sequence],
+) -> Result<bool, GatherError> {
+    let index = |contig: &str| {
+        let at = dictionary.iter().position(|one| one.name == contig);
+        at.ok_or(GatherError::UnknownContig)
     };
-    let (first, second) = (index(&left.0), index(&right.0));
-    if first != second {
-        first > second
-    } else {
-        left.1 > right.1
-    }
+    Ok((index(&left.0)?, left.1) > (index(&right.0)?, right.1))
 }
 
 #[cfg(test)]
@@ -313,7 +358,7 @@ mod tests {
     fn shard(name: &str, samples: &[&str], records: &[(&str, i32)]) -> Shard {
         Shard {
             name: name.to_string(),
-            dictionary: vec!["chr1".to_string(), "chr2".to_string()],
+            dictionary: Sequence::named(&["chr1", "chr2"]),
             samples: samples.iter().map(|name| name.to_string()).collect(),
             records: records
                 .iter()

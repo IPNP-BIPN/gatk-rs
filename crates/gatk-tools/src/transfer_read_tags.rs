@@ -67,6 +67,9 @@
 //! `Utils.nonEmpty(readTags, ...)` written for it in `onTraversalStart` is unreachable.
 //! [`TransferError::NoReadTags`] is that unreachable check, kept because the reference keeps it.
 
+use gatk_engine::read_utils::{legal_tag, tag_text, tag_text_or_refuse};
+use std::cmp::Ordering;
+
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::query_name;
 use htsjdk_bam::record::BamRecord;
@@ -74,7 +77,7 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 
-use crate::sam_output::{header_for_sam_writer, write_records_with, Options};
+use crate::sam_output::{header_for_sam_writer, refused, write_stream, Options, Reads};
 
 /// `GATKTool.getToolName()` for this tool.
 pub const TOOL_NAME: &str = "GATK TransferReadTags";
@@ -130,61 +133,28 @@ fn is_query_name_sorted(header: &SamHeader) -> bool {
     header.attributes.get("SO") == Some("queryname")
 }
 
-/// `GATKRead.getAttributeAsString`: the value's `toString`, except a `byte[]`, which is decoded.
-///
-/// The reference's own branch order, including the empty-array case that returns `""` rather than
-/// decoding nothing.
+/// `GATKRead.getAttributeAsString`: `None` for a tag that is not there, and for an array other than
+/// a `byte[]` ([`tag_text`]).
 pub fn attribute_as_string(read: &BamRecord, name: &str) -> Option<String> {
-    let bytes = name.as_bytes();
-    if bytes.len() != 2 {
+    let &[first, second] = name.as_bytes() else {
         return None;
-    }
-    match read.tags.get(Tag::new(&[bytes[0], bytes[1]]))? {
-        TagValue::Str(text) => Some(text.clone()),
-        TagValue::Char(c) => Some((*c as char).to_string()),
-        // Every integral Java box type reaches `toString` as a decimal, and htsjdk narrows them all
-        // to one variant.
-        TagValue::Int(value) => Some(value.to_string()),
-        TagValue::Float(value) => Some(format_java_float(*value)),
-        // `instanceof byte[]`: decoded as UTF-8, and `""` when empty.
-        TagValue::ByteArray { values, .. } => Some(if values.is_empty() {
-            String::new()
-        } else {
-            String::from_utf8_lossy(&values.iter().map(|v| *v as u8).collect::<Vec<u8>>())
-                .into_owned()
-        }),
-        // A `short[]`, `int[]` or `float[]` is not a `byte[]`, so the adapter falls through to
-        // `Object.toString`, which is `[S@1b6d3586`: an identity hash, not reproducible and not
-        // meaningful. The reference produces it; this port refuses to invent one.
-        _ => None,
-    }
-}
-
-/// `Float.toString`, which always prints a decimal point.
-fn format_java_float(value: f32) -> String {
-    if value == value.trunc() && value.is_finite() && value.abs() < 1e7 {
-        format!("{value:.1}")
-    } else {
-        format!("{value}")
-    }
+    };
+    tag_text(&*read.tags.find(Tag::new(&[first, second]))?)
 }
 
 /// `updateReadTags`: the aligned read, with each named tag taken from the unmapped one as a string.
 pub fn update_read_tags(
-    target: &BamRecord,
+    mut updated: BamRecord,
     origin: &BamRecord,
     read_tags: &[String],
 ) -> Result<BamRecord, TransferError> {
-    let mut updated = target.clone();
     for name in read_tags {
-        let value =
-            attribute_as_string(origin, name).ok_or_else(|| TransferError::AttributeEmpty {
-                unmapped: origin.read_name.clone(),
-            })?;
-        let bytes = name.as_bytes();
-        updated
-            .tags
-            .insert(Tag::new(&[bytes[0], bytes[1]]), TagValue::Str(value));
+        let tag = legal_tag(name);
+        let value = (origin.tags.find(tag)).ok_or_else(|| TransferError::AttributeEmpty {
+            unmapped: origin.read_name.clone(),
+        })?;
+        let value = tag_text_or_refuse(name, &value);
+        updated.tags.insert(tag, TagValue::Str(value));
     }
     Ok(updated)
 }
@@ -221,6 +191,23 @@ pub fn transfer_read_tags_with(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> RunResult {
+    let run = transfer_read_tags_to(aligned, unmapped, read_tags, options, |header, records| {
+        write_stream(Vec::new(), header, records, false, level, deflater)
+    })?;
+    run.map_or_else(|refusal| Ok(Err(refusal)), |written| written.map(Ok))
+}
+
+/// The same run, its reads handed to `write` one at a time.
+///
+/// No index: the output is queryname sorted and there is nothing to index, whatever
+/// `--create-output-bam-index` says.
+pub fn transfer_read_tags_to<R>(
+    aligned: &ReadsDataSource,
+    unmapped: &ReadsDataSource,
+    read_tags: &[String],
+    options: &Options,
+    write: impl FnOnce(&SamHeader, &mut Reads) -> R,
+) -> Result<Result<R, TransferError>, ReadsError> {
     if read_tags.is_empty() {
         return Ok(Err(TransferError::NoReadTags));
     }
@@ -228,85 +215,93 @@ pub fn transfer_read_tags_with(
         return Ok(Err(TransferError::AlignedNotQueryNameSorted));
     }
 
-    let aligned_reads = aligned.iter_all()?;
-    let unmapped_reads = unmapped.iter_all()?;
+    let mut aligned_reads = aligned.records_all()?.peekable();
+    let mut unmapped_reads = unmapped.records_all()?;
 
     // `onTraversalStart` pulls the first unmapped read before the traversal begins, and refuses
-    // only when there is an aligned read to match it against.
-    let mut unmapped_cursor = 0usize;
-    if unmapped_reads.is_empty() {
-        if !aligned_reads.is_empty() {
-            return Ok(Err(TransferError::UnmappedEmptyAndAlignedIsNot));
-        }
-        // "Input data contains no reads. Output will also contain no reads." is a warning, and the
-        // empty output is written anyway.
-        let header = header_for_sam_writer(aligned.header(), TOOL_NAME, options);
-        return Ok(Ok(write_records_with(
-            &header,
-            &[],
-            false,
-            level,
-            deflater,
-        )?));
+    // only when there is an aligned read waiting: two empty files are a run that writes a header.
+    let mut current = unmapped_reads.next().transpose()?;
+    if current.is_none() && aligned_reads.peek().is_some() {
+        return Ok(Err(TransferError::UnmappedEmptyAndAlignedIsNot));
     }
 
-    let mut records = Vec::with_capacity(aligned_reads.len());
-    for target in &aligned_reads {
-        let current = &unmapped_reads[unmapped_cursor];
-        let diff = query_name::compare_read_names(&target.read_name, &current.read_name);
-        match diff {
-            std::cmp::Ordering::Equal => match update_read_tags(target, current, read_tags) {
-                Ok(read) => records.push(read),
-                Err(error) => return Ok(Err(error)),
-            },
-            std::cmp::Ordering::Greater => {
-                // Play the unmapped reads forward until they catch up. If they run out first, this
-                // aligned read is written nowhere and nothing says so.
-                let mut matched = None;
-                while unmapped_cursor + 1 < unmapped_reads.len() {
-                    unmapped_cursor += 1;
-                    let current = &unmapped_reads[unmapped_cursor];
-                    match query_name::compare_read_names(&target.read_name, &current.read_name) {
-                        std::cmp::Ordering::Greater => continue,
-                        std::cmp::Ordering::Equal => {
-                            matched = Some(unmapped_cursor);
-                            break;
-                        }
-                        std::cmp::Ordering::Less => {
-                            return Ok(Err(TransferError::NotInUnmapped {
-                                aligned: target.read_name.clone(),
-                                unmapped: current.read_name.clone(),
-                            }))
-                        }
+    let mut refusal = None;
+    // The next aligned read that has a counterpart, with its tags.
+    let mut transferred = || -> Option<Result<BamRecord, ReadsError>> {
+        loop {
+            let target = match aligned_reads.next()? {
+                Ok(target) => target,
+                Err(error) => return Some(Err(error)),
+            };
+            let origin = current.as_mut()?;
+            // `while (diff > 0)`: the unmapped iterator walks to the read's name. Where it runs
+            // out first the last unmapped read stays, and the aligned read is dropped.
+            let found = loop {
+                match query_name::compare_read_names(&target.read_name, &origin.read_name) {
+                    Ordering::Equal => break true,
+                    Ordering::Less => {
+                        refusal = Some(TransferError::NotInUnmapped {
+                            aligned: target.read_name.clone(),
+                            unmapped: origin.read_name.clone(),
+                        });
+                        return Some(Err(refused()));
                     }
+                    Ordering::Greater => match unmapped_reads.next() {
+                        Some(Ok(next)) => *origin = next,
+                        Some(Err(error)) => return Some(Err(error)),
+                        None => break false,
+                    },
                 }
-                if let Some(index) = matched {
-                    match update_read_tags(target, &unmapped_reads[index], read_tags) {
-                        Ok(read) => records.push(read),
-                        Err(error) => return Ok(Err(error)),
-                    }
-                }
+            };
+            if !found {
+                continue;
             }
-            std::cmp::Ordering::Less => {
-                return Ok(Err(TransferError::NotInUnmapped {
-                    aligned: target.read_name.clone(),
-                    unmapped: current.read_name.clone(),
-                }))
-            }
+            return Some(
+                update_read_tags(target, origin, read_tags).map_err(|error| {
+                    refusal = Some(error);
+                    refused()
+                }),
+            );
         }
-    }
+    };
 
     // `preSorted = false` on a queryname header: htsjdk's sorting collection, whose comparator is
     // the full queryname one with its six tie-breaks, not the name-only comparison the traversal
-    // made. Stable, because two records that compare equal keep the order they were written in.
-    records.sort_by(query_name::compare);
+    // made. The traversal only goes forward through the names, so what is left to sort is the reads
+    // of one name. Stable, because two records that compare equal keep the order they came in.
+    let mut waiting: Option<BamRecord> = None;
+    let mut ready: std::vec::IntoIter<BamRecord> = Vec::new().into_iter();
+    let mut sorted = std::iter::from_fn(|| {
+        if let Some(read) = ready.next() {
+            return Some(Ok(read));
+        }
+        let mut name: Vec<BamRecord> = waiting.take().into_iter().collect();
+        loop {
+            match transferred() {
+                Some(Ok(read)) => {
+                    if name.first().is_some_and(|first| {
+                        query_name::compare_read_names(&first.read_name, &read.read_name).is_ne()
+                    }) {
+                        waiting = Some(read);
+                        break;
+                    }
+                    name.push(read);
+                }
+                Some(Err(error)) => return Some(Err(error)),
+                None => break,
+            }
+        }
+        name.sort_by(query_name::compare);
+        ready = name.into_iter();
+        ready.next().map(Ok)
+    });
 
     let header = header_for_sam_writer(aligned.header(), TOOL_NAME, options);
-    // No index: the output is queryname sorted and there is nothing to index, whatever
-    // `--create-output-bam-index` says.
-    Ok(Ok(write_records_with(
-        &header, &records, false, level, deflater,
-    )?))
+    let written = write(&header, &mut sorted);
+    Ok(match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(written),
+    })
 }
 
 #[cfg(test)]
@@ -331,7 +326,7 @@ mod tests {
     fn an_integer_tag_arrives_as_a_string() {
         let origin = tagged("a1", b"XI", TagValue::Int(42));
         let updated =
-            update_read_tags(&read("a1", 0), &origin, &["XI".to_string()]).expect("transferred");
+            update_read_tags(read("a1", 0), &origin, &["XI".to_string()]).expect("transferred");
         assert_eq!(
             updated.tags.get(Tag::new(b"XI")),
             Some(&TagValue::Str("42".to_string())),
@@ -341,20 +336,27 @@ mod tests {
 
     #[test]
     fn and_a_float_through_javas_tostring() {
-        let origin = tagged("a1", b"XN", TagValue::Float(1.5));
-        let updated =
-            update_read_tags(&read("a1", 0), &origin, &["XN".to_string()]).expect("transferred");
-        assert_eq!(
-            updated.tags.get(Tag::new(b"XN")),
-            Some(&TagValue::Str("1.5".to_string()))
-        );
-        // `Float.toString` always prints a decimal point, which Rust's `{}` does not.
-        assert_eq!(format_java_float(2.0), "2.0");
+        // `Float.toString` always prints a decimal point, and an exponent where Rust's `{}` has
+        // none.
+        for (value, text) in [
+            (1.5, "1.5"),
+            (2.0, "2.0"),
+            (0.0009, "9.0E-4"),
+            (1e7, "1.0E7"),
+        ] {
+            let origin = tagged("a1", b"XN", TagValue::Float(value));
+            let updated =
+                update_read_tags(read("a1", 0), &origin, &["XN".to_string()]).expect("transferred");
+            assert_eq!(
+                updated.tags.get(Tag::new(b"XN")),
+                Some(&TagValue::Str(text.to_string()))
+            );
+        }
     }
 
     #[test]
     fn a_missing_tag_names_the_unmapped_read() {
-        let error = update_read_tags(&read("a1", 0), &read("a3", 4), &["RX".to_string()])
+        let error = update_read_tags(read("a1", 0), &read("a3", 4), &["RX".to_string()])
             .expect_err("refused");
         assert_eq!(
             error,

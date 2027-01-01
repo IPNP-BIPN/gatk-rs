@@ -91,6 +91,14 @@ impl Output {
         self.bytes.extend_from_slice(&value.to_be_bytes());
     }
 
+    /// `Output.writeBytes(byte[])`: the bytes as they are, with no length before them.
+    ///
+    /// `LongBloomFilter.serialize` writes its buckets this way, their lengths among the fixed ints
+    /// that come first.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
     /// `Output.writeInt(int, true)`: a varint over the value's THIRTY-TWO bits.
     ///
     /// The `true` is Kryo's "optimize positive", and it optimises nothing else: a negative value is

@@ -8,6 +8,11 @@
 //! Reading the BAM and the intervals is not ported. Which bases are counted, how they are counted
 //! and which files a set of arguments produces are.
 
+use gatk_engine::interval::SimpleInterval;
+use htsjdk_bam::cigar::Op;
+use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::record::BamRecord;
+
 /// One read, reduced to what the counter reads off it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
@@ -125,10 +130,13 @@ pub fn per_locus(
 /// Where `CoverageUtils.updateCounts` counts a read base: anything that is not one of the four
 /// bases is counted as N.
 fn base_index(base: u8) -> usize {
-    BASE_COUNT_ORDER[..4]
-        .iter()
-        .position(|expected| *expected == base.to_ascii_uppercase())
-        .unwrap_or(4)
+    match base.to_ascii_uppercase() {
+        b'A' => 0,
+        b'C' => 1,
+        b'G' => 2,
+        b'T' => 3,
+        _ => 4,
+    }
 }
 
 /// `DoCOutputType.Partition`, in its declaration order, which is the order an `EnumSet` of them
@@ -185,8 +193,8 @@ pub fn sorted_ids(mut ids: Vec<Option<String>>) -> Result<Vec<String>, &'static 
 
 /// One pileup element as the counter reads it: the columns its read group counts into, one per
 /// partition, its base, quality and whether it is a deletion.
-pub struct Element {
-    pub columns: Vec<usize>,
+pub struct Element<'c> {
+    pub columns: &'c [usize],
     pub base: u8,
     pub quality: i32,
     pub deletion: bool,
@@ -196,11 +204,11 @@ pub struct Element {
 ///
 /// A deletion is in the pileup only under `--include-deletions`, and then it counts whatever its
 /// quality, into `D` and into the depth.
-pub fn count_pileup(
+pub fn count_pileup<'c>(
     contig: &str,
     position: i32,
     width: usize,
-    elements: impl IntoIterator<Item = Element>,
+    elements: impl IntoIterator<Item = Element<'c>>,
     minimum_base_quality: i32,
     maximum_base_quality: i32,
 ) -> Locus {
@@ -218,8 +226,8 @@ pub fn count_pileup(
             base_index(element.base)
         };
         for column in element.columns {
-            depths[column] += 1;
-            counts[column][at] += 1;
+            depths[*column] += 1;
+            counts[*column][at] += 1;
         }
     }
     Locus {
@@ -228,6 +236,239 @@ pub fn count_pileup(
         depths,
         base_counts: counts,
     }
+}
+
+/// What [`count_pileup`] counts at each locus, added a read at a time instead of a pileup at a
+/// time: a depth is a sum over the reads, so their order in the pileup does not reach it.
+///
+/// It holds the counts from the last position [`Window::forget_before`] named to the end of the
+/// furthest read.
+pub struct Window {
+    start: i32,
+    /// Per column, then per position from `start`; a column is as long as its reads reach.
+    depths: Vec<Vec<i32>>,
+    /// The same, broken down by base, under `--print-base-counts`.
+    base_counts: Option<Vec<Vec<[i32; 6]>>>,
+    /// `--min-base-quality` and `--max-base-quality`.
+    qualities: std::ops::RangeInclusive<u8>,
+    /// Whether a deletion is in the pileup, where it counts whatever the quality.
+    deletions: bool,
+}
+
+/// The loci of a traversal's intervals, visited as the reads that could cover them go by.
+pub struct Loci<'a> {
+    intervals: &'a [SimpleInterval],
+    /// Each interval's contig in the reads' header, `usize::MAX` for one it lacks.
+    contigs: Vec<usize>,
+    /// The next locus: its interval and position.
+    pub next: (usize, i32),
+}
+
+impl<'a> Loci<'a> {
+    /// `None` when the intervals are not in the order of the reads' header.
+    pub fn new(intervals: &'a [SimpleInterval], header: &SamHeader) -> Option<Loci<'a>> {
+        let index = |name: &str| header.sequences.iter().position(|s| s.name == name);
+        let contigs: Vec<usize> = intervals
+            .iter()
+            .map(|interval| index(&interval.contig).unwrap_or(usize::MAX))
+            .collect();
+        let known = contigs.iter().filter(|contig| **contig != usize::MAX);
+        known.is_sorted().then(|| Loci {
+            intervals,
+            contigs,
+            next: (0, intervals.first().map_or(0, |interval| interval.start)),
+        })
+    }
+
+    /// Visits the loci before the contig and start of the next read, each with its interval, its
+    /// contig and its position. False when a read is to come and the next locus is on a contig the
+    /// header lacks, which no read settles.
+    pub fn before<E>(
+        &mut self,
+        read: (usize, i32),
+        mut visit: impl FnMut(usize, usize, i32) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        while let Some(interval) = self.intervals.get(self.next.0) {
+            let contig = self.contigs[self.next.0];
+            while self.next.1 <= interval.end {
+                if (contig, self.next.1) >= read {
+                    return Ok(contig != usize::MAX);
+                }
+                visit(self.next.0, contig, self.next.1)?;
+                self.next.1 += 1;
+            }
+            self.next.0 += 1;
+            let next = self.intervals.get(self.next.0);
+            self.next.1 = next.map_or(0, |interval| interval.start);
+        }
+        Ok(true)
+    }
+}
+
+/// Counts forgotten at once, so a read's start does not move every column down.
+const WINDOW_SLACK: i32 = 1 << 12;
+
+impl Window {
+    pub fn new(
+        width: usize,
+        print_base_counts: bool,
+        qualities: std::ops::RangeInclusive<u8>,
+        deletions: bool,
+    ) -> Window {
+        Window {
+            start: 1,
+            depths: vec![Vec::new(); width],
+            base_counts: print_base_counts.then(|| vec![Vec::new(); width]),
+            qualities,
+            deletions,
+        }
+    }
+
+    /// Whether [`Window::add`] counts this read as the pileups would. Not when the locus iterator
+    /// refuses it (a cigar whose alignment starts or ends with a deletion), nor when its bases,
+    /// qualities and cigar disagree on its length.
+    pub fn takes(read: &BamRecord) -> bool {
+        let elements = &read.cigar.elements;
+        let first = elements
+            .iter()
+            .find(|element| element.length > 0 && !matches!(element.op, Op::H | Op::P | Op::N));
+        let length = read.cigar.read_length() as usize;
+        first.is_some_and(|element| element.op != Op::D)
+            && elements.last().is_some_and(|element| element.op != Op::D)
+            && length == read.read_bases.len()
+            && length == read.base_qualities.len()
+            && read.alignment_start > 0
+    }
+
+    /// Counts a read [`Window::takes`] into `columns`. Reads come in coordinate order.
+    pub fn add(&mut self, read: &BamRecord, columns: &[usize]) {
+        let (from, last) = crate::locus_walker::outside_adaptor(read);
+        let to = last.saturating_add(1);
+        let (mut position, mut offset) = (read.alignment_start, 0usize);
+        for element in &read.cigar.elements {
+            let length = element.length as usize;
+            let end = position + element.length as i32;
+            let (start, stop) = (position.max(from), end.min(to));
+            match element.op {
+                Op::M | Op::Eq | Op::X => {
+                    if start < stop {
+                        let at = offset + (start - position) as usize;
+                        let run = at..at + (stop - start) as usize;
+                        self.count(
+                            columns,
+                            start,
+                            &read.read_bases[run.clone()],
+                            &read.base_qualities[run],
+                        );
+                    }
+                    (position, offset) = (end, offset + length);
+                }
+                Op::I | Op::S => offset += length,
+                Op::D => {
+                    if self.deletions && start < stop {
+                        self.count_same(columns, start, stop, 5);
+                    }
+                    position = end;
+                }
+                // `includeNs()` is on: a skipped base is an element of the last base before it,
+                // and none when no base comes before.
+                Op::N => {
+                    if offset > 0
+                        && start < stop
+                        && self.qualities.contains(&read.base_qualities[offset - 1])
+                    {
+                        let base = base_index(read.read_bases[offset - 1]);
+                        self.count_same(columns, start, stop, base);
+                    }
+                    position = end;
+                }
+                Op::H | Op::P => {}
+            }
+        }
+    }
+
+    fn count(&mut self, columns: &[usize], start: i32, bases: &[u8], qualities: &[u8]) {
+        let from = (start - self.start) as usize;
+        let (low, high) = (*self.qualities.start(), *self.qualities.end());
+        for column in columns {
+            let depths = reach(&mut self.depths[*column], from, bases.len());
+            for (depth, quality) in depths.iter_mut().zip(qualities) {
+                *depth += i32::from((*quality >= low) & (*quality <= high));
+            }
+            if let Some(counts) = &mut self.base_counts {
+                let counts = reach(&mut counts[*column], from, bases.len());
+                for ((count, base), quality) in counts.iter_mut().zip(bases).zip(qualities) {
+                    if (low..=high).contains(quality) {
+                        count[base_index(*base)] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn count_same(&mut self, columns: &[usize], start: i32, stop: i32, base: usize) {
+        let (from, length) = ((start - self.start) as usize, (stop - start) as usize);
+        for column in columns {
+            for depth in reach(&mut self.depths[*column], from, length) {
+                *depth += 1;
+            }
+            if let Some(counts) = &mut self.base_counts {
+                for count in reach(&mut counts[*column], from, length) {
+                    count[base] += 1;
+                }
+            }
+        }
+    }
+
+    /// One column's count at `position`, which no read still to come covers.
+    pub fn depth(&self, column: usize, position: i32) -> i32 {
+        let at = (position - self.start) as usize;
+        self.depths[column].get(at).copied().unwrap_or(0)
+    }
+
+    /// The counts at `position`, which no read still to come covers, written over `locus`.
+    pub fn read(&self, position: i32, locus: &mut Locus) {
+        let at = (position - self.start) as usize;
+        locus.position = position;
+        for (column, depth) in locus.depths.iter_mut().enumerate() {
+            *depth = self.depth(column, position);
+        }
+        if let Some(counts) = &self.base_counts {
+            for (count, column) in locus.base_counts.iter_mut().zip(counts) {
+                *count = column.get(at).copied().unwrap_or_default();
+            }
+        }
+    }
+
+    /// Drops the counts before `position`: the start of the next read, or of the next locus.
+    pub fn forget_before(&mut self, position: i32) {
+        if position - self.start < WINDOW_SLACK {
+            return;
+        }
+        let gone = (position - self.start) as usize;
+        for column in &mut self.depths {
+            column.drain(..gone.min(column.len()));
+        }
+        for column in self.base_counts.iter_mut().flatten() {
+            column.drain(..gone.min(column.len()));
+        }
+        self.start = position;
+    }
+
+    /// Drops everything, for a new contig.
+    pub fn clear(&mut self) {
+        self.start = 1;
+        self.depths.iter_mut().for_each(Vec::clear);
+        self.base_counts.iter_mut().flatten().for_each(Vec::clear);
+    }
+}
+
+/// `length` counts of a column from `from` on, which the column grows to hold.
+fn reach<T: Copy + Default>(column: &mut Vec<T>, from: usize, length: usize) -> &mut [T] {
+    if column.len() < from + length {
+        column.resize(from + length, T::default());
+    }
+    &mut column[from..from + length]
 }
 
 /// The header of the per-locus table over partitions, each with its sorted identifiers.
@@ -265,54 +506,62 @@ pub fn per_locus_header(samples: &[String], print_base_counts: bool) -> String {
 
 /// One row of the per-locus table, rendered as the writer renders it.
 pub fn per_locus_row(locus: &Locus, print_base_counts: bool) -> String {
-    per_locus_row_for(locus, &[locus.depths.len()], print_base_counts, false, ',')
+    let mut out = String::new();
+    write_per_locus_row(
+        &mut out,
+        locus,
+        &[locus.depths.len()],
+        print_base_counts,
+        false,
+        ',',
+    );
+    out
 }
 
 /// `writePerLocusDepthSummary` over partitions of these widths, whose columns `locus` holds one
 /// after the other. The total is the first partition's, and every partition's average divides it.
-pub fn per_locus_row_for(
+pub fn write_per_locus_row(
+    out: &mut String,
     locus: &Locus,
     widths: &[usize],
     print_base_counts: bool,
     deletions: bool,
     separator: char,
-) -> String {
+) {
+    use std::fmt::Write;
     let total: i32 = locus.depths[..widths.first().copied().unwrap_or(0)]
         .iter()
         .sum();
-    let mut out = format!("{}:{}{separator}{total}", locus.contig, locus.position);
+    // Writing to a `String` cannot fail.
+    let _ = write!(out, "{}:{}{separator}{total}", locus.contig, locus.position);
     for width in widths {
-        // `DOUBLE_FORMAT_2PLACES`, HALF_UP.
-        let average = if *width == 0 {
-            0.0
+        out.push(separator);
+        // `DOUBLE_FORMAT_2PLACES`.
+        if *width == 0 {
+            out.push_str("0.00");
+        } else if total % *width as i32 == 0 {
+            let _ = write!(out, "{}.00", total / *width as i32);
         } else {
-            f64::from(total) / *width as f64
-        };
-        out.push_str(&format!(
-            "{separator}{}",
-            gatk_engine::java_format::format_decimals(average, 2)
-        ));
-    }
-    for (index, depth) in locus.depths.iter().enumerate() {
-        out.push_str(&format!("{separator}{depth}"));
-        if print_base_counts {
-            let counts = locus.base_counts[index];
-            // `getBaseCountsString`: a space after every pair but the sixth, so without the `D`
-            // the field ends with one.
-            let mut text = String::new();
-            for (at, base) in BASE_COUNT_ORDER.iter().enumerate() {
-                if at == 5 && !deletions {
-                    continue;
-                }
-                text.push_str(&format!("{}:{}", *base as char, counts[at]));
-                if at < 5 {
-                    text.push(' ');
-                }
-            }
-            out.push_str(&format!("{separator}{text}"));
+            out.push_str(&decimal(f64::from(total) / *width as f64, 2));
         }
     }
-    out
+    for (index, depth) in locus.depths.iter().enumerate() {
+        let _ = write!(out, "{separator}{depth}");
+        if print_base_counts {
+            out.push(separator);
+            // `getBaseCountsString`: a space after every pair but the sixth, so without the `D`
+            // the field ends with one.
+            let shown = if deletions { 6 } else { 5 };
+            for (at, base) in BASE_COUNT_ORDER.iter().enumerate().take(shown) {
+                let space = if at < 5 { " " } else { "" };
+                let _ = write!(
+                    out,
+                    "{}:{}{space}",
+                    *base as char, locus.base_counts[index][at]
+                );
+            }
+        }
+    }
 }
 
 /// The four `omit` arguments, each of which removes its own files.
@@ -452,14 +701,15 @@ impl Stats {
     pub fn update(&mut self, depths: &[i32], endpoints: &[i32]) {
         for (column, depth) in depths.iter().enumerate() {
             self.totals[column] += i64::from(*depth);
-            let bin = endpoints
-                .iter()
-                .position(|end| depth < end)
-                .unwrap_or(endpoints.len());
-            self.histograms[column][bin] += 1;
+            self.histograms[column][bin_of(*depth, endpoints)] += 1;
         }
         self.loci += 1;
     }
+}
+
+/// The bin a depth falls in: the first whose endpoint is above it. The endpoints ascend.
+fn bin_of(depth: i32, endpoints: &[i32]) -> usize {
+    endpoints.partition_point(|end| *end <= depth)
 }
 
 /// `CoverageUtils.getQuantile`: the bin in which the cumulative count first reaches `prop` of
@@ -598,28 +848,26 @@ pub fn is_regular_base(base: u8) -> bool {
     )
 }
 
-/// `DecimalFormat("0.00")` and `("0.0")`: HALF_EVEN on the shortest decimal form.
+/// `DecimalFormat("0.00")` and `("0.0")` set to HALF_UP. Both languages round the exact value; only
+/// a tie differs, which Rust takes to the even digit.
 fn decimal(value: f64, places: usize) -> String {
-    crate::analyze_saturation_mutagenesis_engine::decimal_format(value, places)
+    let tie = value * f64::from(2 << places) % 2.0 == 1.0;
+    let value = if tie { value.next_up() } else { value };
+    format!("{value:.places$}")
 }
 
-/// `DepthOfCoverageStats.updateLocusCounts` over one partition's depths at one locus: row `n - 1`
-/// of a bin counts the loci at which at least `n` of the partition's samples reach that bin.
+/// `DepthOfCoverageStats.updateLocusCounts` over one partition's depths at one locus. Row `n - 1`
+/// counts the loci by the highest bin at least `n` of the partition's samples reach;
+/// [`cumulative_tables`] sums each row from the top, which is the reference's count per bin.
 pub fn update_locus_counts(counts: &mut [Vec<i64>], depths: &[i32], endpoints: &[i32]) {
-    let mut at_least = vec![0usize; endpoints.len() + 1];
-    for depth in depths {
-        let bin = endpoints
-            .iter()
-            .position(|end| depth < end)
-            .unwrap_or(endpoints.len());
-        for count in &mut at_least[..=bin] {
-            *count += 1;
-        }
+    if let ([row], [depth]) = (&mut *counts, depths) {
+        row[bin_of(*depth, endpoints)] += 1;
+        return;
     }
-    for (bin, samples) in at_least.into_iter().enumerate() {
-        for row in &mut counts[..samples] {
-            row[bin] += 1;
-        }
+    let mut depths = depths.to_vec();
+    depths.sort_unstable_by(|a, b| b.cmp(a));
+    for (row, depth) in counts.iter_mut().zip(depths) {
+        row[bin_of(depth, endpoints)] += 1;
     }
 }
 
@@ -643,8 +891,10 @@ pub fn cumulative_tables(
     let mut table = header.clone();
     for (row, values) in counts.iter().enumerate() {
         table.push_str(&format!("NSamples_{}", row + 1));
+        let mut reached: i64 = values.iter().sum();
         for value in values {
-            table.push_str(&format!("{sep}{value}"));
+            table.push_str(&format!("{sep}{reached}"));
+            reached -= value;
         }
         table.push('\n');
     }
@@ -838,12 +1088,8 @@ impl<'s> Tracker<'s> {
             self.contig = Some(locus.contig.clone());
             self.cursor = 0;
         }
-        let (passed, kept): (Vec<_>, Vec<_>) = self
-            .open
-            .drain(..)
-            .partition(|(at, _)| spans[*at].end < locus.position);
-        self.closed.extend(passed);
-        self.open = kept;
+        let passed = |(at, _): &mut (usize, Stats)| spans[*at].end < locus.position;
+        self.closed.extend(self.open.extract_if(.., passed));
         if let Some(list) = self.by_contig.get(locus.contig.as_str()) {
             while self.cursor < list.len() && spans[list[self.cursor]].start <= locus.position {
                 if spans[list[self.cursor]].end >= locus.position {
@@ -932,4 +1178,18 @@ pub fn read_refseq(text: &str) -> Result<Vec<Span>, String> {
         });
     }
     Ok(genes)
+}
+
+#[cfg(test)]
+mod tests {
+    /// GATK 4.7.0.0's formatter: a tie goes up, and 1.005, whose double is below it, does not.
+    #[test]
+    fn a_tie_is_rounded_up_and_nothing_else_is() {
+        assert_eq!(super::decimal(95.25, 1), "95.3");
+        assert_eq!(super::decimal(0.125, 2), "0.13");
+        assert_eq!(super::decimal(0.375, 2), "0.38");
+        assert_eq!(super::decimal(201.0 / 200.0, 2), "1.00");
+        assert_eq!(super::decimal(99.95, 1), "100.0");
+        assert_eq!(super::decimal(f64::NAN, 1), "NaN");
+    }
 }

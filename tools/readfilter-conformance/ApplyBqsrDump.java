@@ -154,7 +154,7 @@ public class ApplyBqsrDump {
     static void buildFixture(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             for (int i = 0; i < 6; i++) {
                 final SAMRecord record = read(header, "r" + i, 100 + i * 20, "rg1");
                 final byte[] quals = new byte[10];
@@ -173,7 +173,7 @@ public class ApplyBqsrDump {
     static void buildFilteredFixture(final File file) {
         final SAMFileHeader header = header();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             final SAMRecord good = read(header, "good", 100, "rg1");
             final byte[] quals = new byte[10];
             Arrays.fill(quals, (byte) 30);
@@ -287,7 +287,7 @@ public class ApplyBqsrDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

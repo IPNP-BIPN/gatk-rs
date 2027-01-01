@@ -247,9 +247,8 @@ pub fn correct_genotype_ploidy(
     Ok(alleles)
 }
 
-/// `CNVLinkage.DEFAULT_PADDING_FRACTION` and `DEFAULT_SAMPLE_OVERLAP`.
+/// `CNVLinkage.DEFAULT_PADDING_FRACTION`.
 pub const DEFAULT_PADDING_FRACTION: f64 = 0.25;
-pub const DEFAULT_SAMPLE_OVERLAP: f64 = 0.8;
 
 /// `getPaddedRecordInterval`: the padding is a fraction of the record's OWN length, truncated
 /// toward zero, and it is clipped to the contig.
@@ -263,24 +262,6 @@ pub fn padded_interval(
     ((start - padding).max(1), (end + padding).min(contig_length))
 }
 
-/// `hasSampleOverlap`: a fraction of the SMALLER carrier set, and zero asks nothing.
-pub fn has_sample_overlap(a: &Segment, b: &Segment, threshold: f64) -> bool {
-    if threshold <= 0.0 {
-        return true;
-    }
-    let carriers_a = a.carriers();
-    let carriers_b = b.carriers();
-    let shared = carriers_a
-        .iter()
-        .filter(|sample| carriers_b.contains(sample))
-        .count();
-    let smaller = carriers_a.len().min(carriers_b.len());
-    if smaller == 0 {
-        return false;
-    }
-    shared as f64 / smaller as f64 >= threshold
-}
-
 /// `CNVLinkage.areClusterable`.
 ///
 /// The last test is the one the class documentation calls out: a SINGLETON is only joined to
@@ -291,7 +272,6 @@ pub fn are_clusterable(
     a: &Segment,
     b: &Segment,
     padding_fraction: f64,
-    min_sample_overlap: f64,
     contig_length: i32,
 ) -> bool {
     if !matches!(a.sv_type, SvType::Del | SvType::Dup | SvType::Cnv)
@@ -305,9 +285,6 @@ pub fn are_clusterable(
     let (left_a, right_a) = padded_interval(a.start, a.end, padding_fraction, contig_length);
     let (left_b, right_b) = padded_interval(b.start, b.end, padding_fraction, contig_length);
     if left_a > right_b || left_b > right_a {
-        return false;
-    }
-    if !has_sample_overlap(a, b, min_sample_overlap) {
         return false;
     }
 
@@ -363,7 +340,6 @@ pub struct Defragmented {
 pub fn defragment(
     segments: &[Segment],
     padding_fraction: f64,
-    min_sample_overlap: f64,
     contig_length: i32,
 ) -> Vec<Defragmented> {
     let mut clusters: Vec<Vec<usize>> = Vec::new();
@@ -373,13 +349,7 @@ pub fn defragment(
             .enumerate()
             .filter(|(_, members)| {
                 members.iter().any(|member| {
-                    are_clusterable(
-                        &segments[*member],
-                        segment,
-                        padding_fraction,
-                        min_sample_overlap,
-                        contig_length,
-                    )
+                    are_clusterable(&segments[*member], segment, padding_fraction, contig_length)
                 })
             })
             .map(|(at, _)| at)

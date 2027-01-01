@@ -198,6 +198,7 @@ impl ReadThreadingGraph {
             return;
         }
         let k = self.kmer_size;
+        let bases = &self.bases[sequence.read..][..sequence.stop];
         let mut helper = ThreadingHelper {
             tracked: Vec::new(),
         };
@@ -205,25 +206,25 @@ impl ReadThreadingGraph {
         let Some(end) = sequence.stop.checked_sub(k) else {
             return;
         };
-        let Some(start) = (sequence.start..end)
-            .find(|&i| self.kmer_index.contains_key(&sequence.sequence[i..i + k]))
+        let Some(start) =
+            (sequence.start..end).find(|&i| self.kmer_index.contains_key(&bases[i..i + k]))
         else {
             return;
         };
         let mut last = self
-            .kmer_vertex(&sequence.sequence[start..start + k], true)
+            .kmer_vertex(&bases[start..start + k])
             .expect("a tracked k-mer");
         let mut rediscover = false;
         for i in start + 1..=end {
             let mut vertex = if !rediscover {
                 self.extend_junction_threading_by_one(
                     last,
-                    &sequence.sequence,
+                    bases,
                     i,
                     Some((&mut helper, &mut *trees)),
                 )
             } else {
-                self.kmer_vertex(&sequence.sequence[i..i + k], true)
+                self.kmer_vertex(&bases[i..i + k])
             };
             if vertex.is_none() && !rediscover {
                 // Recover the path if the way forward is unambiguous for up to k bases.
@@ -236,8 +237,7 @@ impl ReadThreadingGraph {
                 let mut j = i + 1;
                 while j <= end && j <= i + k {
                     let Some(t) = tentative else { break };
-                    tentative =
-                        self.extend_junction_threading_by_one(t, &sequence.sequence, j, None);
+                    tentative = self.extend_junction_threading_by_one(t, bases, j, None);
                     j += 1;
                 }
                 if tentative.is_some() {

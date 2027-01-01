@@ -18,7 +18,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::validate_variants::{
-    types_to_apply, validate_record, Arguments, OrderCheck, Record, ValidationError, ValidationType,
+    types_to_apply, validate_record, Arguments, Call, OrderCheck, Record, ValidationError,
+    ValidationType,
 };
 
 fn golden() -> String {
@@ -119,9 +120,11 @@ fn file(text: &str, label: &str) -> Vec<Record> {
                         .position(|key| *key == "GT")
                         .map(|at| values[at])
                         .unwrap_or("./.");
-                    call.split(['/', '|'])
-                        .map(|allele| allele.parse::<usize>().ok())
-                        .collect()
+                    let alleles = call.split(['/', '|']);
+                    Call {
+                        alleles: alleles.map(|allele| allele.parse().ok()).collect(),
+                        filtered: false,
+                    }
                 })
                 .collect();
             Record {
@@ -135,14 +138,11 @@ fn file(text: &str, label: &str) -> Vec<Record> {
                     names => names.split(';').map(|name| name.to_string()).collect(),
                 },
                 allele_counts: value("AC")
-                    .map(|text| {
-                        text.split(',')
-                            .filter_map(|part| part.parse().ok())
-                            .collect()
-                    })
+                    .map(|text| text.split(',').map(str::to_string).collect())
                     .unwrap_or_default(),
-                allele_number: value("AN").and_then(|text| text.parse().ok()),
-                genotypes,
+                allele_number: value("AN").map(str::to_string),
+                allele_frequency_values: value("AF").map_or(0, |text| text.split(',').count()),
+                genotypes: Ok(genotypes),
                 qual: field[5].parse().ok(),
                 variant_type: variant_type(field[3], field[4]),
                 // `sortedString`, which the message prints, is the keys in order.

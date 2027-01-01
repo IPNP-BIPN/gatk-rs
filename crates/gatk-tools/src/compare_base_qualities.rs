@@ -48,6 +48,8 @@ pub enum CompareError {
     DifferentCounts,
     /// Two reads whose quality arrays are different lengths.
     RaggedQualities(usize, usize),
+    /// A quality, or the bin of one, that is no row of the matrix.
+    OutOfBounds(i8),
     /// `--round-down-quantized` without `--static-quantized-quals`.
     RoundDownAlone,
     /// `--throw-on-diff` and the matrix has an off-diagonal entry, after the report, given here,
@@ -68,6 +70,9 @@ impl CompareError {
             CompareError::RaggedQualities(first, second) => format!(
                 "The length of the quality scores are not the same for read {first},{second}"
             ),
+            CompareError::OutOfBounds(index) => {
+                format!("Index {index} out of bounds for length {DIMENSION}")
+            }
             CompareError::RoundDownAlone => {
                 "Argument round-down-quantized has a bad value: true. This option can only be used \
                  if static-quantized-quals is also used."
@@ -80,11 +85,15 @@ impl CompareError {
     }
 }
 
-/// `CompareMatrix`: the raw counts and the binned ones, filled together.
+/// A count for each pair of qualities.
+type Counts = [[i64; DIMENSION]; DIMENSION];
+
+/// `CompareMatrix`: the raw counts, and the binned ones made from them.
 pub struct CompareMatrix {
     bin: Vec<u8>,
-    matrix: Vec<Vec<i64>>,
-    binned: Vec<Vec<i64>>,
+    /// Counts to be summed. A quality is most often followed by the same one, and an addition to
+    /// the cell just added to waits for it.
+    lanes: Vec<Counts>,
 }
 
 impl CompareMatrix {
@@ -95,8 +104,7 @@ impl CompareMatrix {
     pub fn new(binning: &[u8]) -> CompareMatrix {
         CompareMatrix {
             bin: binning.to_vec(),
-            matrix: vec![vec![0; DIMENSION]; DIMENSION],
-            binned: vec![vec![0; DIMENSION]; DIMENSION],
+            lanes: vec![[[0; DIMENSION]; DIMENSION]; 4],
         }
     }
 
@@ -105,27 +113,69 @@ impl CompareMatrix {
         if first.len() != second.len() {
             return Err(CompareError::RaggedQualities(first.len(), second.len()));
         }
-        for (&a, &b) in first.iter().zip(second.iter()) {
-            self.matrix[a as usize][b as usize] += 1;
-            self.binned[self.bin[a as usize] as usize][self.bin[b as usize] as usize] += 1;
+        let within = |quality: &u8| usize::from(*quality) < DIMENSION;
+        // The bins are the caller's to choose, so each is looked at only where one is out of range.
+        if !(first.iter().all(within) && second.iter().all(within))
+            || !self.bin[..DIMENSION].iter().all(within)
+        {
+            self.refuse_out_of_bounds(first, second)?;
+        }
+        let lanes: &mut [Counts; 4] = self.lanes.as_mut_slice().try_into().expect("four lanes");
+        for (at, (&a, &b)) in first.iter().zip(second).enumerate() {
+            lanes[at % 4][a as usize][b as usize] += 1;
         }
         Ok(())
     }
 
+    /// What `mat[first][second]++` then `binnedMat[bin[first]][bin[second]]++` index past, base by
+    /// base.
+    fn refuse_out_of_bounds(&self, first: &[u8], second: &[u8]) -> Result<(), CompareError> {
+        let row = |quality: u8| match usize::from(quality) < DIMENSION {
+            true => Ok(usize::from(quality)),
+            false => Err(CompareError::OutOfBounds(quality as i8)),
+        };
+        for (a, b) in first.iter().zip(second) {
+            let (a, b) = (row(*a)?, row(*b)?);
+            row(self.bin[a])?;
+            row(self.bin[b])?;
+        }
+        Ok(())
+    }
+
+    /// The raw counts.
+    fn matrix(&self) -> Vec<Vec<i64>> {
+        (0..DIMENSION)
+            .map(|a| {
+                (0..DIMENSION)
+                    .map(|b| self.lanes.iter().map(|lane| lane[a][b]).sum())
+                    .collect()
+            })
+            .collect()
+    }
+
     /// `hasNonDiagonalElements`, which is what decides the tool's exit code.
     pub fn has_non_diagonal_elements(&self) -> bool {
-        (0..DIMENSION).any(|i| (0..DIMENSION).any(|j| i != j && self.matrix[i][j] != 0))
+        let matrix = self.matrix();
+        (0..DIMENSION).any(|i| (0..DIMENSION).any(|j| i != j && matrix[i][j] != 0))
     }
 
     /// `printOutput`: the summary and the matrix, raw then binned.
     pub fn to_text(&self) -> String {
+        let matrix = self.matrix();
+        let mut binned = vec![vec![0; DIMENSION]; DIMENSION];
+        for (a, row) in matrix.iter().enumerate() {
+            // Only what was counted has to have a bin.
+            for (b, count) in row.iter().enumerate().filter(|(_, count)| **count != 0) {
+                binned[self.bin[a] as usize][self.bin[b] as usize] += count;
+            }
+        }
         let mut out = String::new();
-        out.push_str(&summary(&self.matrix, "CompareMatrix"));
+        out.push_str(&summary(&matrix, "CompareMatrix"));
         out.push('\n');
-        out.push_str(&full_matrix(&self.matrix, "CompareMatrix"));
-        out.push_str(&summary(&self.binned, "CompareMatrix-binned"));
+        out.push_str(&full_matrix(&matrix, "CompareMatrix"));
+        out.push_str(&summary(&binned, "CompareMatrix-binned"));
         out.push('\n');
-        out.push_str(&full_matrix(&self.binned, "CompareMatrix-binned"));
+        out.push_str(&full_matrix(&binned, "CompareMatrix-binned"));
         out
     }
 }

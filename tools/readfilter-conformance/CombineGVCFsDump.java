@@ -82,8 +82,8 @@ public class CombineGVCFsDump {
         final String text = String.join("\n", lines);
         System.out.printf("vcf\t%s=%s%n", sample, ReferenceQueryDump.escape(text));
         final Path path = write(dir, sample + ".g.vcf", text);
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(path.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(path.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(path,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(path);
         return path;
     }
 

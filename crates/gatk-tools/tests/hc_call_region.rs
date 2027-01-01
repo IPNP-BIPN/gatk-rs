@@ -14,7 +14,7 @@ use gatk_engine::java_random::JavaRandom;
 use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PairHmmLikelihoodEngine};
 use gatk_engine::smith_waterman::SmithWatermanJavaAligner;
 use gatk_tools::genotyping_engine::{Configuration, GenotypingEngine, SubsetMethod};
-use gatk_tools::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
+use gatk_tools::hc_genotyping::{CallAnnotator, Features, HcGenotypingArguments};
 use gatk_tools::hc_region::{
     call_region, haplotype_caller_assembler, CallRegionContext, RegionAssemblyArguments,
 };
@@ -89,7 +89,7 @@ fn run(reference: &[u8], case: &[&str], reads: &[Vec<&str>]) -> Vec<String> {
     let context = CallRegionContext {
         header: &header,
         samples: &samples,
-        contig_bases: reference,
+        contig_bases: gatk_engine::reference::ContigBases::Whole(reference),
         assembly: &RegionAssemblyArguments::default(),
         assembler: &assembler,
         aligner: &SmithWatermanJavaAligner,
@@ -152,7 +152,7 @@ fn run(reference: &[u8], case: &[&str], reads: &[Vec<&str>]) -> Vec<String> {
         &mut engine,
         Some(CallAnnotator {
             engine: &annotator,
-            resources: &Default::default(),
+            resources: Features::InTurn(&Default::default()),
             random: &mut random,
         }),
     )

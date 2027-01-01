@@ -5,7 +5,8 @@
 //! Szabolcs Nagy's `logf`/`log` (ARM optimized-routines, MIT OR Apache-2.0). The `log`/`logf` here
 //! are the `-mfma` builds the ifunc picks on any host with FMA and AVX2, so every `mul_add` below
 //! is a `vfmadd` in that build and every plain `*`/`+` is a separate rounding.
-//! Only what GKL reaches is ported: positive normal inputs, which `log10` maps onto [0.5, 2).
+//! Only what GKL reaches is ported: positive inputs, normal for `log10f`; `log10` maps them onto
+//! [0.5, 2), and takes zero and the subnormals the partially determined kernel can end on.
 
 // glibc 2.35 __logf_data (FMA build reads tab, ln2, poly).
 const LOGF_TAB: [(u64, u64); 16] = [
@@ -288,15 +289,47 @@ pub fn log10(x: f64) -> f64 {
     if !x.is_finite() {
         return x + x;
     }
-    let hx = x.to_bits() as i64;
-    debug_assert!(
-        (0x0010_0000_0000_0000..0x7ff0_0000_0000_0000).contains(&hx),
-        "log10({x}) is outside what GKL reaches"
-    );
-    let k = (hx >> 52) - 1023;
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    // A subnormal is scaled by 2^54 first.
+    let (scaled, below) = if x < f64::MIN_POSITIVE {
+        (x * f64::from_bits(0x4350_0000_0000_0000), 54)
+    } else {
+        (x, 0)
+    };
+    let hx = scaled.to_bits() as i64;
+    debug_assert!(hx > 0, "log10({x}) is outside what GKL reaches");
+    let k = (hx >> 52) - 1023 - below;
     let i = ((k as u64) >> 63) as i64;
     let m = f64::from_bits(((hx & 0x000f_ffff_ffff_ffff) | ((0x3ff - i) << 52)) as u64);
     let y = (k + i) as f64;
     let z = y * LOG10_2LO + IVLN10 * log(m);
     z + y * LOG10_2HI
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log10;
+
+    /// A subnormal is scaled before its exponent is read. The bits are `x86-validation.yml`'s to
+    /// check; here, that the scaling is undone.
+    #[test]
+    fn a_subnormal_has_its_own_logarithm() {
+        for x in [
+            5e-324,
+            1e-320,
+            2.2e-308,
+            f64::MIN_POSITIVE,
+            3e-308,
+            0.5,
+            7e300,
+        ] {
+            let (ours, theirs) = (log10(x), x.log10());
+            assert!(
+                (ours - theirs).abs() < 1e-12,
+                "log10({x}): {ours}, {theirs}"
+            );
+        }
+    }
 }

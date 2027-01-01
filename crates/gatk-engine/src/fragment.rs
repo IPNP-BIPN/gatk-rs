@@ -45,6 +45,7 @@
 
 use crate::java_hash::{hash_map_order, string_hash_code};
 use htsjdk_bam::record::BamRecord;
+use std::sync::Arc;
 
 /// `Fragment`: one read or a pair, with the interval spanning them.
 ///
@@ -64,8 +65,9 @@ pub struct Fragment {
     pub start: i32,
     /// Last reference position covered, inclusive.
     pub end: i32,
-    /// One or two reads, in the order they appeared in the sample.
-    pub reads: Vec<BamRecord>,
+    /// One or two reads, in the order they appeared in the sample. Shared by the fragment's copies,
+    /// one of which goes with every table of likelihoods made from another.
+    pub reads: Arc<[BamRecord]>,
 }
 
 /// What fragment construction refuses.
@@ -101,27 +103,27 @@ impl Fragment {
     /// end precedes its start (an unmapped one carrying a position) would otherwise build an
     /// interval whose constructor rejects it. The port keeps both applications so the same inputs
     /// survive.
-    pub fn create(reads: &[BamRecord]) -> Result<Fragment, FragmentError> {
+    pub fn create(reads: &[&BamRecord]) -> Result<Fragment, FragmentError> {
+        // The fragment outlives the caller's reads, so it keeps copies of its own.
+        let copies = || reads.iter().copied().cloned().collect();
         // `match` on the length, which is Java's `switch` but required to cover every case. The
         // final arm binds the length to `found` and so covers three and above.
         match reads.len() {
             0 => Err(FragmentError::NoReads),
             1 => {
-                let read = &reads[0];
+                let read = reads[0];
                 let end = read_end(read);
                 Ok(Fragment {
                     contig_index: read.reference_index,
                     // The double clamp described above, for the single-read case.
                     start: read.alignment_start.min(end),
                     end: read.alignment_start.max(end),
-                    // `.to_vec()` copies the borrowed slice into an owned list, because the
-                    // fragment outlives the caller's array.
-                    reads: reads.to_vec(),
+                    reads: copies(),
                 })
             }
             2 => {
                 // Destructuring: one line binds both reads instead of two indexed lookups.
-                let (left, right) = (&reads[0], &reads[1]);
+                let (left, right) = (reads[0], reads[1]);
                 let start = left.alignment_start.min(right.alignment_start);
                 let end = read_end(left).max(read_end(right));
                 Ok(Fragment {
@@ -131,7 +133,7 @@ impl Fragment {
                     contig_index: left.reference_index,
                     start: start.min(end),
                     end: start.max(end),
-                    reads: reads.to_vec(),
+                    reads: copies(),
                 })
             }
             found => Err(FragmentError::TooManyReads { found }),
@@ -148,22 +150,22 @@ impl Fragment {
     /// already summed the likelihoods of the **whole** group by the time this runs. A group of three
     /// reads therefore yields a two-read fragment carrying a three-read likelihood. The conformance
     /// golden carries that pair of rows, and no reading of either source alone establishes it.
-    pub fn create_and_avoid_failure(reads: &[BamRecord]) -> Result<Fragment, FragmentError> {
+    pub fn create_and_avoid_failure(reads: &[&BamRecord]) -> Result<Fragment, FragmentError> {
         if reads.len() <= 2 {
             return Fragment::create(reads);
         }
-        // `.filter(...)` keeps the reads for which the closure is true; `.cloned()` copies each one
-        // out of the borrow; `.collect()` gathers them. The type annotation on the binding tells
+        // `.copied()` copies the borrows, not the reads; `.filter(...)` keeps those for which the
+        // closure is true; `.collect()` gathers them. The type annotation on the binding tells
         // `collect` what to build.
-        let primary: Vec<BamRecord> = reads
+        let primary: Vec<&BamRecord> = reads
             .iter()
+            .copied()
             .filter(|read| {
                 let flags = read.flags;
                 // Bit 0x400 marks a PCR or optical duplicate, 0x100 a secondary alignment, 0x800 a
                 // supplementary one. A read is primary when it has none of the three.
                 flags & 0x400 == 0 && flags & 0x100 == 0 && flags & 0x800 == 0
             })
-            .cloned()
             .collect();
         if primary.len() > 2 {
             // "Using two reads randomly to combine as a fragment", which takes the first two.
@@ -272,7 +274,7 @@ mod tests {
         // 0x41 is paired and first-of-pair; 0x81 is paired and second. The second read starts at
         // 200 and covers ten bases, so the pair ends at 209.
         let fragment =
-            Fragment::create(&[read("r", 0x41, 100), read("r", 0x81, 200)]).expect("a fragment");
+            Fragment::create(&[&read("r", 0x41, 100), &read("r", 0x81, 200)]).expect("a fragment");
         assert_eq!((fragment.start, fragment.end), (100, 209));
     }
 

@@ -14,13 +14,18 @@
 //! back onto a builder that still holds the original, so `MIN_DP` survives. Only a genotype
 //! `makeGenotypeCall` stripped (a GQ-0, DP-0 reference call) loses it.
 
+use gatk_annotation::allele_specific_site_statistics::parse_qual_list;
 use gatk_annotation::catalogue;
 use gatk_engine::genotype_index::genotype_count;
 use gatk_engine::java_random::JavaRandom;
+use gatk_engine::variant_getters::attribute_value_to_int_array;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::as_int_list;
+use htsjdk_vcf::genotype_likelihoods::parse_java_double;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
+use crate::genotype_gvcfs::{allele_specific_quals, attribute, attribute_int, finalize_raw_data};
 use crate::genotyping_engine::{make_genotype_call, EngineError, SubsetMethod};
 use crate::reference_confidence_merger::value_to_string;
 
@@ -50,13 +55,6 @@ fn is_span_del(allele: &Allele) -> bool {
     !allele.is_reference() && allele.display_string() == htsjdk_vcf::allele::SPAN_DEL_STRING
 }
 
-fn attribute<'a>(vc: &'a VariantContext, key: &str) -> Option<&'a Value> {
-    vc.attributes
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
-}
-
 fn put(vc: &mut VariantContext, key: &str, value: Value) {
     match vc.attributes.iter_mut().find(|(name, _)| name == key) {
         Some((_, slot)) => *slot = value,
@@ -68,63 +66,44 @@ fn remove(vc: &mut VariantContext, key: &str) {
     vc.attributes.retain(|(name, _)| name != key);
 }
 
-fn number_format(text: &str) -> EngineError {
-    EngineError::Runtime {
-        class: "java.lang.NumberFormatException".to_string(),
-        message: format!("For input string: \"{text}\""),
-    }
-}
-
-/// `getAttributeAsInt(key, default)`.
-fn attribute_int(vc: &VariantContext, key: &str, default: i64) -> Result<i64, EngineError> {
-    match attribute(vc, key) {
-        None | Some(Value::Missing) => Ok(default),
-        Some(Value::Int(value)) => Ok(*value),
-        Some(other) => {
-            let text = value_to_string(other);
-            text.trim().parse().map_err(|_| number_format(&text))
-        }
-    }
-}
-
-/// `getAttributeAsIntList(key, 0)`.
-fn attribute_int_list(vc: &VariantContext, key: &str) -> Result<Vec<i64>, EngineError> {
-    let values: Vec<String> = match attribute(vc, key) {
-        None => Vec::new(),
-        Some(Value::List(values)) => values.iter().map(value_to_string).collect(),
-        Some(other) => value_to_string(other)
-            .split(',')
-            .map(str::to_string)
-            .collect(),
-    };
-    values
-        .iter()
-        .map(|text| {
-            if text.trim() == "." {
-                Ok(0)
-            } else {
-                text.trim().parse().map_err(|_| number_format(text))
-            }
-        })
-        .collect()
-}
-
 /// `RMSMappingQuality.finalizeRawMQ(vc)`.
 pub fn finalize_raw_mq(vc: &VariantContext) -> Result<VariantContext, EngineError> {
     let Some(raw) = attribute(vc, "RAW_MQandDP").map(value_to_string) else {
-        if attribute(vc, "MQ_DP").is_some() {
-            return Err(EngineError::Limitation(
-                "the deprecated MQ_DP and RAW_MQ keys are not ported for GnarlyGenotyper."
-                    .to_string(),
-            ));
+        if attribute(vc, "MQ_DP").is_none() {
+            return Ok(vc.clone());
         }
-        return Ok(vc.clone());
+        // `getAttributeAsInt(MQ_DP, ..)`, then `parseDeprecatedRawDataString(RAW_MQ)`: the first
+        // comma-separated value.
+        // shortcut: MQ_DP=0 (an Infinity MQ) is not measured against GATK; upgrade when a GVCF
+        // carries it.
+        let num_of_reads = attribute_int(vc, "MQ_DP", 0)?;
+        let deprecated = attribute(vc, "RAW_MQ")
+            .map(value_to_string)
+            .ok_or_else(|| EngineError::Runtime {
+                class: "java.lang.NullPointerException".to_string(),
+                message: "Cannot invoke \"String.split(String)\" because \"rawDataString\" is null"
+                    .to_string(),
+            })?;
+        let square_sum = parse_java_double(deprecated.split(',').next().unwrap_or_default())
+            .ok_or_else(|| EngineError::Runtime {
+                class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
+                    .to_string(),
+                message: format!("Bad input: malformed RAW_MQ annotation: {deprecated}"),
+            })?;
+        let mut out = vc.clone();
+        remove(&mut out, "RAW_MQ");
+        remove(&mut out, "RAW_MQandDP");
+        put(
+            &mut out,
+            "MQ",
+            Value::Str(gatk_annotation::mapping_quality::rms_from_deprecated(
+                square_sum,
+                num_of_reads,
+            )),
+        );
+        return Ok(out);
     };
-    let (square_sum, depth) = gatk_annotation::mapping_quality::parse_raw_data_string(&raw)
-        .map_err(|error| EngineError::Runtime {
-            class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput".to_string(),
-            message: format!("{error:?}"),
-        })?;
+    let (square_sum, depth) = gatk_annotation::mapping_quality::parse_raw_data_string(&raw)?;
     let mut out = vc.clone();
     remove(&mut out, "RAW_MQ");
     remove(&mut out, "RAW_MQandDP");
@@ -138,29 +117,6 @@ pub fn finalize_raw_mq(vc: &VariantContext) -> Result<VariantContext, EngineErro
         );
     }
     Ok(out)
-}
-
-/// `AS_QualByDepth.parseQualList(vc)` summed, for a site with `AS_QUALapprox` alone.
-fn allele_specific_qual_sum(vc: &VariantContext) -> Result<f64, EngineError> {
-    let text = attribute(vc, "AS_QUALapprox")
-        .map(value_to_string)
-        .unwrap_or_default();
-    let values: Vec<&str> = text.split('|').collect();
-    if values.len() != vc.alleles.len() {
-        return Err(EngineError::Runtime {
-            class: "java.lang.IllegalStateException".to_string(),
-            message: "Number of AS_QUALapprox values doesn't match the number of alleles in the \
-                      variant context."
-                .to_string(),
-        });
-    }
-    let mut sum = 0i64;
-    for value in &values[1..] {
-        if !value.is_empty() {
-            sum += value.parse::<i64>().map_err(|_| number_format(value))?;
-        }
-    }
-    Ok(sum as f64)
 }
 
 /// `trimASAnnotation`: the entries of `key` at the target alternates' positions among `vc`'s.
@@ -199,7 +155,7 @@ fn trim_as_annotation(vc: &VariantContext, targets: &[Allele], key: &str) -> Val
     Value::Str(trimmed.join(","))
 }
 
-/// `getSBFieldAsIntArray`.
+/// `getSBFieldAsIntArray`, whose `split` drops the empty counts at the end.
 fn sb_counts(genotype: &Genotype) -> Result<Vec<i32>, EngineError> {
     let Some((_, value)) = genotype.extended.iter().find(|(key, _)| key == "SB") else {
         return Ok(Vec::new());
@@ -212,7 +168,8 @@ fn sb_counts(genotype: &Genotype) -> Result<Vec<i32>, EngineError> {
             .join(","),
         other => value_to_string(other),
     };
-    text.split(',')
+    text.trim_end_matches(',')
+        .split(',')
         .map(|count| count.trim().parse::<i32>())
         .collect::<Result<_, _>>()
         .map_err(|_| EngineError::Runtime {
@@ -241,9 +198,12 @@ impl GnarlyEngine {
     ) -> Result<(Option<VariantContext>, Option<VariantContext>), EngineError> {
         let mut database = with_database.then(|| variant.clone());
         let qual_approx = if attribute(variant, "QUALapprox").is_some() {
-            attribute_int(variant, "QUALapprox", 0)? as f64
+            f64::from(attribute_int(variant, "QUALapprox", 0)?)
         } else if attribute(variant, "AS_QUALapprox").is_some() {
-            allele_specific_qual_sum(variant)?
+            let (quals, approx) = allele_specific_quals(variant);
+            let quals = quals.as_deref();
+            let quals = parse_qual_list(variant.alleles.len(), quals, approx.as_deref())?;
+            f64::from(quals.into_iter().fold(0, i32::wrapping_add))
         } else {
             0.0
         };
@@ -281,7 +241,18 @@ impl GnarlyEngine {
                 continue;
             }
             let finalized =
-                crate::genotype_gvcfs::finalize_raw_data(entry, &with_mq, variant, random)?;
+                finalize_raw_data(entry, &with_mq, variant, random, false).map_err(|error| {
+                    match error {
+                        EngineError::Runtime { .. } => EngineError::Runtime {
+                            class: "java.lang.IllegalStateException".to_string(),
+                            message: format!(
+                                "Something went wrong at position {}:{}:",
+                                variant.contig, variant.start
+                            ),
+                        },
+                        limitation => limitation,
+                    }
+                })?;
             for (key, value) in finalized {
                 match modified.iter_mut().find(|(name, _)| *name == key) {
                     Some((_, slot)) => *slot = value,
@@ -300,7 +271,7 @@ impl GnarlyEngine {
             put(
                 &mut builder,
                 "QD",
-                Value::Double(qual_approx / depth as f64),
+                Value::Double(qual_approx / f64::from(depth)),
             );
             builder.log10_p_error = qual_approx / -10.0 - jmath::math::log10(prior);
         }
@@ -358,11 +329,13 @@ impl GnarlyEngine {
                 put(database, "AN", Value::Int(called_alleles));
             }
         } else {
-            if attribute(variant, "SB_TABLE").is_some() {
-                let table = attribute_int_list(variant, "SB_TABLE")?;
-                for (slot, value) in sb_sum.iter_mut().zip(table) {
-                    *slot = value as i32;
-                }
+            let table = attribute(variant, "SB_TABLE");
+            if let Some(table) = attribute_value_to_int_array(table, "SB_TABLE", 0)? {
+                // `decodeSBBS` answers null for another length, which `FisherStrand` reads.
+                sb_sum = table.try_into().map_err(|_| EngineError::Runtime {
+                    class: "java.lang.NullPointerException".to_string(),
+                    message: "Cannot load from object array because \"table\" is null".to_string(),
+                })?;
             }
             if let Some(database) = database.as_mut() {
                 for key in ["AC", "AF", "AN"] {
@@ -374,10 +347,11 @@ impl GnarlyEngine {
             }
         }
         if attribute(variant, "RAW_GT_COUNT").is_some() || !variant.genotypes.is_empty() {
-            let mut genotype_counts: Vec<i64> = if attribute(variant, "RAW_GT_COUNT").is_some() {
-                attribute_int_list(variant, "RAW_GT_COUNT")?
-            } else {
-                raw_genotype_counts.to_vec()
+            let mut genotype_counts = match attribute(variant, "RAW_GT_COUNT") {
+                Some(counts) => {
+                    (as_int_list(Some(counts), 0)?.into_iter().map(i64::from)).collect()
+                }
+                None => raw_genotype_counts.to_vec(),
             };
             // `gtCounts.get(1)`, then `get(2)`: the first index the list does not reach.
             if genotype_counts.len() < 3 {
@@ -422,7 +396,7 @@ impl GnarlyEngine {
             }
         }
 
-        let table = gatk_annotation::strand_bias::decode_sbbs(&sb_sum);
+        let table = gatk_annotation::strand_bias::decode_sbbs(sb_sum);
         put(
             &mut builder,
             "FS",
@@ -510,8 +484,16 @@ impl GnarlyEngine {
         }
         let maximum_allele_count = vc.alleles.len();
         let concrete_alternates = maximum_allele_count.saturating_sub(2);
-        let mut out = Vec::with_capacity(vc.genotypes.len());
-        for g in vc.genotypes.iter() {
+        // The first look: a site under the floor never comes here, and is written as it was read.
+        let genotypes = vc
+            .genotypes
+            .try_get()
+            .map_err(|error| EngineError::Runtime {
+                class: error.class.to_string(),
+                message: error.message,
+            })?;
+        let mut out = Vec::with_capacity(genotypes.len());
+        for g in genotypes.iter() {
             let mut built = g.clone();
             if g.alleles.contains(&non_ref()) {
                 built.alleles = vec![Allele::no_call(); g.ploidy()];
@@ -578,6 +560,13 @@ impl GnarlyEngine {
             }
             if g.extended.iter().any(|(key, _)| key == "SB") {
                 let sb = sb_counts(g)?;
+                // `MathUtils.addToArrayInPlace`.
+                if sb.len() != sb_sum.len() {
+                    return Err(EngineError::Runtime {
+                        class: "java.lang.IllegalArgumentException".to_string(),
+                        message: "Arrays must have same length".to_string(),
+                    });
+                }
                 for (slot, value) in sb_sum.iter_mut().zip(sb) {
                     *slot += value;
                 }
@@ -622,4 +611,56 @@ fn second_smallest_minus_smallest(values: &[i32], default: i32) -> i32 {
         }
     }
     second.wrapping_sub(smallest)
+}
+
+#[cfg(test)]
+mod deprecated_mq_dp_tests {
+    use super::*;
+
+    fn finalized(info: &str) -> Result<VariantContext, EngineError> {
+        let vcf = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID=20,length=1000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n20\t10\t.\tA\tC\t.\t.\t{info}\n"
+        );
+        let vc = htsjdk_vcf::reader::read_vcf(&vcf)
+            .expect("the VCF")
+            .records
+            .remove(0);
+        finalize_raw_mq(&vc)
+    }
+
+    #[test]
+    fn sqrt_of_raw_mq_over_mq_dp_keeping_mq_dp() {
+        // sqrt(3600.5 / 10) = 18.97498..., unrounded here (GenotypeGVCFs rounds RAW_MQ first); only RAW_MQ goes.
+        let out = finalized("RAW_MQ=3600.50;MQ_DP=10").expect("finalized");
+        assert_eq!(
+            attribute(&out, "MQ").map(value_to_string).as_deref(),
+            Some("18.97")
+        );
+        assert!(attribute(&out, "RAW_MQ").is_none());
+        assert!(attribute(&out, "MQ_DP").is_some());
+    }
+
+    #[test]
+    fn a_malformed_raw_mq_is_bad_input() {
+        let Err(EngineError::Runtime { class, message }) = finalized("RAW_MQ=x;MQ_DP=10") else {
+            panic!("a refusal")
+        };
+        assert!(class.ends_with("UserException$BadInput"));
+        assert_eq!(message, "Bad input: malformed RAW_MQ annotation: x");
+    }
+
+    #[test]
+    fn a_multi_valued_raw_mq_is_refused_as_java_refuses_it() {
+        // The codec makes `3600.50,7` a List, `getAttributeAsString` renders it `[3600.50, 7]`,
+        // and `split(",")[0]` is `[3600.50`: GATK's "first value only" never parses.
+        let Err(EngineError::Runtime { message, .. }) = finalized("RAW_MQ=3600.50,7;MQ_DP=10")
+        else {
+            panic!("a refusal")
+        };
+        assert_eq!(
+            message,
+            "Bad input: malformed RAW_MQ annotation: [3600.50, 7]"
+        );
+    }
 }

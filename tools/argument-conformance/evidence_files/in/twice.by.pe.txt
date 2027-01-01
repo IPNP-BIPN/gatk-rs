@@ -1,0 +1,4 @@
+chr1	165	-	chr1	1186	+	alpha
+chr2	627	+	chr3	11179	-	zulu
+chr1	195	+	chr2	10332	+	alpha
+chr1	656	-	chr3	11391	-	bravo

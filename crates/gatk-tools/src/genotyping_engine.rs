@@ -31,10 +31,13 @@
 //! alleles kept. A hom-ref or no-call with a GQ of 0 is made a no-call first, and one with a DP of
 //! 0 as well loses everything but its name.
 
+use gatk_engine::caller_errors::AsException;
+use gatk_engine::java_exception::PORT_LIMITATION;
 use std::collections::VecDeque;
 
 use gatk_engine::allele_frequency_calculator::{AfCalculationResult, AlleleFrequencyCalculator};
 use gatk_engine::genotype_index::{canonical_genotypes, genotype_count, subsetted_pl_indices};
+use gatk_engine::subset_alleles::{parse_counts, subset_sac, values_at};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -61,9 +64,9 @@ pub struct Configuration {
     /// `--standard-min-confidence-threshold-for-calling`.
     pub standard_confidence_for_calling: f64,
     /// `--max-alternate-alleles`.
-    pub max_alternate_alleles: usize,
+    pub max_alternate_alleles: i32,
     /// `--sample-ploidy`.
-    pub sample_ploidy: usize,
+    pub sample_ploidy: i32,
     /// `--annotate-with-num-discovered-alleles`.
     pub annotate_number_of_alleles_discovered: bool,
     /// `OutputMode.EMIT_ALL_ACTIVE_SITES`, which forced output sets.
@@ -94,6 +97,57 @@ pub enum EngineError {
     Limitation(String),
 }
 
+impl AsException for EngineError {
+    fn exception(&self) -> String {
+        match self {
+            EngineError::Runtime { class, message } => {
+                format!("{}: {message}", crate::hc_region::qualified_class(class))
+            }
+            EngineError::Limitation(message) => format!("{PORT_LIMITATION}: {message}"),
+        }
+    }
+}
+
+impl From<gatk_engine::genotype_index::GenotypeIndexError> for EngineError {
+    fn from(error: gatk_engine::genotype_index::GenotypeIndexError) -> Self {
+        EngineError::Runtime {
+            class: error.java_class().to_string(),
+            message: error.message(),
+        }
+    }
+}
+
+impl From<gatk_annotation::heterozygosity::LikelihoodsTooShort> for EngineError {
+    fn from(error: gatk_annotation::heterozygosity::LikelihoodsTooShort) -> Self {
+        let (index, length) = (error.index, error.length);
+        gatk_engine::genotype_index::GenotypeIndexError::IndexOutOfBounds { index, length }.into()
+    }
+}
+
+/// Refusals that know the class and the message the reference throws.
+macro_rules! thrown_as_they_are {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for EngineError {
+            fn from(error: $error) -> Self {
+                EngineError::Runtime {
+                    class: error.class().to_string(),
+                    message: error.message(),
+                }
+            }
+        }
+    )*};
+}
+
+thrown_as_they_are!(
+    htsjdk_vcf::attributes::AttributeError,
+    gatk_engine::variant_getters::NonNumericValue,
+    gatk_annotation::mapping_quality::RawMqError,
+    gatk_annotation::allele_specific_rank_sum::AsRankSumError,
+    gatk_annotation::strand_bias::StrandBiasError,
+    gatk_annotation::allele_specific_strand_bias::AsStrandBiasError,
+    gatk_annotation::allele_specific_site_statistics::AsSiteStatisticError,
+);
+
 impl From<gatk_engine::allele_frequency_calculator::AfCalcError> for EngineError {
     fn from(error: gatk_engine::allele_frequency_calculator::AfCalcError) -> Self {
         EngineError::Runtime {
@@ -104,16 +158,24 @@ impl From<gatk_engine::allele_frequency_calculator::AfCalcError> for EngineError
 }
 
 /// The engine, with the upstream deletions it has emitted.
+#[derive(Clone)]
 pub struct GenotypingEngine {
     pub configuration: Configuration,
     calculator: AlleleFrequencyCalculator,
     /// `upstreamDeletionsLoc`: contig, start and end of each deletion emitted so far.
     upstream_deletions: VecDeque<(String, i64, i64)>,
+    /// Whether a `*` was met that none of them covers.
+    uncovered: bool,
     /// The genotype prior calculator HaplotypeCaller passes to `calculateGenotypes`; `None` for
     /// the tools that pass null.
     genotype_priors: Option<GenotypePriors>,
     /// `--use-posteriors-to-calculate-qual`.
     use_posteriors_to_calculate_qual: bool,
+}
+
+/// An `int[]` attribute.
+fn int_list(values: &[i32]) -> Value {
+    Value::List((values.iter().map(|value| Value::Int(i64::from(*value)))).collect())
 }
 
 fn is_span_del(allele: &Allele) -> bool {
@@ -128,17 +190,7 @@ fn is_no_call(genotype: &Genotype) -> bool {
     crate::reference_confidence_merger::is_no_call(genotype)
 }
 
-/// `GenotypeLikelihoods.GLsToPLs`: each likelihood less the maximum, times minus ten, rounded.
-pub fn pls_of(likelihoods: &[f64]) -> Vec<i32> {
-    let adjust = likelihoods
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    likelihoods
-        .iter()
-        .map(|gl| java_round((-10.0 * (gl - adjust)).min(i32::MAX as f64)) as i32)
-        .collect()
-}
+pub use gatk_engine::genotype_likelihood_calculator::gls_to_pls as pls_of;
 
 /// `MathUtils.scaleLogSpaceArrayForNumericalStability`: subtract the maximum.
 fn scale_log_space(values: &[f64]) -> Vec<f64> {
@@ -200,6 +252,8 @@ pub struct GenotypePriors {
     het: [f64; 4],
     hom: [f64; 4],
     diff: [f64; 4],
+    /// `assumingHW` refuses the SNP heterozygosity when a site first asks for a calculator.
+    refused: bool,
 }
 
 const PRIOR_REF: usize = 0;
@@ -223,18 +277,27 @@ impl GenotypePriors {
         for i in 0..4 {
             diff[i] = hom[i] - het[i];
         }
-        GenotypePriors { het, hom, diff }
+        GenotypePriors {
+            het,
+            hom,
+            diff,
+            refused: false,
+        }
     }
 
     /// `assumingHW(log10SnpHet, log10IndelHet)`: a hom is twice the het, and anything that is
     /// neither a SNP nor an indel takes the larger of the two.
     pub fn assuming_hw(log10_snp_het: f64, log10_indel_het: f64) -> Self {
         let other = gatk_engine::math_utils::java_max(log10_snp_het, log10_indel_het);
-        GenotypePriors::new(
-            (log10_snp_het, log10_snp_het * 2.0),
-            (log10_indel_het, log10_indel_het * 2.0),
-            (other, other * 2.0),
-        )
+        GenotypePriors {
+            // Not `> 0`: a NaN is refused too.
+            refused: !matches!(log10_snp_het, het if het <= 0.0),
+            ..GenotypePriors::new(
+                (log10_snp_het, log10_snp_het * 2.0),
+                (log10_indel_het, log10_indel_het * 2.0),
+                (other, other * 2.0),
+            )
+        }
     }
 
     /// `givenHetToHomRatio(log10SnpHet, log10IndelHet, log10OtherHet, hetHomRatio)`: each hom is
@@ -643,11 +706,16 @@ pub fn subset_alleles_with_priors(
                 })
         })
         .collect::<Result<_, _>>()?;
-    let index_error =
-        |error: gatk_engine::genotype_index::GenotypeIndexError| EngineError::Runtime {
-            class: error.java_class().to_string(),
-            message: error.message(),
-        };
+    // `getNewAlleleBasedReadCountAnnotation`: the reads of `<NON_REF>` are dropped, so that a merge
+    // does not count them again under other alleles.
+    let kept_non_ref = alleles_to_keep.iter().position(|a| *a == non_ref());
+    let kept_counts = |old: &[i32]| -> Result<Vec<i32>, EngineError> {
+        let mut new = values_at(old, kept.iter().copied())?;
+        if let Some(index) = kept_non_ref {
+            new[index] = 0;
+        }
+        Ok(new)
+    };
     let mut out = Vec::with_capacity(genotypes.len());
     for g in genotypes {
         let ploidy = if g.ploidy() > 0 {
@@ -655,8 +723,8 @@ pub fn subset_alleles_with_priors(
         } else {
             default_ploidy
         };
-        let indices = subsetted_pl_indices(ploidy, &kept).map_err(index_error)?;
-        let expected = genotype_count(ploidy, original_alleles.len()).map_err(index_error)?;
+        let indices = subsetted_pl_indices(ploidy, &kept)?;
+        let expected = genotype_count(ploidy, original_alleles.len())?;
 
         let mut new_likelihoods: Option<Vec<f64>> = None;
         let mut new_log10_gq = f64::NEG_INFINITY;
@@ -687,20 +755,9 @@ pub fn subset_alleles_with_priors(
             if !allele_based_length_annotations.contains(key) {
                 remapped.push((key.clone(), value.clone()));
             } else if key == "F1R2" || key == "F2R1" {
-                let counts: Vec<i32> = crate::reference_confidence_merger::value_to_string(value)
-                    .split(',')
-                    .map(|count| count.trim().parse().unwrap_or(0))
-                    .collect();
-                remapped.push((
-                    key.clone(),
-                    Value::List(
-                        kept.iter()
-                            .map(|index| {
-                                Value::Int(i64::from(counts.get(*index).copied().unwrap_or(0)))
-                            })
-                            .collect(),
-                    ),
-                ));
+                let old =
+                    parse_counts(&crate::reference_confidence_merger::value_to_string(value))?;
+                remapped.push((key.clone(), int_list(&kept_counts(&old)?)));
             } else if key == "AF" {
                 removed_allele_fraction = true;
             }
@@ -723,13 +780,22 @@ pub fn subset_alleles_with_priors(
             priors,
         )?;
 
-        if g.extended.iter().any(|(key, _)| key == "SAC") {
-            return Err(EngineError::Limitation(
-                "subsetting SAC to the alleles kept is not ported yet.".to_string(),
-            ));
+        if let Some((_, sac)) = g.extended.iter().find(|(key, _)| key == "SAC") {
+            use crate::reference_confidence_merger::value_to_string;
+            // A list is the `int[]` of an earlier subsetting, the text what the file holds.
+            // shortcut: a BCF's list is subset too, where GATK refuses it ("Unexpected SAC type").
+            let text = match sac {
+                Value::List(counts) => {
+                    (counts.iter().map(value_to_string).collect::<Vec<_>>()).join(",")
+                }
+                text => value_to_string(text),
+            };
+            let counts = subset_sac(&text, original_alleles.len(), &kept)?;
+            built.extended.retain(|(key, _)| key != "SAC");
+            built.extended.push(("SAC".to_string(), int_list(&counts)));
         }
         if let (Some(ad), true) = (&g.ad, built.ad.is_some()) {
-            let new_ad: Vec<i32> = kept.iter().map(|index| ad[*index]).collect();
+            let new_ad = kept_counts(ad)?;
             // "if we have recalculated AD and the original genotype had AF but was then removed,
             // then recalculate AF based on AD counts", without the reference's entry.
             if removed_allele_fraction {
@@ -847,6 +913,7 @@ impl GenotypingEngine {
             configuration,
             calculator,
             upstream_deletions: VecDeque::new(),
+            uncovered: false,
             genotype_priors: None,
             use_posteriors_to_calculate_qual: false,
         }
@@ -872,6 +939,48 @@ impl GenotypingEngine {
                 .filter(|g| !(is_no_call(g) || is_hom_ref(g)))
                 .all(|g| g.pl.is_some())
             && vc.genotypes.iter().any(|g| g.pl.is_some()))
+    }
+
+    /// The engine without the deletions it has emitted, for a region genotyped before those ahead
+    /// of it are.
+    pub fn apart(&self) -> GenotypingEngine {
+        GenotypingEngine {
+            upstream_deletions: VecDeque::new(),
+            uncovered: false,
+            ..self.clone()
+        }
+    }
+
+    /// Whether what an engine [`Self::apart`] answered could change with the deletions emitted in
+    /// earlier regions: more of them only keep a `*` it dropped.
+    pub fn is_unsure(&self) -> bool {
+        self.uncovered
+    }
+
+    /// Whether no deletion it emitted reaches `start` of `contig`.
+    pub fn is_behind(&self, contig: &str, start: i64) -> bool {
+        !(self.upstream_deletions.iter()).any(|(c, _, end)| c == contig && *end >= start)
+    }
+
+    /// Forgets what the last site left, the deletions it emitted at `start` of `contig` and whether
+    /// it [`is_unsure`](Self::is_unsure): it will be answered again.
+    pub fn forget(&mut self, contig: &str, start: i64) {
+        self.uncovered = false;
+        self.upstream_deletions
+            .retain(|(c, at, _)| c != contig || *at != start);
+    }
+
+    /// Takes in the deletions `next`, an engine [`Self::apart`], emitted in the region after.
+    pub fn follow(&mut self, next: GenotypingEngine) {
+        // Those `record_deletions` drops at the first of its sites.
+        if let Some((contig, start, _)) = next.upstream_deletions.front() {
+            while (self.upstream_deletions.front())
+                .is_some_and(|(c, _, end)| c != contig || end < start)
+            {
+                self.upstream_deletions.pop_front();
+            }
+        }
+        self.upstream_deletions.extend(next.upstream_deletions);
     }
 
     /// `recordDeletions`.
@@ -959,18 +1068,38 @@ impl GenotypingEngine {
         vc: &VariantContext,
         forced: &[Allele],
     ) -> Result<Option<VariantContext>, EngineError> {
+        // The calculator is made for each site, before the call.
+        if (self.genotype_priors.as_ref()).is_some_and(|priors| priors.refused) {
+            return Err(EngineError::Runtime {
+                class: "java.lang.IllegalArgumentException".to_string(),
+                message: "snp-het in log10 scale must be 0 or a negative".to_string(),
+            });
+        }
         if Self::cannot_be_genotyped(vc) || vc.genotypes.is_empty() {
             return Ok(None);
         }
-        let default_ploidy = self.configuration.sample_ploidy;
+        let configured_ploidy = self.configuration.sample_ploidy;
+        let default_ploidy = configured_ploidy.max(0) as usize;
+        let refused = |message: String| EngineError::Runtime {
+            class: "java.lang.IllegalArgumentException".to_string(),
+            message,
+        };
         // The reduction to `--max-alternate-alleles`: the AF calculation sees only the most likely
         // alternates, with the genotypes matched to them, while everything after it still reads
         // the ORIGINAL record.
-        let (reduced_alleles, reduced_genotypes) = if self.configuration.max_alternate_alleles
-            < vc.alleles.len() - 1
-        {
-            let keep =
-                most_likely_alleles(vc, default_ploidy, self.configuration.max_alternate_alleles)?;
+        let most = self.configuration.max_alternate_alleles;
+        let (reduced_alleles, reduced_genotypes) = if most < vc.alleles.len() as i32 - 1 {
+            if configured_ploidy <= 0 {
+                return Err(refused(format!(
+                    "default ploidy must be > 0 but defaultPloidy={configured_ploidy}"
+                )));
+            }
+            if most <= 0 {
+                return Err(refused(format!(
+                    "numAltAllelesToKeep must be > 0, but numAltAllelesToKeep={most}"
+                )));
+            }
+            let keep = most_likely_alleles(vc, default_ploidy, most as usize)?;
             let genotypes = if keep.len() == 1 {
                 subset_to_ref_only(vc, default_ploidy)
             } else {
@@ -986,6 +1115,11 @@ impl GenotypingEngine {
         } else {
             (vc.alleles.clone(), vc.genotypes.to_vec())
         };
+        // `getMaxPloidy(defaultPloidy)`.
+        if configured_ploidy < 0 {
+            let message = "defaultPloidy must be greater than or equal to 0";
+            return Err(refused(message.to_string()));
+        }
         let result = self.calculator.calculate_with_ploidy(
             &vc.contig,
             vc.start,
@@ -993,6 +1127,16 @@ impl GenotypingEngine {
             &reduced_genotypes,
             default_ploidy,
         )?;
+        self.uncovered |=
+            reduced_alleles.iter().any(is_span_del) && !self.is_covered_by_deletion(vc);
+        // `passesThreshold`, asked of each alternate; a NaN is refused too.
+        let threshold = self.configuration.standard_confidence_for_calling;
+        if reduced_alleles.len() > 1 && !matches!(threshold, qual if qual >= 0.0) {
+            return Err(refused(format!(
+                "qual must be >= 0.0 but got {}",
+                gatk_engine::tsv_table::java_double_to_string(threshold)
+            )));
+        }
         let (alternatives, mle_counts, monomorphic) =
             self.output_allele_subset(&result, &reduced_alleles, vc, forced);
 
@@ -1207,5 +1351,41 @@ fn extract_p_no_alt(alleles: &[Allele], genotype: &Genotype) -> f64 {
             gatk_engine::math_utils::java_max(0.0, phred_sum(&non_variant))
                 - gatk_engine::math_utils::java_max(0.0, phred_sum(&posteriors))
         }
+    }
+}
+
+#[cfg(test)]
+mod subset_alleles_tests {
+    use super::*;
+
+    /// The reads of `<NON_REF>` go to no allele of the subset.
+    #[test]
+    fn the_reads_of_non_ref_are_dropped() {
+        let allele = |text: &str, reference| Allele::create(text.as_bytes(), reference).unwrap();
+        let alleles = [
+            allele("G", true),
+            allele("T", false),
+            allele("C", false),
+            non_ref(),
+        ];
+        let mut genotype = Genotype::new("s", vec![alleles[0].clone(), alleles[2].clone()]);
+        genotype.ad = Some(vec![35, 4, 7, 2]);
+        genotype.extended = vec![("F1R2".to_string(), Value::Str("20,1,4,2".to_string()))];
+        let kept = [alleles[0].clone(), alleles[2].clone(), alleles[3].clone()];
+        let subset = subset_alleles_with_length_annotations(
+            &[genotype],
+            2,
+            &alleles,
+            &kept,
+            SubsetMethod::BestMatchToOriginal,
+            &["F1R2".to_string()],
+        )
+        .unwrap();
+        assert_eq!(subset[0].ad, Some(vec![35, 7, 0]));
+        let counts = [20, 4, 0].map(Value::Int).to_vec();
+        assert_eq!(
+            subset[0].extended,
+            [("F1R2".to_string(), Value::List(counts))]
+        );
     }
 }

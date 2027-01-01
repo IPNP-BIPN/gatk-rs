@@ -394,11 +394,20 @@ fn known_site_edges_are_the_references() {
             end,
         };
         let covered: String = calculate_known_sites(&record, &[site])
+            .expect("a site")
             .iter()
             .map(|&b| if b { '1' } else { '0' })
             .collect();
         assert_eq!(covered, expected, "{cigar} at 100, site {start}-{end}");
     }
+    let reversed = SimpleInterval {
+        contig: "chr1".to_string(),
+        start: 105,
+        end: 103,
+    };
+    let refused = calculate_known_sites(&read("r", "10M", 100, "AAAAAAAAAA", 0), &[reversed])
+        .expect_err("Arrays.fill takes no such range");
+    assert_eq!(refused.message(), "fromIndex(5) > toIndex(4)");
 }
 
 /// An `N` moves the reference cursor and not the read's. The corpus's reference repeats `ACGT`,
@@ -477,4 +486,41 @@ fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
             .sum();
         assert_eq!(leaves == 0, flags != 0, "flags {flags:#x}: {leaves}");
     }
+}
+
+/// `resetOriginalBaseQualities`: with `--use-original-qualities` a read is counted at its `OQ`, as
+/// a read that carries those qualities is, and one with no or an empty `OQ` keeps its own.
+#[test]
+fn the_original_qualities_are_the_ones_counted() {
+    let reference = "ACGTACGTACGTACGT";
+    let header = header(reference);
+    let counted = |use_original_base_qualities, read: &BamRecord| {
+        let arguments = EngineArguments {
+            use_original_base_qualities,
+            ..EngineArguments::default()
+        };
+        let mut engine = BaseRecalibrationEngine::new(arguments, &header).unwrap();
+        engine
+            .process_read(read, &header, reference.as_bytes(), &[])
+            .unwrap();
+        // The tables hold no count at all before this.
+        engine.finalize_data().unwrap();
+        engine.tables
+    };
+    let plain = read("x", "10M", 1, "ACGTTCGTAC", 0);
+    let with_oq = |oq: &str| {
+        let mut read = plain.clone();
+        read.tags
+            .insert(Tag::new(b"OQ"), TagValue::Str(oq.to_string()));
+        read
+    };
+    let mut at_forty = plain.clone();
+    at_forty.base_qualities = vec![40; 10];
+    assert_eq!(
+        counted(true, &with_oq("IIIIIIIIII")),
+        counted(false, &at_forty)
+    );
+    assert_ne!(counted(false, &at_forty), counted(false, &plain));
+    assert_eq!(counted(true, &with_oq("")), counted(false, &plain));
+    assert_eq!(counted(true, &plain), counted(false, &plain));
 }

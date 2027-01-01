@@ -43,17 +43,17 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 
 /// `maxTrackedFragmentLength`, which `CalcMetadataSpark` fixes.
-pub const MAX_TRACKED_FRAGMENT_LENGTH: usize = 10000;
+pub const MAX_TRACKED_FRAGMENT_LENGTH: i32 = 10000;
 
 /// `FindBreakpointEvidenceSparkArgumentCollection`'s defaults: `CalcMetadataSpark` builds one and
 /// sets nothing.
 /// `SVReadFilter`'s arguments and the histogram's size, whose defaults are `CalcMetadataSpark`'s.
 #[derive(Debug, Clone, Copy)]
 pub struct MetadataArguments {
-    pub min_evidence_mapq: u8,
+    pub min_evidence_mapq: i32,
     pub min_evidence_match_length: i64,
     pub allowed_short_fragment_overhang: i32,
-    pub max_tracked_fragment_length: usize,
+    pub max_tracked_fragment_length: i32,
 }
 
 impl Default for MetadataArguments {
@@ -74,7 +74,25 @@ pub const UNMAPPED: i32 = i32::MAX;
 /// all is what a split exists to avoid.
 pub trait ReadPartitions {
     fn count(&self) -> usize;
-    fn reads(&self, partition: usize) -> Result<Vec<BamRecord>, ReadsError>;
+    /// A partition's reads as they are read.
+    fn reads(&self, partition: usize) -> Result<PartitionReads<'_>, ReadsError>;
+}
+
+pub type PartitionReads<'a> = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>;
+
+/// What `fold` makes of a partition's reads, unless one of those it takes cannot be read.
+pub fn fold_partition<T>(
+    reads: &dyn ReadPartitions,
+    partition: usize,
+    fold: impl FnOnce(&mut dyn Iterator<Item = BamRecord>) -> T,
+) -> Result<T, ReadsError> {
+    let mut failure = None;
+    let folded = fold(
+        &mut reads
+            .reads(partition)?
+            .map_while(|record| record.map_err(|error| failure = Some(error)).ok()),
+    );
+    failure.map_or(Ok(folded), Err)
 }
 
 const MIN_COVERAGE: f32 = 10.0;
@@ -84,6 +102,8 @@ const MIN_COVERAGE: f32 = 10.0;
 pub enum MetadataFailure {
     /// `mateIsUnmapped` on an unpaired read, inside the task.
     Unpaired,
+    /// `new IntHistogram(maxTrackedFragmentLength)` for a library's first read, inside the task.
+    NegativeTrackedLength,
     /// `nReadBases / nReads` with no mapped primary read.
     NoReads,
     Order(HashOrderError),
@@ -257,7 +277,7 @@ fn is_template_length_testable(
     record: &BamRecord,
     arguments: &MetadataArguments,
 ) -> Result<bool, MetadataFailure> {
-    if record.mapping_quality < arguments.min_evidence_mapq
+    if i32::from(record.mapping_quality) < arguments.min_evidence_mapq
         || aligned_bases(record) < arguments.min_evidence_match_length
     {
         return Ok(false);
@@ -502,10 +522,12 @@ impl<'a> MetadataBuilder<'a> {
             });
             let testable = is_template_length_testable(record, arguments)?;
             if !raw.contains_key(&library) {
+                let tracked = usize::try_from(arguments.max_tracked_fragment_length)
+                    .map_err(|_| MetadataFailure::NegativeTrackedLength)?;
                 raw.insert(
                     library.clone(),
                     RawStatistics {
-                        fragment_sizes: vec![0; arguments.max_tracked_fragment_length + 2],
+                        fragment_sizes: vec![0; tracked + 2],
                         observations: 0,
                         reads: 0,
                         bases: 0,

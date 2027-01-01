@@ -41,7 +41,6 @@ import htsjdk.samtools.SAMSequenceDictionary;
 import htsjdk.samtools.SAMSequenceRecord;
 import picard.sam.BuildBamIndex;
 
-import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -137,7 +136,7 @@ public class BuildBamIndexDump {
         final SAMFileHeader header = header(order);
         final int[] starts = {100, 300, 500};
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
             for (int i = 0; i < starts.length; i++) {
                 writer.addAlignment(read(header, "r" + i, "chr1", starts[i]));
             }
@@ -159,7 +158,7 @@ public class BuildBamIndexDump {
 
     static void buildEmptyBam(final Path file) {
         try (SAMFileWriter writer = new SAMFileWriterFactory()
-                .makeBAMWriter(header(SAMFileHeader.SortOrder.coordinate), true, file.toFile())) {
+                .makeBAMWriter(header(SAMFileHeader.SortOrder.coordinate), true, file)) {
             // Nothing to add: the header alone is the file.
             assert writer != null;
         }
@@ -168,7 +167,7 @@ public class BuildBamIndexDump {
     static void buildSam(final Path file) {
         final SAMFileHeader header = header(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeSAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeSAMWriter(header, true, file)) {
             writer.addAlignment(read(header, "r0", "chr1", 100));
         }
     }

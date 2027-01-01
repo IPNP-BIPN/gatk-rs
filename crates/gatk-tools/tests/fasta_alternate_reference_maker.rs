@@ -310,3 +310,36 @@ fn both_argument_checks_match_the_golden() {
         );
     }
 }
+
+/// `isMasked` asks for a SNP: the indels of a dbSNP mask leave the reference as it is, as GATK
+/// 4.7.0.0 does on chr20.
+#[test]
+fn an_indel_of_the_mask_masks_nothing() {
+    let mut masked = mask();
+    masked.push(VariantContext::new(
+        "chr1",
+        5,
+        vec![allele("AC", true), allele("A", false)],
+    ));
+    masked.push(VariantContext::new(
+        "chr1",
+        17,
+        vec![allele("N", true), allele("NT", false)],
+    ));
+    let outputs = fasta_alternate_reference_maker::run(
+        &mut reference(),
+        &arguments(&["chr1"]),
+        DEFAULT_LINE_WIDTH,
+        &variants(),
+        &AlternateArguments {
+            mask: Some(&masked),
+            ..Default::default()
+        },
+        &samples(),
+    )
+    .expect("the FASTA");
+    assert_eq!(
+        escape(&String::from_utf8_lossy(&outputs.fasta)),
+        row(&golden(), "fasta", "masked")
+    );
+}

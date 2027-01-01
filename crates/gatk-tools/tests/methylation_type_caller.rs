@@ -87,7 +87,7 @@ fn install(text: &str, dir: &std::path::Path) -> std::path::PathBuf {
 /// The fixture and the intervals each labelled run used.
 fn configuration(label: &str) -> (&str, Option<Vec<SimpleInterval>>) {
     match label {
-        "plain" => ("bisulfite", None),
+        "plain" | "max-depth" => ("bisulfite", None),
         "interval" => (
             "bisulfite",
             Some(vec![
@@ -116,6 +116,10 @@ fn run(dir: &std::path::Path, fasta: &std::path::Path, label: &str) -> String {
         Vec::new(),
         // `--sites-only-vcf-output` is not set in any golden run of this suite.
         false,
+        gatk_tools::locus_walker::Options {
+            max_depth_per_sample: if label == "max-depth" { 2 } else { 0 },
+            ..Default::default()
+        },
         // No `--read-filter` either, so the filter is the walker's own default.
         &filter,
     )
@@ -129,7 +133,7 @@ fn every_comparable_run_is_the_reference() {
     let fasta = install(&text, &dir);
 
     let mut compared = 0;
-    for label in ["plain", "interval", "two-samples"] {
+    for label in ["plain", "interval", "two-samples", "max-depth"] {
         let expected: Vec<String> = rows(&text, "vcfline")
             .into_iter()
             .filter(|row| row[0] == label)

@@ -12,6 +12,10 @@
 //! and `org.broadinstitute.hellbender.tools.walkers.featuremapping.FlowPairHMMAlignReadsToHaplotypes`
 //! in GATK 4.6.2.0.
 
+use std::ops::Range;
+
+use crate::flow_based_read::FlowRead;
+
 /// One haplotype of the FASTA: its name, and whether `--ref-haplotype` named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Haplotype {
@@ -37,13 +41,7 @@ impl Haplotype {
 /// An infinity is printed by name rather than as a number, so the concise format's reference
 /// column can read `Infinity` and its score column `-Infinity`.
 pub fn three_decimals(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    format!("{value:.3}")
+    gatk_engine::java_format::format_decimals(value, 3)
 }
 
 // ================================================================================================
@@ -264,91 +262,119 @@ impl FlowHaplotype {
     /// `None` where `baseArrayToKey`'s period guard trips.
     pub fn new(bases: &[u8], flow_order: &str) -> Option<FlowHaplotype> {
         let key = crate::flow_based_read::base_array_to_key(bases, flow_order)?;
-        let order = flow_order.as_bytes();
-        let flow_order = (0..key.len()).map(|i| order[i % order.len()]).collect();
+        let flow_order = crate::flow_based_read::cycled(flow_order, key.len());
         Some(FlowHaplotype { key, flow_order })
     }
 }
 
-/// `haplotypeReadMatchingExactLength`: the whole haplotype key, from the first flow reading the
-/// read's first base, stepping by four flows, the best sum of the read's log probabilities.
-///
-/// A haplotype whose key is shorter than the read's never fits, and scores negative infinity.
-pub fn exact_length_score(
-    haplotype: &FlowHaplotype,
-    read: &crate::flow_based_read::FlowRead,
-    optimized: bool,
-) -> f64 {
-    clipped_score(haplotype, read, 0, haplotype.key.len(), optimized)
+/// The likelihoods of one read against haplotypes, one after another.
+pub struct Scorer {
+    /// The base the read's first flow reads.
+    read_first: u8,
+    /// How many hmers a flow has.
+    hmers: usize,
+    /// The logarithm of each hmer's probability at each flow, flow after flow: every start and
+    /// every haplotype reads the same few, and a logarithm is most of a cell's cost.
+    terms: Vec<f64>,
+    /// Where in the last haplotype's key the read fitted best, and so likely in the next one's.
+    pub likely: usize,
 }
 
-/// `flowLikelihoodScore` and `optimizedFlowLikelihoodScore` over the haplotype's flows
-/// `clip_left .. clip_right`: from the first of them reading the read's first base, stepping by
-/// four flows, the best sum of the read's log probabilities.
-pub fn clipped_score(
-    haplotype: &FlowHaplotype,
-    read: &crate::flow_based_read::FlowRead,
-    clip_left: usize,
-    clip_right: usize,
-    optimized: bool,
-) -> f64 {
-    let key = &haplotype.key[clip_left..clip_right];
-    let key_length = key.len();
-    let read_first = read.flow_order.first().copied().unwrap_or(0);
-    let starting_point = haplotype.flow_order[clip_left..clip_right]
-        .iter()
-        .position(|base| *base == read_first)
-        .unwrap_or(0);
-    let read_key_length = read.key.len();
-    let cap = read.max_hmer + 1;
-    let mut best = f64::NEG_INFINITY;
-    let mut s = starting_point;
-    let mut locations = vec![0i32; read_key_length];
-    // The term of each (hmer, flow) cell, logged the first time a start reaches it: every start
-    // reads the same cells, and the logarithm is most of the cost (a whole-haplotype score
-    // logged each cell about a thousand times).
-    let rows = read.max_hmer.max(0) as usize + 1;
-    let mut terms: Vec<Option<f64>> = vec![None; rows * read_key_length];
-    let term = |prob: f64| {
-        if optimized {
-            if within_one_ulp(prob, COMMON_PROB_VALUE_1) {
-                log10(COMMON_PROB_VALUE_1)
-            } else if within_one_ulp(prob, COMMON_PROB_VALUE_2) {
-                log10(COMMON_PROB_VALUE_2)
-            } else {
-                log10(prob)
-            }
-        } else {
-            log10(prob)
-        }
-    };
-    while s + read_key_length <= key_length {
-        for i in s..s + read_key_length {
-            locations[i - s] = (key[i] & 0xff).min(cap);
-        }
-        let mut result = 0.0;
-        for (i, location) in locations.iter().enumerate() {
-            // `prob` reads row `min(location, max_hmer)`, the row the cell is kept under.
-            let cell = (*location).min(read.max_hmer).max(0) as usize * read_key_length + i;
-            let value = match terms[cell] {
-                Some(value) => value,
-                None => {
-                    let value = term(read.prob(i, *location));
-                    terms[cell] = Some(value);
-                    value
+/// How many starts are added up side by side.
+const LANES: usize = 8;
+
+impl Scorer {
+    pub fn new(read: &FlowRead, optimized: bool, likely: usize) -> Self {
+        let hmers = read.max_hmer.max(0) as usize + 1;
+        let mut terms = vec![0.0; hmers * read.key.len()];
+        let mut last = (1.0, 0.0);
+        for hmer in 0..hmers {
+            for flow in 0..read.key.len() {
+                let probability = read.prob(flow, hmer as i32);
+                if probability != last.0 {
+                    last = (probability, log_probability(probability, optimized));
                 }
-            };
-            result += value;
-            if optimized && result < best {
+                terms[flow * hmers + hmer] = last.1;
+            }
+        }
+        Scorer {
+            read_first: read.flow_order.first().copied().unwrap_or(0),
+            hmers,
+            terms,
+            likely,
+        }
+    }
+
+    /// `flowLikelihoodScore` and `optimizedFlowLikelihoodScore` over the haplotype's flows `clip`:
+    /// from the first of them reading the read's first base, stepping by four flows, the best sum
+    /// of the read's log probabilities. Negative infinity where the read's key does not fit.
+    ///
+    /// The best sum is the same in whichever order the starts are tried, so the likely one is
+    /// among the first, which leaves the others little to add up.
+    pub fn score(&mut self, haplotype: &FlowHaplotype, clip: Range<usize>) -> f64 {
+        let read_first = |base: &u8| *base == self.read_first;
+        let order = &haplotype.flow_order[clip.clone()];
+        let first = clip.start + order.iter().position(read_first).unwrap_or(0);
+        let Some(room) = clip.end.checked_sub(first + self.terms.len() / self.hmers) else {
+            return f64::NEG_INFINITY;
+        };
+        let starts = room / ALIGNMENT_UNCERTAINTY + 1;
+        // A cell past the longest hmer is the longest's. The lanes past the last start read zeros.
+        let hmer = |flow: &i32| (*flow & 0xff).min(self.hmers as i32 - 1) as u8;
+        let mut key: Vec<u8> = haplotype.key[first..clip.end].iter().map(hmer).collect();
+        key.resize(key.len() + LANES * ALIGNMENT_UNCERTAINTY, 0);
+
+        let likely = self.likely.saturating_sub(first) / ALIGNMENT_UNCERTAINTY;
+        let mut before = likely.min(starts - 1) / LANES;
+        let mut after = before;
+        let mut best = f64::NEG_INFINITY;
+        let mut attempt = |lanes: usize| {
+            let from = lanes * LANES;
+            let sums = self.sums(&key[from * ALIGNMENT_UNCERTAINTY..], starts - from, best);
+            for (lane, sum) in sums.into_iter().enumerate().take(starts - from) {
+                if sum > best {
+                    best = sum;
+                    self.likely = first + (from + lane) * ALIGNMENT_UNCERTAINTY;
+                }
+            }
+        };
+        while after * LANES < starts || before > 0 {
+            if after * LANES < starts {
+                attempt(after);
+                after += 1;
+            }
+            if before > 0 {
+                before -= 1;
+                attempt(before);
+            }
+        }
+        best
+    }
+
+    /// The read's log probabilities along `key` from its first `LANES` starts, of which `starts`
+    /// are, added up in the flows' order. No term is above zero, so sums that are all below `best`
+    /// stay below it, and go no further.
+    fn sums(&self, key: &[u8], starts: usize, best: f64) -> [f64; LANES] {
+        let mut sums = [0.0; LANES];
+        for (flow, terms) in self.terms.chunks_exact(self.hmers).enumerate() {
+            let key = &key[flow..flow + (LANES - 1) * ALIGNMENT_UNCERTAINTY + 1];
+            for (lane, sum) in sums.iter_mut().enumerate() {
+                *sum += terms[key[lane * ALIGNMENT_UNCERTAINTY] as usize];
+            }
+            if flow % 8 == 7 && sums.iter().take(starts).all(|sum| *sum < best) {
                 break;
             }
         }
-        if result > best {
-            best = result;
-        }
-        s += ALIGNMENT_UNCERTAINTY;
+        sums
     }
-    best
+}
+
+/// The logarithm a flow adds. The optimised computation has two common ones ready, and takes a
+/// probability within an ulp of one of theirs for it.
+fn log_probability(probability: f64, optimized: bool) -> f64 {
+    let mut common = [COMMON_PROB_VALUE_1, COMMON_PROB_VALUE_2].into_iter();
+    let ready = common.find(|common| optimized && within_one_ulp(probability, *common));
+    log10(ready.unwrap_or(probability))
 }
 
 /// `FastaSequenceFile(path, false)`: every record, its name the whole header line.
@@ -397,5 +423,75 @@ mod tests {
             );
         }
         assert!(super::log10(f64::NAN).is_nan());
+    }
+
+    /// Whatever start the haplotype before leaves as the likely one, a score is the greatest of
+    /// every start's whole sum: for reads of the haplotypes and of nothing, for keys that do not
+    /// fit, and for haplotypes clipped at either end.
+    #[test]
+    fn a_score_is_the_best_of_every_start_s_sum() {
+        use crate::flow_based_read::{FlowArguments, FlowRead};
+        use htsjdk_bam::tag::{Tag, TagValue};
+        let mut state = 5u32;
+        let mut random = move |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        let drawn: Vec<u8> = (0..500).map(|_| b"TGCA"[random(4) as usize]).collect();
+        let window = &drawn[..150];
+        let mut haplotypes = [window, &drawn[150..270], &drawn[270..300]]
+            .map(<[u8]>::to_vec)
+            .to_vec();
+        for (at, instead) in [(40, "".as_bytes()), (70, b"GG"), (90, b"C")] {
+            haplotypes.push([&window[..at], instead, &window[at + 1..]].concat());
+        }
+        let (mut fitted, mut apart) = (0, 0);
+        for from in (0..100).step_by(3) {
+            let bases = if from % 5 == 0 {
+                &drawn[300 + from..350 + from]
+            } else {
+                &window[from..from + 50]
+            };
+            let mut read = htsjdk_bam::record::BamRecord {
+                read_bases: bases.to_vec(),
+                base_qualities: (0..50).map(|_| 5 + random(35) as u8).collect(),
+                ..Default::default()
+            };
+            let values = (0..50).map(|_| random(5) as i8 - 2).collect();
+            let unsigned = false;
+            read.tags
+                .insert(Tag::new(b"tp"), TagValue::ByteArray { values, unsigned });
+            let read = FlowRead::new(&read, "TGCA", 12, &FlowArguments::default());
+            let read = read.expect("a flow read");
+            for optimized in [false, true] {
+                let mut scorer = super::Scorer::new(&read, optimized, random(200) as usize);
+                for haplotype in &haplotypes {
+                    let haplotype = super::FlowHaplotype::new(haplotype, "TGCA").expect("a key");
+                    let flows = haplotype.key.len();
+                    let clip = random(9) as usize..flows - random(9) as usize;
+                    for clip in [0..flows, clip] {
+                        let bases = &haplotype.flow_order[clip.clone()];
+                        let first = bases.iter().position(|base| *base == read.flow_order[0]);
+                        let mut best = f64::NEG_INFINITY;
+                        for start in (clip.start + first.expect("four flows")..).step_by(4) {
+                            if start + read.key.len() > clip.end {
+                                break;
+                            }
+                            let mut sum = 0.0;
+                            for flow in 0..read.key.len() {
+                                let cell = read.prob(flow, haplotype.key[start + flow]);
+                                sum += super::log_probability(cell, optimized);
+                            }
+                            best = f64::max(best, sum);
+                        }
+                        let score = scorer.score(&haplotype, clip);
+                        assert_eq!(score.to_bits(), best.to_bits(), "{score} for {best}");
+                        fitted += usize::from(best > -20.0);
+                        apart += usize::from(best == f64::NEG_INFINITY);
+                    }
+                }
+            }
+        }
+        assert!(fitted > 200 && apart > 100, "{fitted} {apart}");
     }
 }

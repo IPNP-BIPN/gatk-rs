@@ -114,15 +114,7 @@ impl IntervalArgumentError {
 
     pub fn message(&self) -> String {
         match self {
-            // `GenomeLocParser.parseGenomeLoc`'s own wording, which the `count-variants` golden
-            // carries and a covering-array row over CountReads carries again. Only the unknown
-            // contig is measured; the other two readings keep a rendering of their own rather
-            // than borrowing a message no golden has shown them producing.
-            IntervalArgumentError::Parse(ParseError::UnknownContig(query)) => format!(
-                "Badly formed genome unclippedLoc: Query interval \"{query}\" is not valid for \
-                 this input."
-            ),
-            IntervalArgumentError::Parse(error) => format!("{error:?}"),
+            IntervalArgumentError::Parse(error) => error.message(),
             IntervalArgumentError::EmptyIntersection { include, rule } => format!(
                 "Argument -L, --interval-set-rule has a bad value: {},{}. The specified intervals \
                  had an empty intersection",
@@ -157,7 +149,7 @@ fn file_argument_class(error: &crate::interval_args::IntervalArgumentError) -> &
         File::LegacySemicolonSyntax(_) => {
             "org.broadinstitute.barclay.argparser.CommandLineException$BadArgumentValue"
         }
-        File::FeatureCodecRefused(_) => "htsjdk.tribble.TribbleException",
+        File::FeatureCodecRefused { class, .. } => class,
         File::FeatureSourceFailed(_) => "org.broadinstitute.hellbender.exceptions.GATKException",
         File::MissingIndex(_) => {
             "org.broadinstitute.hellbender.exceptions.UserException$MissingIndex"
@@ -168,40 +160,49 @@ fn file_argument_class(error: &crate::interval_args::IntervalArgumentError) -> &
 
 /// The message, where the reference's own wording is known.
 ///
-/// The `interval-file` golden measures the CLASS of each refusal and not its text, so only the
-/// three the reference's source spells out in full are rendered here; the rest keep the port's own
-/// debug rendering rather than a text nothing has measured.
 fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) -> String {
     use crate::interval_args::IntervalArgumentError as File;
+    let absolute = |path: &str| {
+        let working = std::env::current_dir().unwrap_or_default();
+        working.join(path).display().to_string()
+    };
     match error {
-        File::Parse(ParseError::UnknownContig(query)) => format!(
-            "Badly formed genome unclippedLoc: Query interval \"{query}\" is not valid for this \
-             input."
-        ),
+        File::Parse(error) => error.message(),
         // `vglHelper` glues its detail on with no space after the colon.
         File::MalformedGenomeLoc(detail) => format!(
             "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:{detail}"
         ),
         // `MalformedFile(Path, message)`, which names the file by `Path.toUri`.
-        File::IntervalFileEmpty(path) => {
-            let absolute = std::path::Path::new(path);
-            let absolute = if absolute.is_absolute() {
-                absolute.to_path_buf()
-            } else {
-                std::env::current_dir().unwrap_or_default().join(absolute)
-            };
-            format!(
-                "File file://{} is malformed: It contains no intervals.",
-                absolute.display()
-            )
-        }
-        File::MissingIndex(message) => message.clone(),
+        File::IntervalFileEmpty(path) => format!(
+            "File file://{} is malformed: It contains no intervals.",
+            absolute(path)
+        ),
+        File::IntervalFileMissing(path) => format!(
+            "Couldn't read file file://{}. Error was: The interval file does not exist.",
+            absolute(path)
+        ),
+        File::FileIsNeitherFeaturesNorIntervals(path) => format!(
+            "Couldn't read file {path}. Error was: The file {path} exists, but does not contain \
+             Features (ie., is not in a supported Feature file format such as vcf, bcf, bed, or \
+             interval_list), and does not have one of the supported interval file extensions \
+             ([.list, .intervals]). Please rename your file with the appropriate extension. If \
+             {path} is NOT supposed to be a file, please move or rename the file at location {}",
+            absolute(path)
+        ),
+        File::MissingIndex(message)
+        | File::FeatureFileMalformed(message)
+        | File::FeatureSourceFailed(message)
+        | File::FeatureCodecRefused { message, .. } => message.clone(),
         File::LegacySemicolonSyntax(query) => format!(
             "Argument -L {query} has a bad value: The legacy -L \"interval1;interval2\" syntax is \
              no longer supported. Please use one -L argument for each interval or an interval file \
              instead."
         ),
-        other => format!("{other:?}"),
+        // What several arguments together refuse, where this is of one that names a file.
+        File::EmptyIntersection
+        | File::ExclusionRemovedEverything
+        | File::UnmappedExcluded
+        | File::NoIntervalsSpecified => "the intervals select nothing".to_string(),
     }
 }
 
@@ -317,7 +318,11 @@ fn resolve_query(
     header: &SamHeader,
 ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
     let path = std::path::Path::new(query);
-    if path.exists() || crate::interval_args::has_gatk_interval_file_extension(query) {
+    // The removed `a;b` is refused there before anything is opened.
+    if query.contains(';')
+        || path.exists()
+        || crate::interval_args::has_gatk_interval_file_extension(query)
+    {
         return crate::interval_args::parse_interval_arguments(
             query,
             header,
@@ -433,7 +438,16 @@ pub fn traversal_parameters(
     exclusion_padding: i32,
 ) -> Result<TraversalParameters, IntervalArgumentError> {
     let include_set = if include.is_empty() {
-        // No `-L` at all: the include set is the whole reference.
+        // No `-L` at all: the include set is the whole reference, each contig through
+        // `createOverEntireContig`, which refuses the unknown length an index's dictionary has.
+        if let Some(sequence) = header.sequences.iter().find(|s| s.length == 0) {
+            return Err(IntervalArgumentError::File(
+                crate::interval_args::IntervalArgumentError::MalformedGenomeLoc(format!(
+                    "The stop position 0 is less than start 1 in contig {}",
+                    sequence.name
+                )),
+            ));
+        }
         whole_reference(header)
     } else {
         load_with(include, header, set_rule, merging_rule, padding)?

@@ -79,7 +79,7 @@ fn every_sorted_file_matches_the_golden() {
         "sample-order-differs",
         "no-records",
     ] {
-        let ours = sort(&inputs(&text, label)).expect("a run the tool allows");
+        let ours = sort(&inputs(&text, label), false).expect("a run the tool allows");
         assert_eq!(ours, output(&text, label), "{label}");
         compared += 1;
     }
@@ -94,7 +94,7 @@ fn the_three_refusals_are_the_dictionary_twice_and_the_undeclared_contig() {
         "no-dictionary",
         "undeclared-contig",
     ] {
-        let error = sort(&inputs(&text, label)).expect_err("a refusal");
+        let error = sort(&inputs(&text, label), false).expect_err("a refusal");
         let theirs = refusal(&text, label);
         // The dictionary mismatch names both dictionaries in full; the port carries the sentence
         // that opens it and nothing more, so that row is compared by its beginning.
@@ -111,4 +111,25 @@ fn the_three_refusals_are_the_dictionary_twice_and_the_undeclared_contig() {
             );
         }
     }
+}
+
+/// `isSameSequence` looks at a contig's name and length, so an input that was given the dictionary
+/// of `SEQUENCE_DICTIONARY`, assembly and all, goes with one whose contig line has no assembly.
+#[test]
+fn an_assembly_does_not_part_two_dictionaries() {
+    let input = |contig: &str, position: u32| {
+        format!(
+            "##fileformat=VCFv4.2\n##contig=<{contig}>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\t\
+             INFO\nchr1\t{position}\t.\tA\tC\t.\t.\t.\n"
+        )
+    };
+    let bare = input("ID=chr1,length=6000", 20);
+    let named = input("ID=chr1,length=6000,assembly=38", 10);
+    let sorted = sort(&[bare.clone(), named], false).expect("one dictionary");
+    let places: Vec<_> = (sorted.lines().filter(|line| line.starts_with("chr1")))
+        .map(|line| line.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(places, ["10", "20"]);
+    let longer = input("ID=chr1,length=6001,assembly=38", 10);
+    assert!(sort(&[bare, longer], false).is_err());
 }

@@ -1681,12 +1681,46 @@ Over the whole of chr20, 4 threads, one run each, the output also identical: `Ha
 
 What is left in `HaplotypeCaller`: on this region the Java-order PairHMM (35% of the time), the
 allocator (14%, spread; entry 7 says why the system's stays) and assembly (16%, spread); in a dense
-region, chr20:28.5-28.7 Mb, the PairHMM is 85%. fgkl's double-precision kernel (#1734) takes most of
-that away, but it breaks ties that `LoglessPairHMM` has: over chr20 it moves one GVCF record and 16
-of `Mutect2`'s, so it is not in this entry. In memory, what is left is the contig's bases and the
-allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib deflate
-TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the allocator, a
-record at a time.
+region, chr20:28.5-28.7 Mb, the PairHMM is 85% (entry 13). In memory, what is left is the contig's
+bases and the allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib
+deflate TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the
+allocator, a record at a time.
+
+## 13. The PairHMM answers that do not count
+
+**Ratio.** Entry 12's.
+
+**Where the time goes.** The Java-order PairHMM, most of the time of the callers in a region of many
+haplotypes. fgkl's kernel (#1734) is several times faster, but it breaks ties that `LoglessPairHMM`
+has: alone, over HG002 chr20, it moves one GVCF record and 16 of `Mutect2`'s.
+
+**The optimisation.** With 16 haplotypes or more, fgkl answers every pair in single precision. The
+Java order then answers again those within the mismapping cap of their read's best answer, for the
+reads the engine keeps: 48% of the pairs, 36% of their cells.
+
+**Why it cannot move a byte.** The engine raises the other answers to a floor, or drops their read.
+The comparisons allow for more than fgkl's error, which
+[fgkl-and-lorikeet.md](../fgkl-and-lorikeet.md#the-default) bounds.
+
+**The suites that prove it.** `pairhmm_fgkl`'s test compares the normalised answers with the Java
+order's, bit for bit. The callers' goldens run the default, but most of their regions have too few
+haplotypes for fgkl.
+
+**Result.** HG002 chr20, 4 threads, one run each, macOS arm64, the output identical once decompressed.
+The machine was shared, so only the instructions retired are given.
+
+| | Instructions |
+|---|---:|
+| `HaplotypeCaller` | 8,686 → 6,609 G |
+| `HaplotypeCaller -ERC GVCF` | 10,464 → 8,373 G |
+| `Mutect2` | 9,691 → 7,592 G |
+| `Mutect2`, resource, panel, F1R2 | 11,043 → 8,932 G |
+
+**What was tried and left out.** Two rows of the Java-order sweep at a time, for the same bits: 8%
+more cycles, since the arithmetic bounds it and not the wait on a row's deletions. fgkl below 16
+haplotypes: 80% of the pairs are computed again, for up to 9% more instructions. For
+`GenomicsDBImport`, zlib's match search comparing eight bytes at a time, for the same bytes: 5% fewer
+cycles, too little for a deflate of our own.
 
 ## Scale A. A reads input read whole for its dictionary (`CheckReferenceCompatibility`, the variant walkers given `-I`, `GenomicsDBImport`, the interpreter tools)
 
@@ -2001,7 +2035,295 @@ identical to main's, and the records and headers identical to GATK's. The duplic
 1.2 GB over an MD5 per duplicate. On a 3 Mb slice, against six of `MarkDuplicatesSpark`'s outputs
 under different options, the summaries, the `-O/-O2` files and the refusals are main's.
 
-## Scale Z. The Spark tools held the BAM, or decoded all of every read
+## Scale Z. The VCF tools that still held their file, and the files beside it
+
+**Ratio.** Nightly scale run (x86-64, chr20 NA12878), peak RSS over GATK's: `CheckTerminatorBlock`
+3.9, `ReferenceBlockConcordance` 2.8, `EvaluateInfoFieldConcordance` 2.2, `RenameSampleInVcf` 1.7,
+`CountFalsePositives` and `AnnotateVcfWithExpectedAlleleFraction` 1.4, `Concordance` 1.2,
+`VariantAnnotator` 1.08.
+
+**Where the memory goes.** Every record of the driving file, decoded, and its decompressed text;
+then every record of a dbSNP, resource, comparison, `--discordance` or `--concordance` file,
+whatever `-L` says.
+
+**The optimisation.** The driving records are read as the traversal needs them (`driven`), from
+where the index puts the first interval. A side file is read forward beside them
+(`vcf_stream::Window`): a line before the driving record is passed over without being decoded, and
+a record is dropped once the traversal is past it. `CheckTerminatorBlock` reads the last 28 bytes
+and `PrintBGZFBlockInformation` one block at a time. Any refusal, any file out of the traversal's
+order and any file the stream does not take runs the tool again with its files whole
+(`streamed_first`), so a refusal is worded and ordered as before. `ValidateVariants`, whose answer
+is its refusal, is the exception: it reads one record further, as GATK's iterator does.
+
+**Why it cannot move a byte.** On sorted files the window holds, at each driving record, what the
+scan of the whole file finds (`a_window_holds_what_a_scan_finds`), and a line it passes over is
+decoded unless its shape is one the codec takes (`a_malformed_line_passed_over_is_refused`), up to
+the 100,000 bases GATK's own cache reads past a query.
+
+A traversal over `-L` goes interval by interval in the dictionary's order, and a file need not have
+its contigs in that order. The first version jumped to the first interval by the `.tbi` and read on
+from there: a contig that the file has earlier was lost in silence. The index lists the contigs in
+the file's order, so it is asked before anything is streamed (`follows`), for the driving file and
+for each file beside it.
+
+**The suites that prove it.** The covering arrays of each tool, base against branch; the whole
+outputs on chr20 against GATK 4.7.0.0; and two matrices against GATK 4.7.0.0, comparing output,
+message and exit code. 166 odd VCFs by 77 command lines (malformed fields, `*`, symbolic alleles,
+breakends, duplicate INFO keys, haploid to triploid calls, 300 contigs, 300 samples, non-ASCII
+text, CRLF, no records): 7,629 of 12,782 the same before, 9,649 now. Three contigs in seven orders
+of records, header, side file and reads by six sets of intervals: 3,213 of 4,316 before, 4,205 now.
+None of those the same before is lost. `odd_vcf_records.rs` and `contig_order.rs` keep ten of them.
+
+**Result.** macOS arm64, port before (`a814164c`) and after, chr20 inputs, median of three (one run
+of the slow ones before). Other builds shared the machine, so the instructions are the steadier
+column, here and in the tables below:
+
+| Tool | CPU s | RSS MB | G instructions |
+|---|---|---|---|
+| `ReferenceBlockConcordance` | 15.0 → 8.3 | 1491 → 26 | 252 → 120 |
+| `EvaluateInfoFieldConcordance` | 3.3 → 1.5 | 3511 → 18 | 50.1 → 21.9 |
+| `Concordance` | 5.3 → 3.9 | 4494 → 39 | 72.6 → 55.4 |
+| `CountFalsePositives` | 1.5 → 0.7 | 1713 → 17 | 23.2 → 10.5 |
+| `AnnotateVcfWithExpectedAlleleFraction` | 3.3 → 2.5 | 2651 → 20 | 45.4 → 35.4 |
+| `RenameSampleInVcf` | 3.3 → 1.7 | 1948 → 19 | 47.6 → 25.0 |
+| `CheckTerminatorBlock` | 0.1 → 0.0 | 933 → 10 | 0.6 → 0.1 |
+| `VariantAnnotator`, 10 Mb of reads | 47.3 → 2.5 | 1137 → 42 | 590 → 43.4 |
+| `VariantAnnotator`, dbSNP, 1 Mb | 141 → 0.5 | 3472 → 46 | 613 → 7.5 |
+| `CalculateGenotypePosteriors` | 7.8 → 4.7 | 2590 → 25 | 120 → 67.9 |
+| `FilterVariantTranches` | 2.9 → 2.6 | 2319 → 27 | 39.4 → 35.9 |
+| `SelectVariants`, two tracks, 10 Mb | 16.8 → 0.3 | 1012 → 28 | 244 → 4.1 |
+| `SelectVariants`, one interval | 1.2 → 0.1 | 907 → 23 | 17.9 → 1.1 |
+| `VariantFiltration`, one interval | 1.1 → 0.1 | 1073 → 35 | 18.1 → 1.0 |
+| `ValidateVariants`, GVCF | 13.5 → 6.8 | 9405 → 23 | 248 → 115 |
+| `ValidateVariants`, dbSNP, 3 Mb | 181 → 0.1 | 3417 → 23 | 655 → 2.1 |
+| `FilterVcf` | 3.2 → 2.4 | 591 → 19 | 46.0 → 35.5 |
+| `SplitVcfs` | 3.4 → 3.4 | 79 → 29 | 48.2 → 45.8 |
+| `AnnotateVcfWithBamDepth` | 12.3 → 1.7 | 1062 → 40 | 145 → 21.1 |
+
+What is left is the decompression, the split of a line into its fields and the parse of its INFO
+and genotypes (htsjdk-rs, `decode_line_with` and `parse_genotypes`).
+
+Java PR: the streaming does not apply, as GATK never held these files. Measured on the way and
+drafted: `reference-block-concordance-hash-histograms.md`, `variantannotator-forward-reads.md`,
+`annotatevcfwithbamdepth-forward-reads.md`, `calculatemixingfractions-forward-reads.md`.
+
+## Scale AA. Genotypes nobody reads were parsed, and written again
+
+**Ratio.** Under one already. The profile of every VCF walker was led by `parse_genotypes` and the
+genotypes' encoding.
+
+**Where the time goes.** GATK's `LazyGenotypesContext` parses a sample column at its first read and
+its encoder copies an unread one as text. The port parsed each, and wrote each anew.
+
+**The optimisation.** `Calls` says what a streamed walk does with the genotypes: read them, copy
+them as text, or skip them. `VariantFiltration` and `SelectVariants` ask their arguments whether
+one looks at a genotype, build an expression's context from the fields it names, and compile each
+expression once. `LeftAlignAndTrimVariants` writes a record it does not move as it was read.
+`VariantEval` lends a record to its stratifications instead of cloning it for each.
+
+**Why it cannot move a byte.** The text copied is the one the reference copies, `05` and trailing
+fields included; where GATK does read the genotypes, the encoder writes them anew. It is also
+where the branch was wrong for a time: `FilterMutectCalls` copied genotypes its filters had read,
+which only a FORMAT field missing in every sample shows.
+
+**The suites that prove it.** The arrays; the two matrices of Scale Z; 3,090 runs of
+`FilterMutectCalls` over 618 calls with one odd field; `variant_filtration_lazy.rs`,
+`apply_vqsr_lazy.rs`.
+
+**Result.** The same machine:
+
+| Tool | CPU s | RSS MB | G instructions |
+|---|---|---|---|
+| `VariantFiltration` | 4.8 → 1.8 | 102 → 42 | 72.2 → 25.9 |
+| `SelectVariants` | 2.5 → 1.7 | 21 → 22 | 38.3 → 24.6 |
+| `SelectVariants`, one sample of 3 | 2.9 → 2.3 | 21 → 21 | 47.4 → 35.6 |
+| `SelectVariants`, `-select` | 7.2 → 1.9 | 22 → 22 | 121 → 27.4 |
+| `SelectVariants`, SNPs only | 2.7 → 1.8 | 22 → 22 | 40.7 → 24.5 |
+| `SelectVariants`, 1 sample of 600 | 3.8 → 2.9 | 22 → 23 | 65.7 → 51.6 |
+| `SelectVariants`, 2 of 600, unused alleles dropped | 3.6 → 2.9 | 23 → 23 | 66.0 → 53.3 |
+| `VariantEval` | 14.5 → 7.0 | 32 → 32 | 221 → 111 |
+| `VariantsToTable` | 1.3 → 1.1 | 15 → 17 | 22.8 → 17.3 |
+| `ApplyVQSR` | 3.2 → 2.0 | 27 → 28 | 48.1 → 26.7 |
+| `LeftAlignAndTrimVariants` | 4.3 → 2.2 | 145 → 146 | 69.7 → 32.6 |
+| `LeftAlignAndTrimVariants`, multiallelics split | 4.1 → 2.9 | 143 → 144 | 68.0 → 45.0 |
+| `VariantRecalibrator` | 4.8 → 4.2 | 203 → 207 | 74.7 → 70.3 |
+| `MergeVcfs` | 2.2 → 1.8 | 24 → 24 | 31.9 → 25.5 |
+| `SortVcf` | 1.7 → 1.5 | 122 → 123 | 24.5 → 19.7 |
+| `SplitVcfs`, 3 samples | 1.9 → 1.5 | 90 → 31 | 26.6 → 20.6 |
+| `FixVcfHeader` | 3.4 → 2.9 | 21 → 22 | 49.4 → 44.8 |
+| `MakeSitesOnlyVcf` | 1.5 → 1.2 | 19 → 19 | 23.1 → 18.0 |
+| `VcfFormatConverter` | 1.7 → 1.4 | 19 → 19 | 24.3 → 19.5 |
+| `VcfToIntervalList` | 1.0 → 0.7 | 16 → 16 | 16.6 → 11.8 |
+| `UpdateVcfSequenceDictionary` (Picard) | 1.6 → 1.4 | 16 → 18 | 22.8 → 18.0 |
+| `UpdateVCFSequenceDictionary` (GATK) | 1.6 → 1.4 | 20 → 21 | 23.7 → 19.9 |
+| `RemoveNearbyIndels` | 1.6 → 1.5 | 20 → 21 | 23.8 → 19.9 |
+
+`SortVcf`'s resident set is its 128 MB run buffer.
+
+Java PR: does not apply, GATK defers already. `LeftAlignAndTrimVariants` gives the alleles of a
+trimmed record in a `HashMap`'s order and leaves AD and PL behind: `leftalign-keep-allele-order.md`.
+
+## Scale AB. The same value, computed again (`FilterMutectCalls`, `LearnReadOrientationModel`, `ReblockGVCF`)
+
+**Where the time goes.** `FilterMutectCalls` evaluates its clusters' likelihoods, its log-odds
+corrections and the strand artifact's E step for every call at every iteration; 29,083 calls have
+909 pairs of counts. A digamma below 49 is up to forty-nine divisions, one after the other, and a
+learning step asks for six. `LearnReadOrientationModel` computed two beta-binomial log
+probabilities for every site at every step, 81 % of the run, and they do not depend on the prior.
+`ReblockGVCF` copied every record three times, compared it with every block held back since the last
+variant, and sorted those blocks again.
+
+**The optimisation.** What is a pure function of a few counts and the current parameters is kept
+for the same counts. The six digammas are taken side by side. A reference record past the end of
+the buffered blocks joins them at once, in its place.
+
+**Why it cannot move a byte.** The value kept is the value computed, and it enters the same sums in
+the same order. The digamma was compared with the previous one on 24,000,024 values. The buffer is
+always in order, so the place found is where the stable sort put the block.
+
+**The suites that prove it.** The arrays (92 rows of `FilterMutectCalls`, 12 of
+`LearnReadOrientationModel`, 62 of `ReblockGVCF`), and the whole outputs on chr20.
+
+**Result.**
+
+| Tool | CPU s | RSS MB | G instructions |
+|---|---|---|---|
+| `FilterMutectCalls` | 9.8 → 5.5 | 251 → 90 | 146 → 95.5 |
+| `FilterMutectCalls`, one interval | 2.8 → 1.5 | 158 → 38 | 38.8 → 24.4 |
+| `LearnReadOrientationModel` | 1.1 → 0.2 | 21 → 22 | 15.8 → 3.1 |
+| `ReblockGVCF` | 24.2 → 12.8 | 30 → 33 | 442 → 214 |
+
+What is left in `FilterMutectCalls` is `learn_beta_binomial`, whose steps depend on one another,
+and in `ReblockGVCF` the parse of the line (15 %) and of its genotypes (27 %).
+
+Java PR: drafted, `filtermutectcalls-memoize-likelihoods.md`,
+`learn-read-orientation-model-cache-likelihoods.md`, `reblock-block-buffer-skip.md`.
+
+## Scale AC. A pileup at every locus, and a read copied to be written back
+
+**Ratio.** CPU over GATK's on the nightly run: `ClipReads`, `ASEReadCounter`, `LeftAlignIndels` and
+`SplitReads` 0.93 to 0.96, the highest of the read tools.
+
+**Where the time goes.** The locus traversal stepped every read at every base and built a pileup at
+every covered position, for tools that want a depth, or a pileup at a few sites. Each base looked
+its read's group up again. An index query answers with whole blocks, so a run over many small
+intervals decoded every read of the chromosome. The read tools cloned each read, decoded all its
+tags to find RG, or read the reference file once a read.
+
+**The optimisation.** `DepthOfCoverage` and `CallableLoci` add each read's aligned runs to a window
+of counts and build no pileup. The other locus tools keep the reads over the locus, each with a
+cursor in its CIGAR, and build a pileup only where the tool asks; `CollectF1R2Counts` counts a
+locus in one pass. A read that ends before the wanted interval is stepped over from its fixed
+fields. `ClipReads` and `ReadAnonymizer` take the read instead of copying it, `SplitReads` reads the
+RG tag alone, and `LeftAlignIndels` slices a megabase of reference read ahead.
+`PrintDistantMates` writes through the external sorter, and `CompareBaseQualities` counts the pairs
+of qualities once and derives its binned matrix at the end.
+
+**Why it cannot move a byte.** The counts are sums of integers, in any order. The pileups asked for
+are compared element by element with the locus iterator's, over every CIGAR operator, two samples,
+adaptors, empty loci and intervals.
+
+**The suites that prove it.** The arrays; the whole outputs on chr20; and 7,562 runs, 199 odd BAMs
+by 38 command lines (every CIGAR operator first, last and beside another; reads of one and of
+2,000 bases; no sequence, no qualities, no read group or an undeclared one; every flag; mates that
+overlap, are inverted, unmapped or on another contig; odd tags; 300 samples; no reads): base and
+branch give the same output, message and exit code on every one.
+
+**Result.**
+
+| Tool | CPU s | RSS MB | G instructions |
+|---|---|---|---|
+| `DepthOfCoverage` | 41.5 → 3.6 | 558 → 34 | 828 → 56.0 |
+| `CallableLoci` | 8.1 → 2.6 | 107 → 93 | 144 → 38.3 |
+| `CollectF1R2Counts` | 23.0 → 10.6 | 44 → 42 | 412 → 176 |
+| `GetPileupSummaries` | 16.1 → 8.7 | 123 → 136 | 270 → 81.7 |
+| `CollectAllelicCounts` | 14.2 → 5.9 | 129 → 123 | 266 → 77.7 |
+| `ASEReadCounter` | 6.6 → 2.3 | 58 → 51 | 128 → 36.4 |
+| `Pileup` | 5.6 → 4.6 | 108 → 99 | 123 → 105 |
+| `ClipReads` | 3.9 → 3.3 | 37 → 36 | 64.4 → 53.3 |
+| `SplitReads` | 5.1 → 3.9 | 104 → 101 | 74.8 → 56.4 |
+| `LeftAlignIndels` | 5.8 → 4.4 | 52 → 55 | 69.0 → 53.0 |
+| `ReadAnonymizer` | 7.2 → 3.4 | 48 → 42 | 119 → 57.3 |
+| `CompareBaseQualities` | 19.5 → 18.3 | 52 → 49 | 287 → 247 |
+| `PrintDistantMates` | 1.5 → 1.5 | 130 → 89 | 18.3 → 18.1 |
+| `PrintDistantMates`, distance 300 | 28.4 → 30.5 | 18567 → 224 | 438 → 392 |
+
+On the nightly run's own command lines (the whole BAM, four threads), CPU seconds are 39.8 → 29.9
+for `LeftAlignIndels` and 28.4 → 26.3 for `UnmarkDuplicates`, the same files byte for byte.
+`UnmarkDuplicates` was at 1.31 times GATK's CPU there, so this does not bring it under one. With one
+thread it takes 23.5 CPU seconds for as many instructions. Where the rest goes on x86-64 is not
+measured. On arm64 the deflate and the read decoded and encoded again to clear one bit are each
+about a third of the work, so copying the read's bytes is the next thing to try.
+
+What is left is the BAM's inflate, decode, encode and deflate, and for `Pileup` the text of its
+lines. `CollectReadCounts`, `CountReads`, `CountBases`, `FlagStat`, `CompareBaseQualities` and
+`CalibrateDragstrModel` decode whole reads to look at a few fields: decoding those alone is the
+next step.
+
+Java PR: drafted, one per tool: `depth-of-coverage-read-group-counts.md`,
+`callable-loci-per-read.md`, `collect-f1r2-counts-one-pass.md`, `get-pileup-summaries-per-read.md`,
+`collect-allelic-counts-per-read.md`, `ase-read-counter-per-read.md`, `pileup-per-read.md`,
+`read-anonymizer-primitive-arrays.md`, `add-original-alignment-tags-no-format.md`.
+
+## Scale AD. The reference, asked for a base at a time
+
+**Where the time goes.** The reference walkers asked the reference for one locus at a time, and the
+FASTA makers held the genome twice, as bases and as lines. `ComposeSTRTableFile` walked each repeat
+unit away one base at a time, 87 % of the run.
+
+**The optimisation.** A walk hands out runs of up to 64 Ki bases (`for_each_run`), and the FASTA
+goes to its file as it is made (`fasta_writer.rs`). `FastaAlternateReferenceMaker` keeps the change
+of each site, not the records. `ComposeSTRTableFile` compares eight bases at once.
+
+**Why it cannot move a byte.** The runs are the same bases in the same order; a period that cannot
+beat the best one ends no search.
+
+**The suites that prove it.** The arrays of the seven tools, and the whole outputs on chr20.
+
+**Result.**
+
+| Tool | CPU s | RSS MB | G instructions |
+|---|---|---|---|
+| `FastaReferenceMaker` | 4.2 → 0.1 | 139 → 11 | 96.9 → 2.3 |
+| `FastaAlternateReferenceMaker` | 6.1 → 0.3 | 240 → 26 | 140 → 4.0 |
+| `FastaAlternateReferenceMaker`, dbSNP mask, 0.4 Mb | 3.9 → 3.2 | 3470 → 128 | 54.6 → 47.9 |
+| `CountBasesInReference` | 3.8 → 0.1 | 11 → 11 | 90.4 → 0.7 |
+| `ShiftFasta` | 0.2 → 0.2 | 137 → 11 | 2.9 → 2.3 |
+| `CompareReferences` | 0.2 → 0.2 | 73 → 11 | 3.2 → 1.5 |
+| `PreprocessIntervals` | 0.0 → 0.0 | 144 → 24 | 0.7 → 0.6 |
+| `ComposeSTRTableFile` | 2.5 → 0.7 | 88 → 88 | 31.8 → 17.9 |
+
+What is left in `ComposeSTRTableFile` is the scan itself and the contig it holds.
+
+Java PR: does not apply to the walkers and makers, which read ahead and write as they go.
+`ComposeSTRTableFile`'s comparison is not proposed: the tool runs once for a reference.
+
+## Scale AE. `PathSeqBuildKmers` and `FilterAlignmentArtifacts` held their input
+
+**Where the memory goes.** `PathSeqBuildKmers` held the reference, a mask string for each window
+and every k-mer in a list before it built the set. `FilterAlignmentArtifacts` held every read of the
+BAM.
+
+**The optimisation.** The FASTA is read line by line twice, once to size the set and once to fill
+it, and the Hopscotch table adds in batches and scans its status bytes sixteen at a time. The reads
+over a call come from the index.
+
+**Why it cannot move a byte.** The table's layout, which is the output, does not change: a test
+builds both and compares them. The reads the index gives are those GATK looks at.
+
+**Result.**
+
+| Tool | CPU s | RSS MB | G instructions |
+|---|---|---|---|
+| `PathSeqBuildKmers` | 8.1 → 5.6 | 2119 → 640 | 43.8 → 29.6 |
+| `FilterAlignmentArtifacts` | 21.7 → 1.1 | 20956 → 1082 | 286 → 17.4 |
+
+`FilterAlignmentArtifacts` still refuses a call that needs realignment, which is not ported; its
+numbers are the time to that refusal.
+
+Java PR: `pathseq-kmers-array.md`; the other does not apply.
+
+## Scale AF. The Spark tools held the BAM, or decoded all of every read
 
 **Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878): `ApplyBQSRSpark`, `BQSRPipelineSpark`
 and `CollectMultipleMetricsSpark` were killed at the 14 GiB limit, and the metrics tools took up to
@@ -2078,7 +2400,23 @@ except the last two, on 1.7 M and 0.3 M reads of it.
 | `BwaAndMarkDuplicatesPipelineSpark` | 740 G | 763 G | 5.44 GiB | 4.38 GiB |
 | `ReadsPipelineSpark --align` | 4,876 G | 4,858 G | 3.26 GiB | 3.27 GiB |
 
-The last one gains nothing at this size: the index and one batch of the aligner are the peak.
+The last one gains nothing at this size: the index and one batch of the aligner are the peak. The
+tools that align (`Bwa*`, `PathSeqBwaSpark`, `PathSeqPipelineSpark`, `--align`) were measured in both
+rounds over bwa-mem4, which bwa-mem3 has replaced since.
+
+Third round: the disk of `ReadsPipelineSpark`. Its marked reads and its recalibrated ones each lay
+inflated in `--tmp-dir`. Reads that come in coordinate order are now marked again as the
+recalibration asks for them, and what is written is deflated at level 1. Whole chr20 at 30x, four
+threads, one run each:
+
+| `ReadsPipelineSpark` | Wall | CPU | RSS | Scratch at most |
+|---|---:|---:|---:|---:|
+| up to the caller, first round | 154 s | 265.5 s | 8.94 GiB | 14.76 GB |
+| up to the caller, third round | 147 s | 300.0 s | 0.33 GiB | 2.31 GB |
+| the whole run | 304 s | 559 s | 0.47 GiB | 2.4 GB |
+
+Most of the memory went in the second round. Reads that are not sorted by coordinate, and those of
+`--align`, still go through sort runs that lie inflated: about 7.4 GB for this input, by estimate.
 
 The end of a string tag is found by the `memchr` crate rather than by `CStr`: `CountReadsSpark`
 13.4 to 12.3 G instructions and 1.4% fewer cycles (median of 12), and as many instructions less in
@@ -2095,8 +2433,9 @@ of 66,000 bases with as many cigar operators went from 83 to 40 GB, all of it th
 **What is left.** Counting and measuring: BGZF inflate (70% of `CountReadsSpark`, 52% of
 `MeanQualityByCycleSpark`) and the walk over each record's tags. Writing a BAM: deflate, about
 half of `RevertSamSpark` and of `MarkDuplicatesSpark`'s second pass. `ApplyBQSRSpark`: the
-recalibration itself (86%). `PathSeqFilterSpark`: DUST (60%). `BwaSpark`: bwa-mem4, which aligns a
-partition as one batch.
+recalibration itself (86%). `PathSeqFilterSpark`: DUST (60%). `BwaSpark`: bwa-mem3, which aligns a
+partition as one batch. `--shuffle` (`HaplotypeCallerSpark`, `PileupSpark`, `PrintVariantsSpark`,
+`CollectAllelicCountsSpark`) holds what it sorts into shards: their order is known only at the end.
 
 **Java PR.** Branch `perf/dust-search-bound` of the GATK clone holds the last item, on top of
 `perf/pathseq-filter-transformers`; not sent. The reads kept as bytes and the search for the end of

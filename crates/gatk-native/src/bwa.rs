@@ -339,7 +339,7 @@ impl MemOptT {
     }
 }
 
-/// An opened image: the reference it holds, indexed for bwa-mem3 ([`ImageIndex`]).
+/// An opened image: the reference it holds, loaded into bwa-mem3 ([`ImageIndex`]).
 pub struct Index {
     image: PathBuf,
     names: Vec<String>,
@@ -624,8 +624,7 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
         let bytes = std::fs::read(&fasta).map_err(|_| {
             format!("the Rust BWA builds an image from the FASTA, and none was found for index prefix {prefix}")
         })?;
-        let built =
-            gatk_tools::bwa_index_image::build_image(&bytes).map_err(|e| format!("{e:?}"))?;
+        let built = gatk_tools::bwa_index_image::build_image(&bytes).map_err(|e| e.message())?;
         std::fs::write(&image, built).map_err(|e| format!("{image}: {e}"))?;
         Ok(JNI_TRUE)
     })

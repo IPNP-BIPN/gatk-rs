@@ -22,7 +22,7 @@
 //!
 //! Ported from `org.broadinstitute.hellbender.tools.AnalyzeSaturationMutagenesis` (GATK 4.6.2.0).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use gatk_engine::java_format::format_decimals;
 use gatk_engine::read;
@@ -308,23 +308,42 @@ impl IntervalCounter {
         Ok(())
     }
 
-    fn count_spanners(&self, start: i32, end: i32) -> Result<i64, AsmError> {
+    fn spanners(&self) -> Spanners<'_> {
+        Spanners {
+            counts: &self.counts,
+            rows: 0,
+            ends: vec![0; self.counts.len() + 1],
+        }
+    }
+}
+
+/// `IntervalCounter.countSpanners` for one span after the other, none starting before the last: how
+/// many molecules start where it does or before and reach its end. A row of the counter is added to
+/// `ends` once, where the reference goes through every row up to the start for every span.
+struct Spanners<'a> {
+    counts: &'a [Vec<i64>],
+    /// How many rows are in `ends`.
+    rows: usize,
+    /// How many of those rows' molecules end at each place.
+    ends: Vec<i64>,
+}
+
+impl Spanners<'_> {
+    fn count(&mut self, start: i32, end: i32) -> Result<i64, AsmError> {
         if start < 0 || end < start || end as usize > self.counts.len() {
             return Err(AsmError::gatk(format!("illegal span: [{start},{end})")));
         }
-        let mut total = 0;
-        for row_index in 0..=start {
+        while self.rows <= start as usize {
             let row = self
                 .counts
-                .get(row_index as usize)
-                .ok_or_else(|| out_of_bounds(row_index as i64, self.counts.len()))?;
-            let mut span = (end - row_index) as usize;
-            while span < row.len() {
-                total += row[span];
-                span += 1;
+                .get(self.rows)
+                .ok_or_else(|| out_of_bounds(self.rows as i64, self.counts.len()))?;
+            for (place, count) in self.ends[self.rows..].iter_mut().zip(row) {
+                *place += count;
             }
+            self.rows += 1;
         }
-        Ok(total)
+        Ok(self.ends[end as usize..].iter().sum())
     }
 }
 
@@ -351,12 +370,11 @@ impl Reference {
         let mut coverage_length = 0;
         for interval in intervals {
             coverage_length += interval.end - interval.start;
-            for index in interval.start..interval.end {
-                let length = self.coverage.len();
-                *self
-                    .coverage
-                    .get_mut(index as usize)
-                    .ok_or_else(|| out_of_bounds(index as i64, length))? += 1;
+            let length = self.coverage.len();
+            let covered = interval.start as usize..interval.end as usize;
+            let covered = self.coverage.get_mut(covered);
+            for count in covered.ok_or_else(|| out_of_bounds(length as i64, length))? {
+                *count += 1;
             }
         }
         let length = self.coverage_size_histogram.len();
@@ -485,6 +503,8 @@ struct CodonTracker {
     reference: Vec<u8>,
     exons: Vec<Interval>,
     codon_counts: Vec<[i64; CODON_COUNT_ROW_SIZE]>,
+    /// Of the molecules without a variant, how many more cover a codon than the one before it.
+    wild_type_steps: Vec<i64>,
     ref_codon_values: Vec<i32>,
 }
 
@@ -497,6 +517,7 @@ impl CodonTracker {
             reference: reference.to_vec(),
             exons,
             codon_counts: vec![[0; CODON_COUNT_ROW_SIZE]; codons],
+            wild_type_steps: vec![0; codons + 1],
             ref_codon_values,
         })
     }
@@ -837,14 +858,24 @@ impl CodonTracker {
         Ok(())
     }
 
-    fn report_wild_codon_counts(&mut self, coverage: Interval) -> Result<(), AsmError> {
+    /// The reference adds one at every codon covered; here only the first and the one after the last
+    /// are touched, and [`CodonTracker::count_wild_types`] adds up in between.
+    fn report_wild_codon_counts(&mut self, coverage: Interval) {
         let starting = (self.exonic_base_index(coverage.start) + 2) / 3;
         let ending = self.exonic_base_index(coverage.end) / 3;
-        for codon_id in starting..ending {
-            let value = at(&self.ref_codon_values, codon_id as i64)?;
-            self.codon_counts[codon_id as usize][value as usize] += 1;
+        if starting < ending {
+            self.wild_type_steps[starting as usize] += 1;
+            self.wild_type_steps[ending as usize] -= 1;
         }
-        Ok(())
+    }
+
+    fn count_wild_types(&mut self) {
+        let mut covering = 0;
+        let rows = self.codon_counts.iter_mut().zip(&self.ref_codon_values);
+        for ((row, value), step) in rows.zip(&mut self.wild_type_steps) {
+            covering += std::mem::take(step);
+            row[*value as usize] += covering;
+        }
     }
 }
 
@@ -1019,6 +1050,24 @@ impl ReadReport {
     }
 }
 
+/// Where calls differ from the reference under them. Most stretches do nowhere, and whether one does
+/// is asked of all its bases together, which the processor does many at a time.
+fn mismatches<'a>(calls: &'a [u8], expected: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    const STRETCH: usize = 32;
+    let differs = |(call, expected): (&u8, &u8)| (call & UPPERCASE_MASK) ^ expected;
+    let stretches = calls.chunks(STRETCH).zip(expected.chunks(STRETCH));
+    let differing = stretches.enumerate().filter(move |(_, (calls, expected))| {
+        let pairs = calls.iter().zip(*expected);
+        pairs.map(differs).fold(0, |any, bits| any | bits) != 0
+    });
+    differing.flat_map(move |(stretch, (calls, expected))| {
+        let places = calls.iter().zip(expected).enumerate();
+        places
+            .filter(move |(_, pair)| differs(*pair) != 0)
+            .map(move |(place, _)| stretch * STRETCH + place)
+    })
+}
+
 /// `CigarUtils.countClippedBases(cigar, tail)`: soft and hard clips at one end.
 fn count_clipped_bases(cigar: &Cigar, left: bool) -> Result<i32, AsmError> {
     let is_clip = |op: Op| matches!(op, Op::S | Op::H);
@@ -1092,10 +1141,9 @@ pub struct Run {
     unpaired_counts: ReportTypeCounts,
     disjoint_pair_counts: ReportTypeCounts,
     overlapping_pair_counts: ReportTypeCounts,
-    rejected: Option<Vec<BamRecord>>,
     /// The copies written while the current read (or pair) is processed, each with the address of
     /// the record it was taken from; see [`Run::settle_step`].
-    step_writes: Vec<(usize, usize)>,
+    rejected: VecDeque<(usize, BamRecord)>,
 }
 
 /// Which census a processed report is counted in.
@@ -1126,7 +1174,6 @@ impl Run {
         }
         let sequence = amplicon(contigs, reference_bases)?;
         let codon_tracker = CodonTracker::new(&settings.orf, &sequence)?;
-        let rejected = settings.write_rejected_reads.then(Vec::new);
         Ok(Run {
             settings,
             reference: Reference::new(sequence),
@@ -1138,22 +1185,20 @@ impl Run {
             unpaired_counts: ReportTypeCounts::default(),
             disjoint_pair_counts: ReportTypeCounts::default(),
             overlapping_pair_counts: ReportTypeCounts::default(),
-            rejected,
-            step_writes: Vec::new(),
+            rejected: VecDeque::new(),
         })
     }
 
     fn write_rejected(&mut self, read: &mut BamRecord, kind: ReportType) {
-        if let Some(rejected) = &mut self.rejected {
+        if self.settings.write_rejected_reads {
             match kind.attribute_value() {
                 Some(value) => read
                     .tags
                     .insert(Tag::new(b"XX"), TagValue::Str(value.to_string())),
                 None => read.tags.remove(Tag::new(b"XX")),
             }
-            self.step_writes
-                .push((rejected.len(), read as *const BamRecord as usize));
-            rejected.push(read.clone());
+            let address = read as *const BamRecord as usize;
+            self.rejected.push_back((address, read.clone()));
         }
     }
 
@@ -1167,19 +1212,12 @@ impl Run {
     /// thread has moved on: both records carry the second tag (`lowQ` twice, where a synchronous
     /// writer would write `unmapped` then `lowQ`).
     fn settle_step(&mut self) {
-        let writes = std::mem::take(&mut self.step_writes);
-        let Some(rejected) = &mut self.rejected else {
-            return;
-        };
-        for (index, (position, address)) in writes.iter().enumerate() {
-            if let Some((last, _)) = writes[index + 1..]
-                .iter()
-                .rev()
-                .find(|(_, later)| later == address)
-            {
-                let tags = rejected[*last].tags.clone();
-                rejected[*position].tags = tags;
+        let mut copies = self.rejected.make_contiguous();
+        while let Some(((address, copy), later)) = copies.split_first_mut() {
+            if let Some((_, last)) = later.iter().rev().find(|(other, _)| other == address) {
+                copy.tags = last.tags.clone();
             }
+            copies = later;
         }
     }
 
@@ -1356,6 +1394,8 @@ impl Run {
         let mut coverage_begin = -1;
         let mut coverage_end = -1;
         loop {
+            // How many bases this turn takes: more than one only where the read is aligned.
+            let mut taken = 1;
             if read_index >= trim.start && ref_index >= 0 {
                 if coverage_begin == -1 {
                     coverage_begin = ref_index;
@@ -1375,23 +1415,30 @@ impl Run {
                         quality: at(qualities, read_index as i64)?,
                     }),
                     Op::M | Op::S => {
-                        let call = at(bases, read_index as i64)? & UPPERCASE_MASK;
-                        let reference_call = at(reference, ref_index as i64)?;
-                        if call != reference_call {
+                        at(bases, read_index as i64)?;
+                        at(reference, ref_index as i64)?;
+                        // To the end of whatever ends first, and of no other the next base.
+                        let here = remaining.min(trim.end - read_index);
+                        let there =
+                            (reference_length - ref_index).min(bases.len() as i32 - read_index);
+                        taken = here.min(there).max(1);
+                        let (first, first_ref) = (read_index as usize, ref_index as usize);
+                        let calls = &bases[first..first + taken as usize];
+                        let expected = &reference[first_ref..first_ref + taken as usize];
+                        for index in mismatches(calls, expected) {
                             snvs.push(Snv {
-                                ref_index,
-                                ref_call: reference_call,
-                                variant_call: call,
-                                quality: at(qualities, read_index as i64)?,
+                                ref_index: ref_index + index as i32,
+                                ref_call: expected[index],
+                                variant_call: calls[index] & UPPERCASE_MASK,
+                                quality: at(qualities, (first + index) as i64)?,
                             });
                         }
-                        if ref_index == coverage_end {
-                            coverage_end += 1;
-                        } else {
+                        if ref_index != coverage_end {
                             coverage.push(Interval::new(coverage_begin, coverage_end)?);
                             coverage_begin = ref_index;
-                            coverage_end = ref_index + 1;
+                            coverage_end = ref_index;
                         }
+                        coverage_end += taken;
                     }
                     other => {
                         return Err(AsmError::gatk(format!(
@@ -1402,18 +1449,18 @@ impl Run {
                 }
             }
             if op != Op::D {
-                read_index += 1;
+                read_index += taken;
                 if read_index == trim.end {
                     break;
                 }
             }
             if op != Op::I {
-                ref_index += 1;
+                ref_index += taken;
                 if ref_index == reference_length {
                     break;
                 }
             }
-            remaining -= 1;
+            remaining -= taken;
             if remaining == 0 {
                 element_index += 1;
                 let element = *elements
@@ -1486,7 +1533,7 @@ impl Run {
         let total = Interval::new(report.first_ref_index(), report.last_ref_index())?;
         self.reference.interval_counter.add_count(total)?;
         if snvs.is_empty() {
-            self.codon_tracker.report_wild_codon_counts(total)?;
+            self.codon_tracker.report_wild_codon_counts(total);
             return Ok(ReportType::WildType);
         }
         let variations = self.codon_tracker.encode_snvs_as_codons(snvs)?;
@@ -1579,84 +1626,86 @@ impl Run {
         self.process_report(read, &report, Census::Unpaired)
     }
 
-    /// `traverse`: the primary lines, in file order, paired by adjacency in paired mode.
-    ///
-    /// A failure anywhere in the pass is wrapped with the count of reads the census holds at that
+    fn process_pair(
+        &mut self,
+        read1: &mut BamRecord,
+        read2: &mut BamRecord,
+    ) -> Result<(), AsmError> {
+        let report1 = self.get_read_report(read1)?;
+        let report2 = self.get_read_report(read2)?;
+        self.update_counts_for_pair(read1, &report1, read2, &report2)
+    }
+
+    /// A failure anywhere in the pass, wrapped with the count of reads the census holds at that
     /// moment and the name of the read the tool was holding as `read1`.
-    pub fn traverse(&mut self, reads: Vec<BamRecord>) -> Result<(), AsmError> {
-        let mut held_name = String::new();
-        let result = self.traverse_inner(reads, &mut held_name);
-        result.map_err(|_cause| {
-            AsmError::gatk(format!(
-                "Caught unexpected exception on read {}: {}",
-                self.read_counts.total(),
-                held_name
-            ))
+    fn wrapped(&self, read1: &BamRecord) -> AsmError {
+        AsmError::gatk(format!(
+            "Caught unexpected exception on read {}: {}",
+            self.read_counts.total(),
+            read1.read_name
+        ))
+    }
+
+    /// `traverse`: the primary lines, in file order, paired by adjacency in paired mode. The pass
+    /// goes on as the iterator is asked for the rejected reads, of which it gives none unless
+    /// `--write-rejected-reads` asked for them, so none are held but the last step's.
+    pub fn traverse<'a>(
+        &'a mut self,
+        reads: impl IntoIterator<Item = BamRecord> + 'a,
+    ) -> impl Iterator<Item = Result<BamRecord, AsmError>> + 'a {
+        let mut primary = reads.into_iter().filter(|read| {
+            !read::is_secondary_alignment(read) && !read::is_supplementary_alignment(read)
+        });
+        let (mut read1, mut over) = (None, false);
+        std::iter::from_fn(move || loop {
+            if let Some((_, read)) = self.rejected.pop_front() {
+                return Some(Ok(read));
+            }
+            if over {
+                return None;
+            }
+            let read = primary.next();
+            over = read.is_none();
+            if let Err(error) = self.step(&mut read1, read) {
+                over = true;
+                self.rejected.clear();
+                return Some(Err(error));
+            }
+            self.settle_step();
         })
     }
 
-    fn traverse_inner(
+    /// The pass's next read, or its end, after `read1`, which waits for its mate.
+    fn step(
         &mut self,
-        reads: Vec<BamRecord>,
-        held_name: &mut String,
+        read1: &mut Option<BamRecord>,
+        read: Option<BamRecord>,
     ) -> Result<(), AsmError> {
-        let primary = reads.into_iter().filter(|read| {
-            !read::is_secondary_alignment(read) && !read::is_supplementary_alignment(read)
-        });
-        if !self.settings.paired_mode {
-            for mut read in primary {
-                *held_name = read.read_name.clone();
-                self.process_alone(&mut read)?;
-                self.settle_step();
+        let paired = self.settings.paired_mode && read.as_ref().is_some_and(read::is_paired);
+        match (read1.take(), read) {
+            (Some(mut held), Some(mut read)) if paired && held.read_name == read.read_name => {
+                let done = self.process_pair(&mut held, &mut read);
+                done.map_err(|_cause| self.wrapped(&held))
             }
-            return Ok(());
-        }
-        let mut read1: Option<BamRecord> = None;
-        for mut read in primary {
-            if !read::is_paired(&read) {
-                if let Some(mut held) = read1.take() {
-                    *held_name = held.read_name.clone();
-                    self.process_alone(&mut held)?;
+            (mut held, mut read) => {
+                if let Some(held) = &mut held {
+                    let done = self.process_alone(held);
+                    done.map_err(|_cause| self.wrapped(held))?;
                 }
-                *held_name = read.read_name.clone();
-                self.process_alone(&mut read)?;
-            } else {
-                match read1.take() {
-                    None => {
-                        *held_name = read.read_name.clone();
-                        read1 = Some(read);
-                    }
-                    Some(mut held) if held.read_name != read.read_name => {
-                        *held_name = held.read_name.clone();
-                        self.process_alone(&mut held)?;
-                        *held_name = read.read_name.clone();
-                        read1 = Some(read);
-                    }
-                    Some(mut held) => {
-                        *held_name = held.read_name.clone();
-                        let report1 = self.get_read_report(&mut held)?;
-                        let report2 = self.get_read_report(&mut read)?;
-                        self.update_counts_for_pair(&mut held, &report1, &mut read, &report2)?;
-                    }
+                if paired {
+                    *read1 = read;
+                } else if let Some(read) = &mut read {
+                    let done = self.process_alone(read);
+                    done.map_err(|_cause| self.wrapped(read))?;
                 }
+                Ok(())
             }
-            self.settle_step();
         }
-        if let Some(mut held) = read1 {
-            *held_name = held.read_name.clone();
-            self.process_alone(&mut held)?;
-            self.settle_step();
-        }
-        Ok(())
-    }
-
-    /// The rejected reads, in the order they were written, when `--write-rejected-reads` asked.
-    pub fn rejected_reads(&self) -> Option<&[BamRecord]> {
-        self.rejected.as_deref()
     }
 
     /// `onTraversalSuccess`'s eight reports, as `(suffix, text)` in the order they are written.
-    pub fn reports(&self) -> Result<Vec<(&'static str, String)>, AsmError> {
+    pub fn reports(&mut self) -> Result<Vec<(&'static str, String)>, AsmError> {
+        self.codon_tracker.count_wild_types();
         Ok(vec![
             (".variantCounts", self.variation_counts_report()?),
             (".refCoverage", self.ref_coverage_report()),
@@ -1686,19 +1735,15 @@ impl Run {
         });
         let reference_length = self.reference.sequence.len() as i32;
         let flank = self.settings.min_flanking_length;
+        // The variants are sorted by the place of their first call, so the starts only go up.
+        let mut spanners = self.reference.interval_counter.spanners();
         let mut out = String::new();
         for (snvs, count, total_coverage) in entries {
             out.push_str(&count.to_string());
             out.push('\t');
             let start = 0.max(snvs[0].ref_index - flank);
             let end = reference_length.min(snvs[snvs.len() - 1].ref_index + flank);
-            out.push_str(
-                &self
-                    .reference
-                    .interval_counter
-                    .count_spanners(start, end)?
-                    .to_string(),
-            );
+            out.push_str(&spanners.count(start, end)?.to_string());
             out.push('\t');
             let mean = (*total_coverage as f32) / (*count as f32);
             out.push_str(&decimal_format(f64::from(mean), 1));
@@ -2137,4 +2182,79 @@ pub fn decimal_format(value: f64, places: usize) -> String {
 /// `String.format("%6.2f", value)`.
 fn percent_field(value: f64) -> String {
     format!("{:>6}", format_decimals(value, 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_engine::java_random::JavaRandom;
+
+    /// The reference goes through every molecule that starts at the span or before, for every span.
+    #[test]
+    fn the_molecules_over_a_span_are_those_every_row_counts() {
+        let mut random = JavaRandom::new(3);
+        let mut place = |from: i32| from + random.next_int_bound(21 - from);
+        let mut counter = IntervalCounter::new(20);
+        for _ in 0..500 {
+            let start = place(0).min(19);
+            let span = Interval::new(start, place(start)).expect("a span");
+            counter.add_count(span).expect("inside");
+        }
+        let mut spanners = counter.spanners();
+        for start in [0, 0, 1, 5, 6, 6, 13, 19] {
+            for end in start..=20 {
+                let rows = counter.counts.iter().enumerate().take(start as usize + 1);
+                let reach = |(row, counts): (usize, &Vec<i64>)| -> i64 {
+                    counts[end as usize - row..].iter().sum()
+                };
+                let expected: i64 = rows.map(reach).sum();
+                assert_eq!(spanners.count(start, end).ok(), Some(expected));
+            }
+        }
+        assert!(spanners.count(20, 20).is_err() && spanners.count(3, 21).is_err());
+    }
+
+    #[test]
+    fn a_call_that_differs_is_found_wherever_it_is() {
+        let expected = b"ACGT".repeat(20);
+        for length in 0..expected.len() {
+            assert_eq!(mismatches(&expected[..length], &expected).count(), 0);
+            for place in 0..length {
+                let mut calls = expected[..length].to_ascii_lowercase();
+                calls[place] = b'N';
+                calls[length - 1] = b'-';
+                let found: Vec<usize> = mismatches(&calls, &expected[..length]).collect();
+                let mut places = vec![place, length - 1];
+                places.dedup();
+                assert_eq!(found, places);
+            }
+        }
+    }
+
+    #[test]
+    fn a_molecule_without_a_variant_counts_at_every_whole_codon_it_covers() {
+        let reference = b"ACGTACGTACGTACGTACGTACGTACGTAC";
+        let covered = |start, end| {
+            let mut tracker = CodonTracker::new("4-12,16-24", reference).expect("an ORF");
+            for (start, end) in [(start, end), (0, 30)] {
+                tracker.report_wild_codon_counts(Interval { start, end });
+            }
+            // Asked twice, as the reports may be, the counts are the same.
+            tracker.count_wild_types();
+            tracker.count_wild_types();
+            let rows = tracker.codon_counts.iter().zip(&tracker.ref_codon_values);
+            rows.map(|(row, value)| (row[*value as usize], row.iter().sum()))
+                .map(|(wild, all): (i64, i64)| (wild - 1, all - 1))
+                .collect::<Vec<_>>()
+        };
+        for (start, end, codons) in [
+            (0, 30, [1, 1, 1, 1, 1, 1]),
+            (4, 23, [0, 1, 1, 1, 1, 0]),
+            (6, 17, [0, 1, 1, 0, 0, 0]),
+            (7, 11, [0, 0, 0, 0, 0, 0]),
+            (24, 30, [0, 0, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(covered(start, end), codons.map(|n| (n, n)), "{start} {end}");
+        }
+    }
 }

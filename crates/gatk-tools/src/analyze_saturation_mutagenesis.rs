@@ -328,24 +328,8 @@ pub fn decimal_format(value: f64) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "\u{221e}" } else { "-\u{221e}" }.to_string();
     }
-    let scaled = value * 1000.0;
-    let rounded = round_half_even(scaled) / 1000.0;
-    format!("{rounded:.3}")
-}
-
-/// Half-to-even rounding, which is what `DecimalFormat` uses unless told otherwise.
-fn round_half_even(value: f64) -> f64 {
-    let floor = value.floor();
-    let difference = value - floor;
-    if (difference - 0.5).abs() < f64::EPSILON * value.abs().max(1.0) {
-        if (floor as i64) % 2 == 0 {
-            floor
-        } else {
-            floor + 1.0
-        }
-    } else {
-        value.round()
-    }
+    // Rust rounds the exact value, a tie to even, as `DecimalFormat` does.
+    format!("{value:.3}")
 }
 
 /// One line of the census: a depth of `>` markers, a label, a count and a percentage.

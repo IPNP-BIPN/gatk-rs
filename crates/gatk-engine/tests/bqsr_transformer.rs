@@ -140,7 +140,10 @@ fn run(
                     .map(|quality| quality.to_string())
                     .collect::<Vec<_>>()
                     .join(","),
-                Err(error) => format!("E:GATKException:{}", error.message()),
+                Err(error) => {
+                    let class = error.java_class().rsplit('.').next().unwrap();
+                    format!("E:{class}:{}", error.message())
+                }
             };
             (record.read_name.clone(), outcome)
         })

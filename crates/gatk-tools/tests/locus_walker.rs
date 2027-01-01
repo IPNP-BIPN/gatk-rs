@@ -211,9 +211,9 @@ fn every_apply_call_matches_the_reference() {
 }
 
 /// `for_each_streamed` hands `apply` the loci `traverse` collects, the same pileups in the same
-/// order, however small its segments, on every configuration it accepts.
+/// order, on every configuration it accepts.
 #[test]
-fn streamed_segments_are_the_whole_traversal() {
+fn the_streamed_loci_are_the_whole_traversal() {
     let read_walker = corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/read_walker.txt.gz"),
     );
@@ -273,30 +273,23 @@ fn streamed_segments_are_the_whole_traversal() {
         .map(row)
         .collect();
         assert!(!whole.is_empty());
-        for segment in [1, 2, 3, 5, 1000] {
-            let mut streamed = Vec::new();
-            locus_walker::for_each_streamed(
-                reads.iter().cloned().map(Ok::<_, ()>),
-                &header,
-                None,
-                intervals.as_deref(),
-                options,
-                &filter,
-                segment,
-                |call| {
-                    streamed.push(row(&call));
-                    true
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                streamed, whole,
-                "{bounds:?}, empty loci {emit_empty_loci}, segments of {segment}"
-            );
-            compared += 1;
-        }
+        let mut streamed = Vec::new();
+        locus_walker::for_each_streamed(
+            reads.iter().cloned().map(Ok::<_, ()>),
+            &header,
+            intervals.as_deref(),
+            options,
+            &filter,
+            |call| {
+                streamed.push(row(&call));
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed, whole, "{bounds:?}, empty loci {emit_empty_loci}");
+        compared += 1;
     }
-    assert_eq!(compared, 40);
+    assert_eq!(compared, 8);
 
     // A read out of order stops it, for the caller to answer from `traverse`.
     let mut unsorted = reads.clone();
@@ -305,10 +298,8 @@ fn streamed_segments_are_the_whole_traversal() {
         unsorted.into_iter().map(Ok::<_, ()>),
         &header,
         None,
-        None,
         Options::default(),
         &|read: &BamRecord| locus_walker::default_filter(&header)(read),
-        2,
         |_| true,
     );
     assert!(
@@ -317,116 +308,216 @@ fn streamed_segments_are_the_whole_traversal() {
     );
 }
 
-/// The same on reads that overlap across every cut, from two samples, through deletions,
-/// insertions, clips and skips, with reads sharing a start.
+/// The same on reads that overlap, from two samples, through every cigar operator, with reads
+/// sharing a start and short fragments whose adaptor is left out: every element field for field, on
+/// all loci, on requested ones, with empty loci, and when few pileups are asked for.
 #[test]
-fn streamed_segments_carry_the_reads_that_reach_the_cut() {
+fn a_pileup_of_held_reads_is_the_iterators() {
     let mut sam = String::from(
         "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:1000\n\
          @RG\tID:a\tSM:s1\n@RG\tID:b\tSM:s2\n",
     );
-    let cigars = ["10M", "4M2D6M", "3S7M", "5M3I2M", "4M20N6M", "2M1D8M"];
-    for index in 0..40 {
-        let contig = if index < 30 { "chr1" } else { "chr2" };
+    let cigars = [
+        "10M",
+        "4M2D6M",
+        "3S7M",
+        "5M3I2M",
+        "4M20N6M",
+        "2M1D8M",
+        "2H3S4M1P2=2X",
+        "3I5M",
+        "5N6M",
+        "2S3N4M2I",
+        "6S",
+        "4M0D3M",
+    ];
+    for index in 0..60 {
+        let contig = if index < 45 { "chr1" } else { "chr2" };
         let start = 100 + (index / 2) * 3;
         let cigar = cigars[index % cigars.len()];
-        // The bases the cigar reads: its M, I and S lengths.
-        let (mut length, mut number) = (0usize, 0usize);
-        for c in cigar.chars() {
-            match c.to_digit(10) {
-                Some(digit) => number = number * 10 + digit as usize,
-                None => {
-                    if "MIS".contains(c) {
-                        length += number;
-                    }
-                    number = 0;
-                }
-            }
-        }
+        let length = htsjdk_bam::text_parse::parse_cigar(cigar)
+            .unwrap()
+            .read_length() as usize;
         let group = if index % 3 == 0 { "b" } else { "a" };
+        let (flags, mate, insert) = match index % 5 {
+            0 => (1 | 32, start - 3, 6),
+            1 => (1 | 16, start + 2, -8),
+            2 => (1 | 32, start + 200, 210),
+            _ => (0, 0, 0),
+        };
+        let next = if flags == 0 { "*" } else { "=" };
         sam.push_str(&format!(
-            "r{index}\t0\t{contig}\t{start}\t60\t{cigar}\t*\t0\t0\t{}\t{}\tRG:Z:{group}\n",
+            "r{index}\t{flags}\t{contig}\t{start}\t60\t{cigar}\t{next}\t{mate}\t{insert}\t{}\t{}\t\
+             RG:Z:{group}\n",
             "ACGT".repeat(length).get(..length).unwrap(),
             "I".repeat(length),
         ));
     }
     let (header, reads) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM parses");
     let row = |call: &locus_walker::Applied<'_>| {
-        let names: Vec<&str> = call
+        let elements: Vec<_> = call
             .context
             .pileup
             .elements
             .iter()
-            .map(|element| element.read.read_name.as_str())
+            .map(|element| {
+                (
+                    element.read.read_name.clone(),
+                    element.offset,
+                    element.current_cigar_element,
+                    element.current_cigar_offset,
+                    element.offset_in_current_cigar,
+                )
+            })
             .collect();
         format!(
-            "{}:{}|{names:?}",
+            "{}:{}|{elements:?}",
             call.context.contig, call.context.position
         )
     };
-    let filter = |read: &BamRecord| locus_walker::default_filter(&header)(read);
-    let whole: Vec<String> =
-        locus_walker::traverse(&reads, &header, None, None, Options::default(), &filter)
-            .unwrap()
-            .iter()
-            .map(row)
-            .collect();
-    assert!(
-        whole.iter().any(|row| row.matches('r').count() > 3),
-        "reads overlap"
-    );
-    for segment in 1..=6 {
-        let mut streamed = Vec::new();
-        locus_walker::for_each_streamed(
-            reads.iter().cloned().map(Ok::<_, ()>),
-            &header,
-            None,
-            None,
-            Options::default(),
-            &filter,
-            segment,
-            |call| {
-                streamed.push(row(&call));
-                true
-            },
-        )
-        .unwrap();
-        assert_eq!(streamed, whole, "segments of {segment}");
+    let every = |_: &BamRecord| true;
+    // A request that starts before the reads, spans a gap and ends past them, and single loci.
+    let requested: Vec<SimpleInterval> = ["chr1:90-125", "chr1:140-160", "chr2:166-300"]
+        .into_iter()
+        .map(|text| interval::parse_interval(text, &header).unwrap())
+        .collect();
+    let single: Vec<SimpleInterval> = (101..180)
+        .step_by(13)
+        .map(|at| interval::parse_interval(&format!("chr1:{at}-{at}"), &header).unwrap())
+        .collect();
+    let mut elements = 0;
+    for intervals in [None, Some(&requested[..]), Some(&single[..])] {
+        for flags in 0..8 {
+            let options = Options {
+                include_deletions: flags & 1 != 0,
+                include_ns: flags & 2 != 0,
+                emit_empty_loci: flags & 4 != 0,
+                ..Options::default()
+            };
+            let whole: Vec<String> =
+                locus_walker::traverse(&reads, &header, None, intervals, options, &every)
+                    .unwrap()
+                    .iter()
+                    .map(row)
+                    .collect();
+            elements += whole
+                .iter()
+                .map(|row| row.matches("\"r").count())
+                .sum::<usize>();
+            let mut streamed = Vec::new();
+            locus_walker::for_each_streamed(
+                reads.iter().cloned().map(Ok::<_, ()>),
+                &header,
+                intervals,
+                options,
+                &every,
+                |call| {
+                    streamed.push(row(&call));
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(streamed, whole, "{options:?}");
+            let mut asked = Vec::new();
+            locus_walker::for_each_locus(
+                reads.iter().cloned().map(Ok::<_, ()>),
+                &header,
+                intervals,
+                options,
+                &every,
+                |locus| {
+                    if locus.position % 7 == 0 {
+                        asked.extend(locus.applied().map(|call| row(&call)));
+                    }
+                    true
+                },
+            )
+            .unwrap();
+            let sevenths: Vec<&String> = whole
+                .iter()
+                .filter(|row| {
+                    let at = row.split(['|', ':']).nth(1).unwrap();
+                    at.parse::<i32>().unwrap() % 7 == 0
+                })
+                .collect();
+            assert_eq!(asked.iter().collect::<Vec<_>>(), sevenths, "{options:?}");
+        }
     }
+    assert!(elements > 3000, "{elements}");
+}
 
-    // Empty loci over a request that starts before the reads, spans a gap and ends past them.
-    let requested = vec![
-        interval::parse_interval("chr1:90-125", &header).unwrap(),
-        interval::parse_interval("chr1:140-160", &header).unwrap(),
-        interval::parse_interval("chr2:140-170", &header).unwrap(),
-    ];
-    let options = Options {
-        emit_empty_loci: true,
-        ..Options::default()
+/// What the iterator refuses stops the stream too, and only once a locus reaches it.
+#[test]
+fn a_read_the_iterator_refuses_stops_the_stream() {
+    let header = "@SQ\tSN:chr1\tLN:1000\n@RG\tID:a\tSM:s1\n@RG\tID:c\n";
+    let read = |start: i32, cigar: &str, group: &str| {
+        format!("r\t0\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\tACGT\tIIII\tRG:Z:{group}\n")
     };
-    let whole: Vec<String> =
-        locus_walker::traverse(&reads, &header, None, Some(&requested), options, &filter)
-            .unwrap()
-            .iter()
-            .map(row)
-            .collect();
-    assert_eq!(whole.len(), 36 + 21 + 31);
-    for segment in 1..=6 {
-        let mut streamed = Vec::new();
-        locus_walker::for_each_streamed(
+    for (second, refused_at) in [
+        (read(105, "4M2D", "a"), 110),
+        (read(105, "2D4M", "a"), 105),
+        (read(105, "4M", "c"), 105),
+    ] {
+        let sam = format!("{header}{}{second}", read(100, "4M", "a"));
+        let (header, reads) = htsjdk_bam::sam_file::read_sam(&sam).expect("the SAM parses");
+        let run = |last: i32| {
+            let bounds = interval::parse_interval(&format!("chr1:1-{last}"), &header).unwrap();
+            let mut loci = 0;
+            let done = locus_walker::for_each_streamed(
+                reads.iter().cloned().map(Ok::<_, ()>),
+                &header,
+                Some(&[bounds]),
+                Options::default(),
+                &|_: &BamRecord| true,
+                |_| {
+                    loci += 1;
+                    true
+                },
+            );
+            (loci, done.is_ok())
+        };
+        assert_eq!(run(103), (4, true), "{second}");
+        assert_eq!(run(refused_at), (refused_at - 101, false), "{second}");
+    }
+}
+
+/// A locus on a contig the reads' header lacks cannot be compared with a covered one, which is
+/// what GATK refuses; with nothing covered to come it is an empty locus like any other.
+#[test]
+fn a_contig_the_reads_lack_is_refused_before_a_covered_locus() {
+    let sam = "@SQ\tSN:chr1\tLN:100\n@SQ\tSN:chr3\tLN:100\n@RG\tID:a\tSM:s1\n\
+               r\t0\tchr3\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:a\n";
+    let (header, reads) = htsjdk_bam::sam_file::read_sam(sam).expect("the SAM parses");
+    let run = |contigs: [&str; 3]| {
+        let intervals = contigs.map(|contig| SimpleInterval::new(contig, 1, 20).unwrap());
+        let options = Options {
+            emit_empty_loci: true,
+            ..Options::default()
+        };
+        let every = |_: &BamRecord| true;
+        let whole =
+            locus_walker::traverse(&reads, &header, None, Some(&intervals), options, &every)
+                .map(|loci| loci.len());
+        let mut streamed = 0;
+        let done = locus_walker::for_each_streamed(
             reads.iter().cloned().map(Ok::<_, ()>),
             &header,
-            None,
-            Some(&requested),
+            Some(&intervals),
             options,
-            &filter,
-            segment,
-            |call| {
-                streamed.push(row(&call));
+            &every,
+            |_| {
+                streamed += 1;
                 true
             },
-        )
-        .unwrap();
-        assert_eq!(streamed, whole, "empty loci, segments of {segment}");
-    }
+        );
+        (whole, done.map(|()| streamed).ok())
+    };
+    let (whole, streamed) = run(["chr1", "chr2", "chr3"]);
+    assert!(matches!(
+        whole,
+        Err(LocusWalkerError::ContigNotInDictionary)
+    ));
+    assert_eq!(streamed, None);
+    let (whole, streamed) = run(["chr1", "chr3", "chr4"]);
+    assert_eq!((whole.unwrap(), streamed), (60, Some(60)));
 }

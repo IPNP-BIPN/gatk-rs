@@ -27,6 +27,8 @@ type Ranked<T> = (usize, i64, i64, T);
 /// The side file read forward, a locus at a time.
 pub struct ForwardOverlaps<T, E, I: Iterator<Item = Result<Feature<T>, E>>> {
     ranks: HashMap<String, usize>,
+    /// The last locus's contig, which is nearly always the next one's.
+    name: String,
     input: I,
     /// The next record not yet taken: its rank, start, stop and payload.
     ahead: Option<Ranked<T>>,
@@ -46,6 +48,7 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
                 .enumerate()
                 .map(|(rank, name)| (name.to_string(), rank))
                 .collect(),
+            name: String::new(),
             input,
             ahead: None,
             window: Vec::new(),
@@ -78,7 +81,13 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
     /// The first record in file order overlapping `contig:position`. Loci must come in the order
     /// of `contigs` and of position.
     pub fn first(&mut self, contig: &str, position: i64) -> Result<Option<&T>, Stop<E>> {
-        let rank = *self.ranks.get(contig).ok_or(Stop::Disorder)?;
+        let rank = match self.last_locus {
+            Some((rank, _)) if self.name == contig => rank,
+            _ => {
+                self.name = contig.to_string();
+                *self.ranks.get(contig).ok_or(Stop::Disorder)?
+            }
+        };
         if self.last_locus.is_some_and(|last| (rank, position) < last) {
             return Err(Stop::Disorder);
         }
@@ -87,7 +96,11 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
             self.window.clear();
             self.contig = Some(rank);
         }
-        while let Some((at, start, stop, payload)) = self.pull()? {
+        let later = |ahead: &Ranked<T>| ahead.0 > rank || (ahead.0 == rank && ahead.1 > position);
+        while !self.ahead.as_ref().is_some_and(later) {
+            let Some((at, start, stop, payload)) = self.pull()? else {
+                break;
+            };
             if at < rank {
                 continue;
             }
@@ -102,11 +115,10 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
         Ok(self.window.first().map(|(_, _, payload)| payload))
     }
 
-    /// The rest of the side file read through, so a refusal past the last locus still stops it.
-    pub fn finish(mut self) -> Result<(), E> {
-        for item in self.input.by_ref() {
-            item?;
-        }
+    /// The rest of the side file read through, so a refusal past the last locus still stops it, and
+    /// so does a record of a contig the loci had already passed.
+    pub fn finish(mut self) -> Result<(), Stop<E>> {
+        while self.pull()?.is_some() {}
         Ok(())
     }
 }
@@ -179,6 +191,14 @@ mod tests {
 
         let refused = vec![Ok(("c1".to_string(), 1, 1, 0)), Err("bad")];
         let cursor = ForwardOverlaps::new(["c1"], refused.into_iter());
-        assert_eq!(cursor.finish(), Err("bad"));
+        assert!(matches!(cursor.finish(), Err(Stop::Input("bad"))));
+
+        // The side file's `c1` comes after the loci on it.
+        let back = [("c2", 1), ("c2", 9), ("c1", 1)];
+        let back = back.map(|(contig, at)| (contig.to_string(), at, at, 0));
+        let mut cursor = ForwardOverlaps::new(["c1", "c2"], back.into_iter().map(Ok::<_, ()>));
+        assert!(cursor.first("c1", 1).unwrap().is_none());
+        assert!(cursor.first("c2", 1).unwrap().is_some());
+        assert!(matches!(cursor.finish(), Err(Stop::Disorder)));
     }
 }

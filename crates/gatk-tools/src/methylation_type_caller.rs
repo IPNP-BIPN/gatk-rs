@@ -30,18 +30,19 @@
 //! the contig gets one.
 
 use gatk_engine::base_utils;
-use gatk_engine::context::ReferenceContext;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::read;
-use gatk_engine::reads::ReadsDataSource;
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use gatk_engine::reads::{ReadsDataSource, ReadsError};
+use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Value, VariantContext};
+
+use crate::locus_walker::{LocusWalkerError, Options};
 
 /// `GATKVCFConstants.UNCONVERTED_BASE_COVERAGE_KEY`.
 pub const UNCONVERTED_BASE_COVERAGE_KEY: &str = "UNCONVERTED_BASE_COV";
@@ -64,6 +65,10 @@ pub enum MethylationError {
     NoReadsHeader,
     /// The reference could not be read.
     Reference(String),
+    /// The reads could not be.
+    Reads(ReadsError),
+    /// The loci could not be traversed.
+    Loci(LocusWalkerError),
 }
 
 impl MethylationError {
@@ -74,6 +79,8 @@ impl MethylationError {
                 "Error writing header, getHeaderForReads() returns null".to_string()
             }
             MethylationError::Reference(text) => text.clone(),
+            MethylationError::Reads(error) => format!("{error}"),
+            MethylationError::Loci(error) => gatk_engine::caller_errors::parts(error).1,
         }
     }
 }
@@ -155,74 +162,78 @@ pub fn methylation_type_caller(
     intervals: Option<&[SimpleInterval]>,
     default_lines: Vec<HeaderLine>,
     sites_only: bool,
+    options: Options,
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<String, MethylationError> {
     let header = source.header().clone();
     let vcf_header = create_methylation_header(&header, default_lines, sites_only);
 
-    // A locus at a time. Anything but a clean run is answered again from the whole traversal
-    // below, which refuses where it always did.
-    let options = crate::locus_walker::Options::default();
-    if crate::locus_walker::streams(&options) {
-        let mut records = Vec::new();
-        let reads = crate::read_walker::traverse_iter(
-            source,
-            intervals.unwrap_or(&[]),
-            false,
-            &|_: &BamRecord| true,
-        )
-        .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
-        let done = crate::locus_walker::for_each_streamed(
-            reads,
+    let mut records = Vec::new();
+    let keep = |record| {
+        records.push(record);
+        Ok::<(), std::convert::Infallible>(())
+    };
+    if each_record(source, reference, intervals, options, filter, keep).is_none() {
+        records.clear();
+        let reads = crate::read_walker::traverse(source, intervals.unwrap_or(&[]), &|_| true)
+            .map_err(MethylationError::Reads)?;
+        // The filter is the CALLER's: a command line adds to the tool's defaults and can invert or
+        // disable them, and a row that keeps no read at all writes a header and nothing else.
+        let applied = crate::locus_walker::traverse(
+            &reads,
             &header,
-            None,
+            Some(reference),
             intervals,
             options,
             filter,
-            crate::locus_walker::SEGMENT_READS,
-            |one| {
-                // The context `traverse` builds for a locus: the locus itself, backed by the FASTA.
-                let locus = SimpleInterval {
-                    contig: one.context.contig.clone(),
-                    start: one.context.position,
-                    end: one.context.position,
-                };
-                let Ok(context) = ReferenceContext::new(reference, Some(locus), 0, 0) else {
-                    return false;
-                };
-                match apply(&one.context, reference, &context) {
-                    Ok(record) => {
-                        records.extend(record);
-                        true
-                    }
-                    Err(_) => false,
-                }
-            },
-        );
-        if done.is_ok() {
-            return htsjdk_vcf::vcf_file::write_vcf(&vcf_header, &records)
-                .map_err(|error| MethylationError::Reference(format!("{error:?}")));
-        }
-    }
-
-    let reads = crate::read_walker::traverse(source, intervals.unwrap_or(&[]), &|_| true)
-        .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
-
-    // The filter is the CALLER's: a command line adds to the tool's defaults and can invert or
-    // disable them, and a row that keeps no read at all writes a header and nothing else.
-    let applied =
-        crate::locus_walker::traverse(&reads, &header, Some(reference), intervals, options, filter)
-            .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
-
-    let mut records = Vec::new();
-    for one in &applied {
-        if let Some(record) = apply(&one.context, reference, &one.reference)? {
-            records.push(record);
+        )
+        .map_err(MethylationError::Loci)?;
+        for one in &applied {
+            records.extend(apply(&one.context, reference)?);
         }
     }
 
     htsjdk_vcf::vcf_file::write_vcf(&vcf_header, &records)
-        .map_err(|error| MethylationError::Reference(format!("{error:?}")))
+        .map_err(|error| MethylationError::Reference(crate::main_entry::encode_refusal(error).1))
+}
+
+/// [`methylation_type_caller`]'s records, each handed to `write` when its locus is reached, until
+/// `write` refuses one. `None` for anything but a clean run, which [`methylation_type_caller`]
+/// answers from the whole traversal, refusing where it always did.
+pub fn each_record<E>(
+    source: &ReadsDataSource,
+    reference: &mut ReferenceFileSource,
+    intervals: Option<&[SimpleInterval]>,
+    options: Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    mut write: impl FnMut(VariantContext) -> Result<(), E>,
+) -> Option<Result<(), E>> {
+    if !crate::locus_walker::streams(&options) {
+        return None;
+    }
+    let every = |_: &BamRecord| true;
+    let reads =
+        crate::read_walker::traverse_iter(source, intervals.unwrap_or(&[]), false, &every).ok()?;
+    let mut refused = None;
+    let done = crate::locus_walker::for_each_streamed(
+        reads,
+        source.header(),
+        intervals,
+        options,
+        filter,
+        |one| match apply(&one.context, reference) {
+            Ok(None) => true,
+            Ok(Some(record)) => {
+                refused = write(record).err();
+                refused.is_none()
+            }
+            Err(_) => false,
+        },
+    );
+    match refused {
+        Some(error) => Some(Err(error)),
+        None => done.is_ok().then_some(Ok(())),
+    }
 }
 
 /// `apply`: the record one locus produces, or nothing.
@@ -233,14 +244,8 @@ pub fn methylation_type_caller(
 pub fn apply(
     context: &AlignmentContext<'_>,
     reference: &mut ReferenceFileSource,
-    reference_context: &ReferenceContext,
 ) -> Result<Option<VariantContext>, MethylationError> {
-    let bases = reference_context
-        .bases_of(reference, &site(context))
-        .map_err(|error| MethylationError::Reference(format!("{error:?}")))?;
-    let Some(&reference_base) = bases.first() else {
-        return Ok(None);
-    };
+    let reference_base = reference.base(&context.contig, context.position);
 
     let (alt, unconverted, converted, context_bases) = match reference_base {
         b'C' => {
@@ -345,9 +350,7 @@ fn window(
         as i32;
     let start = (site.start - leading).max(1);
     let end = (site.end + trailing).min(length);
-    reference
-        .query(&site.contig, start, end)
-        .map_err(|error: ReferenceError| MethylationError::Reference(format!("{error:?}")))
+    Ok(reference.query(&site.contig, start, end))
 }
 
 /// `BaseUtils.simpleBaseToBaseIndex`, as an index into the four counts.

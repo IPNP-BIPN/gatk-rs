@@ -168,7 +168,7 @@ pub fn read_text(path: &str) -> Result<String, crate::main_entry::Thrown> {
     use crate::main_entry::Thrown;
     let unreadable = |error: std::io::Error| Thrown::user(format!("{path}: {error}"));
     if !crate::hdf5_reader::is_hdf5_file(path) {
-        return std::fs::read_to_string(path).map_err(unreadable);
+        return crate::text_input::read_text(path).map_err(unreadable);
     }
     let reader = crate::hdf5_reader::Hdf5Reader::open(std::fs::read(path).map_err(unreadable)?)
         .ok_or_else(|| Thrown::user(format!("{path}: not an HDF5 file hdf5-pure can open")))?;

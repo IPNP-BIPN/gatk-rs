@@ -89,18 +89,25 @@ pub struct Counts {
     pub indel: i64,
 }
 
-/// `apply` over the traversal: filtered records return early, and the rest fall into two buckets.
+impl Counts {
+    /// `apply`: a filtered record returns early, and the rest fall into two buckets.
+    pub fn add(&mut self, variant: &VariantContext) {
+        if variant.is_filtered() {
+            return;
+        }
+        if is_indel(variant) {
+            self.indel += 1;
+        } else {
+            self.snp += 1;
+        }
+    }
+}
+
+/// `apply` over the traversal.
 pub fn count(variants: &[VariantContext]) -> Counts {
     let mut counts = Counts::default();
     for variant in variants {
-        if variant.is_filtered() {
-            continue;
-        }
-        if is_indel(variant) {
-            counts.indel += 1;
-        } else {
-            counts.snp += 1;
-        }
+        counts.add(variant);
     }
     counts
 }

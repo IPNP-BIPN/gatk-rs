@@ -33,7 +33,7 @@ pub enum State {
 pub const NUM_STATES: usize = 12;
 
 /// The four bases, as the states name them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Base {
     A,
     C,
@@ -210,28 +210,39 @@ pub fn alt_f1r2_fraction_shape(state: State) -> BetaShape {
     }
 }
 
-/// `computeLogPosterior`: the state's own prior, then the alternate depth given the depth, then the
-/// alternate F1R2 count given the alternate depth.
-pub fn log_posterior(
+/// What a site adds to `computeLogPosterior` for each state, whatever the prior: the log
+/// probability of the alternate depth given the depth, then that of the alternate F1R2 count given
+/// the alternate depth. `None` for a state [`compute_responsibilities`] rules out.
+type SiteLikelihoods = [Option<(f64, f64)>; NUM_STATES];
+
+fn site_likelihoods(
+    reference: Base,
+    alternate: Base,
     alt_depth: i32,
     f1r2_alt_count: i32,
     depth: i32,
-    state_prior: f64,
-    allele_fraction: BetaShape,
-    alt_f1r2_fraction: BetaShape,
-) -> f64 {
-    let over_depth =
-        BetaBinomialDistribution::new(allele_fraction.alpha, allele_fraction.beta, depth)
+) -> SiteLikelihoods {
+    let log_probability = |shape: BetaShape, trials: i32, count: i32| {
+        BetaBinomialDistribution::new(shape.alpha, shape.beta, trials)
             .expect("a valid shape")
-            .log_probability(alt_depth)
-            .expect("a valid count");
-    let over_alt =
-        BetaBinomialDistribution::new(alt_f1r2_fraction.alpha, alt_f1r2_fraction.beta, alt_depth)
-            .expect("a valid shape")
-            .log_probability(f1r2_alt_count)
-            .expect("a valid count");
-    // `Math.log`, which is correctly rounded: `jmath::math::log`, not the host's `ln`.
-    jmath::math::log(state_prior) + over_depth + over_alt
+            .log_probability(count)
+            .expect("a valid count")
+    };
+    let ref_to_ref = ref_to_ref_artifacts(reference);
+    let mut out = [None; NUM_STATES];
+    for state in State::all() {
+        if ref_to_ref.contains(state) {
+            continue;
+        }
+        if state.is_artifact() && state.artifact_base() != Some(alternate) {
+            continue;
+        }
+        out[state.index()] = Some((
+            log_probability(allele_fraction_shape(*state), depth, alt_depth),
+            log_probability(alt_f1r2_fraction_shape(*state), alt_depth, f1r2_alt_count),
+        ));
+    }
+    out
 }
 
 /// `computeResponsibilities`.
@@ -252,24 +263,30 @@ pub fn compute_responsibilities(
     artifact_prior: &[f64; NUM_STATES],
     given_not_hom_ref: bool,
 ) -> [f64; NUM_STATES] {
-    let ref_to_ref = ref_to_ref_artifacts(reference);
+    responsibilities(
+        &site_likelihoods(reference, alternate, alt_depth, f1r2_alt_count, depth),
+        &logs(artifact_prior),
+        given_not_hom_ref,
+    )
+}
+
+/// `Math.log` of each state's prior, which is correctly rounded: `jmath::math::log`, not the
+/// host's `ln`.
+fn logs(prior: &[f64; NUM_STATES]) -> [f64; NUM_STATES] {
+    prior.map(jmath::math::log)
+}
+
+/// `computeLogPosterior` for each state, normalised.
+fn responsibilities(
+    site: &SiteLikelihoods,
+    log_prior: &[f64; NUM_STATES],
+    given_not_hom_ref: bool,
+) -> [f64; NUM_STATES] {
     let mut log_unnormalized = [f64::NEG_INFINITY; NUM_STATES];
-    for state in State::all() {
-        let index = state.index();
-        if ref_to_ref.contains(state) {
-            continue;
+    for (index, likelihoods) in site.iter().enumerate() {
+        if let Some((over_depth, over_alt)) = likelihoods {
+            log_unnormalized[index] = log_prior[index] + over_depth + over_alt;
         }
-        if state.is_artifact() && state.artifact_base() != Some(alternate) {
-            continue;
-        }
-        log_unnormalized[index] = log_posterior(
-            alt_depth,
-            f1r2_alt_count,
-            depth,
-            artifact_prior[index],
-            allele_fraction_shape(*state),
-            alt_f1r2_fraction_shape(*state),
-        );
     }
     if given_not_hom_ref {
         log_unnormalized[State::HomRef.index()] = f64::NEG_INFINITY;
@@ -504,8 +521,9 @@ fn sum_array_function(count: usize, f: impl Fn(usize) -> [f64; NUM_STATES]) -> [
 /// `LearnReadOrientationModelEngine`, constructed and run.
 ///
 /// `reference` holds the combined reference histogram's counts by depth, all its bins included, so
-/// its sum is the number of reference examples even past `max_depth`. The E-step computes every
-/// responsibility once per iteration and the M-step sums them in the reference's order: the design
+/// its sum is the number of reference examples even past `max_depth`. The E-step computes the
+/// responsibilities of each kind of site once per iteration, over likelihoods the prior does not
+/// change, and the M-step sums them in the reference's order: the design
 /// matrix row by row, the depth-one histograms in the order they are handed in, then the reference
 /// histogram depth by depth.
 pub fn learn_prior(
@@ -529,46 +547,54 @@ pub fn learn_prior(
     let depth_bin = |counts: &std::collections::BTreeMap<i32, f64>, depth: i32| {
         *counts.get(&depth).unwrap_or(&0.0)
     };
+    // The sites that differ, and where each one read below is among them.
+    let mut kinds = std::collections::HashMap::new();
+    let mut likelihoods: Vec<SiteLikelihoods> = Vec::new();
+    let mut kind = |alt: Base, alt_count: i32, alt_f1r2: i32, depth: i32| -> usize {
+        *kinds
+            .entry((alt, alt_count, alt_f1r2, depth))
+            .or_insert_with(|| {
+                likelihoods.push(site_likelihoods(ref_base, alt, alt_count, alt_f1r2, depth));
+                likelihoods.len() - 1
+            })
+    };
+    let ref_kinds: Vec<usize> = (1..=max_depth)
+        .map(|depth| kind(ref_base, 0, 0, depth))
+        .collect();
+    let design_kinds: Vec<usize> = design
+        .iter()
+        .map(|site| kind(site.alt, site.alt_count, site.alt_f1r2, site.depth()))
+        .collect();
+    let histogram_kinds: Vec<Vec<usize>> = alt_histograms
+        .iter()
+        .map(|histogram| {
+            (1..=max_depth)
+                .map(|depth| kind(histogram.alt, 1, i32::from(histogram.f1r2), depth))
+                .collect()
+        })
+        .collect();
     let mut iterations = 0;
     loop {
         let old = prior;
         // E-step.
-        let ref_rows: Vec<[f64; NUM_STATES]> = (1..=max_depth)
-            .map(|depth| compute_responsibilities(ref_base, ref_base, 0, 0, depth, &prior, false))
-            .collect();
-        let alt_rows: Vec<[f64; NUM_STATES]> = design
+        let log_prior = logs(&prior);
+        let rows: Vec<[f64; NUM_STATES]> = likelihoods
             .iter()
-            .map(|site| {
-                compute_responsibilities(
-                    ref_base,
-                    site.alt,
-                    site.alt_count,
-                    site.alt_f1r2,
-                    site.depth(),
-                    &prior,
-                    false,
-                )
-            })
+            .map(|site| responsibilities(site, &log_prior, false))
             .collect();
-        let depth_one = |alt: Base, f1r2: bool, depth: i32| {
-            compute_responsibilities(ref_base, alt, 1, i32::from(f1r2), depth, &prior, false)
-        };
         // M-step.
-        let from_design = sum_array_function(alt_rows.len(), |n| alt_rows[n]);
+        let from_design = sum_array_function(design_kinds.len(), |n| rows[design_kinds[n]]);
         let mut from_histograms = [0.0; NUM_STATES];
-        for histogram in alt_histograms {
-            let cache: Vec<[f64; NUM_STATES]> = (1..=max_depth)
-                .map(|depth| depth_one(histogram.alt, histogram.f1r2, depth))
-                .collect();
+        for (histogram, kinds) in alt_histograms.iter().zip(&histogram_kinds) {
             let sum = sum_array_function(max_depth as usize, |i| {
-                scaled(depth_bin(&histogram.counts, i as i32 + 1), &cache[i])
+                scaled(depth_bin(&histogram.counts, i as i32 + 1), &rows[kinds[i]])
             });
             add_into(&mut from_histograms, &sum);
         }
         let mut effective = from_design;
         add_into(&mut effective, &from_histograms);
         let from_reference = sum_array_function(max_depth as usize, |i| {
-            scaled(depth_bin(reference, i as i32 + 1), &ref_rows[i])
+            scaled(depth_bin(reference, i as i32 + 1), &rows[ref_kinds[i]])
         });
         add_into(&mut effective, &from_reference);
         let mut with_pseudo = effective;

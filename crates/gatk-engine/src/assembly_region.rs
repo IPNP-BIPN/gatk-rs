@@ -46,7 +46,7 @@ use crate::read;
 use crate::read_utils;
 use std::borrow::Cow;
 
-use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 
 /// What the reference throws, kept apart so a port cannot collapse two different refusals.
@@ -274,9 +274,11 @@ impl AssemblyRegion {
         &self.padded_span
     }
 
-    /// The header a hard clip of these reads sees: none when they are headerless.
+    /// The header a hard clip of these reads sees: none when they are headerless, nor when no read
+    /// group has a flow order, which is all that a clip looks for in it.
     pub fn clip_header<'h>(&self, header: &'h SamHeader) -> Option<&'h SamHeader> {
-        (!self.headerless_reads).then_some(header)
+        let flows = |group: &ReadGroup| group.attributes.get("FO").is_some();
+        (!self.headerless_reads && header.read_groups.iter().any(flows)).then_some(header)
     }
 
     pub fn set_headerless_reads(&mut self, headerless: bool) {
@@ -389,11 +391,22 @@ impl AssemblyRegion {
     /// with the reads before it already in the region.
     pub fn add_all(
         &mut self,
-        records: impl IntoIterator<Item = BamRecord>,
+        records: Vec<BamRecord>,
         header: &SamHeader,
     ) -> Result<(), RegionError> {
-        for record in records {
-            self.add(record, header)?;
+        let held = self.reads.len();
+        if held == 0 {
+            self.reads = records;
+        } else {
+            self.reads.extend(records);
+        }
+        for at in held..self.reads.len() {
+            let (before, rest) = self.reads.split_at(at);
+            let added = validate_addition(before, &rest[0], &self.padded_span, header);
+            if added.is_err() {
+                self.reads.truncate(at);
+                return added;
+            }
         }
         Ok(())
     }

@@ -66,6 +66,8 @@
 //! preference to a contradictory command line.
 
 use gatk_engine::tranches::{Mode, TruthSensitivityTranche};
+use htsjdk_vcf::attributes::parse_vcf_double;
+use htsjdk_vcf::genotype_likelihoods::parse_java_double;
 use htsjdk_vcf::variant::format_vcf_double;
 
 /// `GATKTool.getToolName()` for this tool.
@@ -323,7 +325,7 @@ pub fn site_specific_filtering<T: RecalRecord>(
             record: record.to_string(),
         });
     };
-    let Ok(lod) = text.trim().parse::<f64>() else {
+    let Some(lod) = parse_java_double(&text) else {
         return Err(SiteFilteringError::UnreadableLod {
             record: record.to_string(),
         });
@@ -641,16 +643,16 @@ pub fn allele_specific_filtering_with<T: RecalRecord + AllelicRecalRecord>(
         };
         let lod = match recal.lod_string() {
             None => MIN_ACCEPTABLE_LOD_SCORE,
-            Some(text) => text
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| SiteFilteringError::AlleleLodNotANumber { text: text.clone() })?,
+            Some(text) => parse_vcf_double(&text)
+                .map_err(|_| SiteFilteringError::AlleleLodNotANumber { text })?,
         };
         if lod > best_lod {
             best_lod = lod;
         }
         annotations.filter_status.push(cut.filter(lod));
-        annotations.vqslod.push(format!("{lod:.4}"));
+        annotations
+            .vqslod
+            .push(gatk_engine::java_format::format_decimals(lod, 4));
         annotations
             .culprit
             .push(recal.culprit().unwrap_or_else(|| ".".to_string()));

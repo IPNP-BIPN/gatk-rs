@@ -74,6 +74,12 @@ jobs:
           done
           chmod +x /tmp/port/gatk-rs /tmp/port/MarkDuplicates
 
+      - name: h5py, which reads an HDF5 output back as its tree of datasets
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+          python3 -c "import h5py; print(h5py.version.version)"
+
       - name: Record the host CPU and memory
         run: lscpu | grep -E 'Model name|Architecture|Flags' | cut -c1-200; nproc; free -g
 
@@ -86,7 +92,8 @@ jobs:
       - name: Measure the group
         # Three runs per side per step, alternating which goes first, and fewer where the job's
         # 355 minutes would not hold them (290 of them are given to the steps): the JSON keeps
-        # every run, and the table prints the median with the range.
+        # every run, and the table prints the median with the range. The nightly run and a pull
+        # request have no inputs, so they measure 4 threads only.
         env:
           OTHER_THREADS: ${{ github.event.inputs.other_threads }}
         run: |

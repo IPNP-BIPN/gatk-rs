@@ -176,8 +176,9 @@ pub fn interval_alignment_contexts<T: Located>(
     header: &SamHeader,
 ) -> Vec<EmittedLocus> {
     let mut out = Vec::new();
+    let mut contexts = contexts.iter();
     let _ = for_each_interval_context(
-        contexts.iter(),
+        |_| contexts.next(),
         intervals,
         header,
         |locus: &EmittedLocus, _: Option<&&T>| -> Result<(), ()> {
@@ -239,10 +240,10 @@ fn emitted<'e>(
 
 /// `IntervalAlignmentContextIterator` as the iterator it is upstream: each locus is handed to `f`
 /// with the context it carries, and neither the loci nor the contexts are held past their turn.
-/// `EmittedLocus::context` counts the contexts drawn from `contexts`. The first error `f` answers
-/// stops the walk.
+/// `EmittedLocus::context` counts the contexts drawn from `contexts`, which is given the last one
+/// back to fill again. The first error `f` answers stops the walk.
 pub fn for_each_interval_context<C: Located, E>(
-    contexts: impl Iterator<Item = C>,
+    mut contexts: impl FnMut(Option<C>) -> Option<C>,
     intervals: &[SimpleInterval],
     header: &SamHeader,
     mut f: impl FnMut(&EmittedLocus, Option<&C>) -> Result<(), E>,
@@ -263,17 +264,22 @@ pub fn for_each_interval_context<C: Located, E>(
         },
         context: None,
     };
-    let mut contexts = contexts.enumerate();
+    let mut drawn = 0;
+    let mut draw = |current: &mut Option<(usize, C)>| {
+        let spent = current.take().map(|(_, context)| context);
+        *current = contexts(spent).map(|context| (drawn, context));
+        drawn += 1;
+    };
 
     // `currentInterval` and `currentAlignmentContext`. The context is `Some` when it is one of the
     // wrapped iterator's, and `None` when it is a manufactured empty one at the locus.
     let mut current_locus = loci.next();
-    let mut current_context = contexts.next();
+    let mut current_context = None;
+    draw(&mut current_context);
 
     // `advanceAlignmentContextToCurrentInterval`.
-    let catch_up = |current_locus: &Option<Span<'_>>,
-                    current_context: &mut Option<(usize, C)>,
-                    contexts: &mut dyn Iterator<Item = (usize, C)>| {
+    let mut catch_up = |current_locus: &Option<Span<'_>>,
+                        current_context: &mut Option<(usize, C)>| {
         let Some(locus) = current_locus else {
             *current_context = None;
             return;
@@ -281,14 +287,12 @@ pub fn for_each_interval_context<C: Located, E>(
         loop {
             let position = context_position(current_context, locus);
             match compare_locatables(locus, &position, header) {
-                Some(std::cmp::Ordering::Greater) => {
-                    *current_context = contexts.next();
-                }
+                Some(std::cmp::Ordering::Greater) => draw(current_context),
                 _ => break,
             }
         }
     };
-    catch_up(&current_locus, &mut current_context, &mut contexts);
+    catch_up(&current_locus, &mut current_context);
 
     while let Some(locus) = current_locus.take() {
         let position = context_position(&current_context, &locus);
@@ -303,7 +307,7 @@ pub fn for_each_interval_context<C: Located, E>(
                 context.map(|(_, context)| context),
             )?;
             current_locus = loci.next();
-            catch_up(&current_locus, &mut current_context, &mut contexts);
+            catch_up(&current_locus, &mut current_context);
         } else {
             f(emitted(&mut scratch, &locus, None), None)?;
             current_locus = loci.next();
@@ -311,7 +315,7 @@ pub fn for_each_interval_context<C: Located, E>(
                 let position = context_position(&current_context, next);
                 if compare_locatables(next, &position, header) == Some(std::cmp::Ordering::Greater)
                 {
-                    catch_up(&current_locus, &mut current_context, &mut contexts);
+                    catch_up(&current_locus, &mut current_context);
                 }
             }
         }

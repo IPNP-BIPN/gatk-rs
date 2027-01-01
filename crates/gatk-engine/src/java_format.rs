@@ -59,7 +59,89 @@
 ///
 /// The sign comes from `is_sign_negative`, which is true for `-0.0`, so negative zero prints
 /// `-0.00` (`format negative-zero 2=-0.00`). `NaN` prints with no sign.
+///
+/// Nearly every value takes [`quick_decimals`], which does not make those digits; the rest, the
+/// ties and the values too large for it, take [`decimals_from_digits`], which does.
 pub fn format_decimals(value: f64, places: usize) -> String {
+    quick_decimals(value, places).unwrap_or_else(|| decimals_from_digits(value, places))
+}
+
+/// [`format_decimals`] by integers, where the value is far enough from a tie for the digits of
+/// `Double.toString` not to matter, and `None` where it is not.
+///
+/// **How**: the value times ten to the `places` is rounded to a whole number, whose decimal digits
+/// are the answer's without its point. `rest % 10` is the last of them and `rest /= 10` drops it,
+/// so they are written from the end of `text` backwards, as `Integer.toString` does it.
+///
+/// For 2.345678 to two places the product is 234.5678. Its whole part `below` is 234 and the rest
+/// of it is `over_half` = 0.0678 more than a half, so it rounds to 235. Out come `5`, `3`, the
+/// point, once `written` has reached the two places, and `2`: `2.35`. For 0.0042 the product is
+/// 0.42 and `rest` is 0 from the start; the loop goes on until there is a digit before the point:
+/// `0.00`.
+///
+/// **Why that is exact**: the digits of `Double.toString` read back as the same double, so they
+/// stand for a number within half a unit in its last place, and the product here is off by no more
+/// than that again: by 2^-52 of itself together. A whole number is all that is kept, so the two
+/// can only part where the product lies that close to a half. `MARGIN` turns away sixteen times as
+/// much. Any other value rounds alike whichever of the numbers near it is taken.
+///
+/// A tie is one of those turned away: 0.125 to two places is a tie as it stands, and 1.005 is one
+/// by its digits, though the double is a little less than that. Java rounds both up, by the digits.
+///
+/// **Why**: making the shortest digits is most of the work of printing a double. This takes a
+/// twentieth of the time, and the tools print doubles by the million: a flow score of each feature,
+/// the statistics of each variant, the ratios of each interval.
+fn quick_decimals(value: f64, places: usize) -> Option<String> {
+    const MARGIN: f64 = 1.0 / (1u64 << 48) as f64;
+    // Beyond this a double has no fraction to round, and `u64` holds everything below it.
+    const LARGEST: f64 = (1u64 << 52) as f64;
+    // Up to there the power of ten is a double as it stands, and the product one rounding.
+    if places > 9 || !value.is_finite() {
+        return None;
+    }
+    let scaled = value.abs() * 10u64.pow(places as u32) as f64;
+    if scaled >= LARGEST {
+        return None;
+    }
+    // `as u64` drops the fraction, like Java's `(long)`.
+    let below = scaled as u64;
+    let over_half = scaled - below as f64 - 0.5;
+    if over_half.abs() <= scaled * MARGIN {
+        return None;
+    }
+    let mut rest = below + u64::from(over_half > 0.0);
+    // Sixteen digits at most, a point and a sign.
+    let mut text = [0u8; 24];
+    let mut at = text.len();
+    let mut written = 0;
+    // At least one digit before the point.
+    while rest > 0 || written <= places {
+        if written == places && places > 0 {
+            at -= 1;
+            text[at] = b'.';
+        }
+        at -= 1;
+        text[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        written += 1;
+    }
+    if value.is_sign_negative() {
+        at -= 1;
+        text[at] = b'-';
+    }
+    std::str::from_utf8(&text[at..]).ok().map(str::to_string)
+}
+
+/// [`format_decimals`] by the digits `Double.toString` produces.
+///
+/// **How**: as on paper. 9.996 to two places is written `9.996`; the digits kept are `9`, `9`, `9`,
+/// the first one dropped is a `6`, so one is added to the last kept, and the carry makes the three
+/// `1`, `0`, `0`, `0`. The point goes back two digits from the end: `10.00`.
+///
+/// **Why it stays beside the quick way**: that one answers only where these digits cannot matter.
+/// On a tie, for ten places and more, and where the places leave a number of 2^52 or above, they
+/// are the answer.
+fn decimals_from_digits(value: f64, places: usize) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
@@ -150,6 +232,8 @@ pub fn format_scientific_upper(value: f64, places: usize) -> String {
         .map(|b| b - b'0')
         .collect();
     // The value is 0.<all> times ten to the (point + exponent); leading zeros move the exponent.
+    // `0.0042` has the point after one digit and three zeros before the 4: 1 + 0 - 3 - 1 is -3, and
+    // the value is 4.2E-03.
     let leading = all.iter().take_while(|digit| **digit == 0).count();
     let mut digits: Vec<u8> = all[leading..].to_vec();
     while digits.last() == Some(&0) && digits.len() > 1 {
@@ -159,6 +243,9 @@ pub fn format_scientific_upper(value: f64, places: usize) -> String {
     let wanted = places + 1;
     if digits.len() > wanted {
         let round_up = digits[wanted] >= 5;
+        // `truncate` keeps the first `wanted`. The carry then runs left over the nines, as in
+        // `decimals_from_digits`; where all are nines, `9.995` to two places, it leaves a 1 and one
+        // zero too many, which goes, and the exponent is one more: `1.00`, ten times as much.
         digits.truncate(wanted);
         if round_up {
             let mut index = wanted;
@@ -190,6 +277,15 @@ pub fn format_scientific_upper(value: f64, places: usize) -> String {
     };
     let exponent_sign = if scientific < 0 { '-' } else { '+' };
     format!("{sign}{body}E{exponent_sign}{:02}", scientific.abs())
+}
+
+/// `String.format("%.Ne", value)`: [`format_scientific_upper`] in small letters, and the words of
+/// `%f` for no number.
+pub fn format_scientific(value: f64, places: usize) -> String {
+    if !value.is_finite() {
+        return format_decimals(value, places);
+    }
+    format_scientific_upper(value, places).replace('E', "e")
 }
 
 /// `Double.toString(value)` laid out as a plain decimal, with at least `places` fraction digits.
@@ -248,6 +344,24 @@ mod tests {
         assert_eq!(format!("{:.3}", 0.0625_f64), "0.062", "which is not Java's");
     }
 
+    /// A tie is one of the digits: 0.1025 is a little less than that, and Java still rounds it up.
+    /// Then a zero before the digits, a carry into the exponent, a tie six places down, and the two
+    /// kinds of value that have no digits to round.
+    #[test]
+    fn the_exponent_form_rounds_the_digits_half_up() {
+        assert_eq!(format_scientific(0.1025, 2), "1.03e-01");
+        assert_eq!(format_scientific(0.01005, 2), "1.01e-02");
+        assert_eq!(format_scientific(9.995e-5, 2), "1.00e-04");
+        assert_eq!(format_scientific(1.0000015, 6), "1.000002e+00");
+        assert_eq!(format_scientific(0.0, 2), "0.00e+00");
+        assert_eq!(format_scientific(f64::NEG_INFINITY, 6), "-Infinity");
+        assert_eq!(
+            format!("{:.2e}", 0.1025_f64),
+            "1.02e-1",
+            "which is not Java's"
+        );
+    }
+
     #[test]
     fn the_non_finite_spellings_are_javas() {
         assert_eq!(format_decimals(f64::NAN, 2), "NaN");
@@ -255,6 +369,7 @@ mod tests {
         assert_eq!(format_decimals(f64::NEG_INFINITY, 2), "-Infinity");
     }
 
+    /// `ClipReads` prints what share of the bases it clipped, 0 of 0 where it saw no read.
     #[test]
     fn the_percentages_clip_reads_prints() {
         assert_eq!(format_decimals(100.0 * 2.0 / 7.0, 2), "28.57");
@@ -265,6 +380,39 @@ mod tests {
             format_decimals(100.0 * nothing_examined / nothing_examined, 2),
             "NaN"
         );
+    }
+
+    /// The quick way answers as the digits do, on random values of every size, on every tie of a
+    /// few places and on the doubles next to it, and turns the ties away.
+    #[test]
+    fn the_quick_way_answers_as_the_digits_do() {
+        let mut random = crate::java_random::JavaRandom::new(47);
+        let mut quick = 0;
+        for round in 0..20_000 {
+            let places = round % 10;
+            // Some whole number and a half, as many places down.
+            let tie =
+                (random.next_int_bound(2_000_000) as f64 + 0.5) / 10u64.pow(places as u32) as f64;
+            let sized = random.next_double() * 10u64.pow(random.next_int_bound(19) as u32) as f64;
+            for value in [
+                tie,
+                tie.next_up(),
+                tie.next_down(),
+                sized,
+                -sized,
+                sized / 1e18,
+                f64::from_bits(random.next_long() as u64),
+            ] {
+                let digits = decimals_from_digits(value, places);
+                assert_eq!(format_decimals(value, places), digits, "{value} {places}");
+                quick += usize::from(quick_decimals(value, places).is_some());
+            }
+            assert_eq!(quick_decimals(tie, places), None, "{tie} {places}");
+        }
+        assert!(quick > 50_000, "{quick} of 140,000 the quick way");
+        for value in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(format_decimals(value, 3), decimals_from_digits(value, 3));
+        }
     }
 
     #[test]

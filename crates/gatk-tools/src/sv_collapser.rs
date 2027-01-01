@@ -30,7 +30,9 @@
 //! called, GQ, number non-reference, CNQ, distance of CN from ECN, deletion over duplication), and
 //! it is copied whole. `Stream.max` keeps the FIRST of equal genotypes, which is member order.
 
+use gatk_engine::variant_getters::genotype_int;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::AttributeError;
 use htsjdk_vcf::variant::{Genotype, Value};
 
 use crate::sv_call_record::{Evidence, SvCallRecord};
@@ -85,12 +87,29 @@ pub const CLUSTER_MEMBER_IDS_KEY: &str = "MEMBERS";
 pub enum CollapseError {
     MultipleContigsA,
     MultipleContigsB,
-    IncompatibleTypes { types: Vec<String> },
-    NonSymbolicAllele { allele: String },
-    InvalidReferenceLocus { contig: String, position: i32 },
-    NullBreakendStrand { first: bool },
+    IncompatibleTypes {
+        types: Vec<String>,
+    },
+    NonSymbolicAllele {
+        allele: String,
+    },
+    InvalidReferenceLocus {
+        contig: String,
+        position: i32,
+    },
+    NullBreakendStrand {
+        first: bool,
+    },
     SubtypedMultiallelic,
     MissingExpectedCopyNumber,
+    /// A FORMAT field that is no integer.
+    NotAnInteger(AttributeError),
+}
+
+impl From<AttributeError> for CollapseError {
+    fn from(error: AttributeError) -> CollapseError {
+        CollapseError::NotAnInteger(error)
+    }
 }
 
 impl CollapseError {
@@ -100,6 +119,7 @@ impl CollapseError {
             | CollapseError::MultipleContigsB
             | CollapseError::InvalidReferenceLocus { .. }
             | CollapseError::SubtypedMultiallelic => "java.lang.IllegalStateException",
+            CollapseError::NotAnInteger(error) => error.class(),
             _ => "java.lang.IllegalArgumentException",
         }
     }
@@ -129,6 +149,7 @@ impl CollapseError {
                     "Second breakend strand cannot be null".to_string()
                 }
             }
+            CollapseError::NotAnInteger(error) => error.message(),
             CollapseError::SubtypedMultiallelic => {
                 "Multi-allelic variants with subtyped alleles are not supported.".to_string()
             }
@@ -172,24 +193,6 @@ pub struct Collapsed {
     pub filters: Vec<String>,
 }
 
-/// An integer FORMAT field, `getAttributeAsInt(genotype, key, default)`.
-///
-/// That reads `getExtendedAttribute` only, so an inline field such as `GQ` is never found and
-/// answers the default: `genotypeQualityComparator` ranks every genotype alike.
-pub fn genotype_int(genotype: &Genotype, key: &str, default: i32) -> i32 {
-    genotype
-        .extended
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| match value {
-            Value::Int(value) => Some(*value as i32),
-            Value::Double(value) => Some(*value as i32),
-            Value::Missing => None,
-            other => other.format().and_then(|text| text.parse().ok()),
-        })
-        .unwrap_or(default)
-}
-
 fn has_extended(genotype: &Genotype, key: &str) -> bool {
     genotype.extended.iter().any(|(name, _)| name == key)
 }
@@ -210,7 +213,7 @@ pub fn is_carrier(
     if !has_extended(genotype, "ECN") {
         return Err(CollapseError::MissingExpectedCopyNumber);
     }
-    let expected = genotype_int(genotype, "ECN", 0);
+    let expected = genotype_int(genotype, "ECN", 0)?;
     if expected == 0 {
         return Ok(false);
     }
@@ -221,7 +224,7 @@ pub fn is_carrier(
             .iter()
             .any(|allele| !allele.is_no_call() && !allele.is_reference()));
     }
-    let copy_number = genotype_int(genotype, "CN", genotype_int(genotype, "RD_CN", expected));
+    let copy_number = genotype_int(genotype, "CN", genotype_int(genotype, "RD_CN", expected)?)?;
     Ok(match sv_type {
         SvType::Del => copy_number < expected,
         SvType::Dup => copy_number > expected,
@@ -495,35 +498,43 @@ fn collapse_alt_alleles(
     Ok(vec![symbolic(&format!("<{}>", kept.join(":")))])
 }
 
-/// `getRepresentativeGenotype`'s chain, as one sort key: larger is better.
-fn genotype_key(genotype: &Genotype) -> (i64, i64, i32, i64, i32, i64, i32) {
-    let non_ref = genotype
-        .alleles
-        .iter()
-        .filter(|a| !a.is_reference() && !a.is_no_call())
-        .count() as i64;
-    let called = genotype.alleles.iter().filter(|a| !a.is_no_call()).count() as i64;
-    let expected = genotype_int(genotype, "ECN", 0);
-    let copy_number = genotype_int(genotype, "CN", 0);
-    let deletion_expected = genotype_int(genotype, "ECN", 0);
-    let is_deletion = genotype_int(genotype, "CN", deletion_expected) < deletion_expected;
-    (
-        non_ref.min(1),
-        called,
-        genotype_int(genotype, "GQ", 0),
+/// `getRepresentativeGenotype`'s chain: how one genotype ranks against another, the greater the
+/// better. A link is asked only where those before it tie, so a FORMAT field that is no integer is
+/// refused only there.
+fn rank(a: &Genotype, b: &Genotype) -> Result<std::cmp::Ordering, AttributeError> {
+    type Link = fn(&Genotype) -> Result<i64, AttributeError>;
+    fn non_ref(genotype: &Genotype) -> i64 {
+        (genotype.alleles.iter())
+            .filter(|a| !a.is_reference() && !a.is_no_call())
+            .count() as i64
+    }
+    const LINKS: [Link; 7] = [
+        |g| Ok(non_ref(g).min(1)),
+        |g| Ok(g.alleles.iter().filter(|a| !a.is_no_call()).count() as i64),
+        |g| Ok(genotype_int(g, "GQ", 0)?.into()),
         // Fewer non-reference alleles is better here: the comparator is reversed.
-        -non_ref,
-        genotype_int(genotype, "CNQ", 0),
+        |g| Ok(-non_ref(g)),
+        |g| Ok(genotype_int(g, "CNQ", 0)?.into()),
         // A copy number closer to the expected one is better.
-        -i64::from((expected - copy_number).abs()),
+        |g| {
+            let expected = genotype_int(g, "ECN", 0)?;
+            Ok(-i64::from((expected - genotype_int(g, "CN", 0)?).abs()))
+        },
         // `genotypeDelOverDupComparator` answers 1 for a deletion against a non-deletion, so the
         // deletion is the greater and wins.
-        if is_deletion { 1 } else { 0 },
-    )
+        |g| {
+            let expected = genotype_int(g, "ECN", 0)?;
+            Ok((genotype_int(g, "CN", expected)? < expected).into())
+        },
+    ];
+    for link in LINKS {
+        let order = link(a)?.cmp(&link(b)?);
+        if order.is_ne() {
+            return Ok(order);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
 }
-
-/// The key [`genotype_key`] ranks genotypes by.
-type GenotypeKey = (i64, i64, i32, i64, i32, i64, i32);
 
 /// `collapseAllGenotypes` then `harmonizeAltAlleles`, the winning genotypes moved out of
 /// `members`.
@@ -534,25 +545,21 @@ fn collapse_genotypes(
 ) -> Result<Vec<Genotype>, CollapseError> {
     // Each sample in the order it is first seen, with where the best of its genotypes so far is.
     // One pass in member order then genotype order visits each sample's candidates in the order a
-    // pass per sample would. A sample with a single candidate is never ranked.
+    // pass per sample would.
     let mut slot: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut best: Vec<(usize, usize, Option<GenotypeKey>)> = Vec::new();
+    let mut best: Vec<(usize, usize)> = Vec::new();
     for (m, member) in members.iter().enumerate() {
         for (g, genotype) in member.genotypes.iter().enumerate() {
             match slot.entry(genotype.sample_name.as_str()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(best.len());
-                    best.push((m, g, None));
+                    best.push((m, g));
                 }
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     let current = &mut best[*entry.get()];
-                    let current_key = *current.2.get_or_insert_with(|| {
-                        genotype_key(&members[current.0].genotypes[current.1])
-                    });
-                    let key = genotype_key(genotype);
                     // `maxBy` keeps the first of equals, so a later one must be strictly greater.
-                    if key > current_key {
-                        *current = (m, g, Some(key));
+                    if rank(genotype, &members[current.0].genotypes[current.1])?.is_gt() {
+                        *current = (m, g);
                     }
                 }
             }
@@ -560,7 +567,7 @@ fn collapse_genotypes(
     }
     drop(slot);
     let mut collapsed: Vec<Genotype> = Vec::with_capacity(best.len());
-    for (m, g, _) in best {
+    for (m, g) in best {
         // Each genotype wins for its own sample only, so it is moved out at most once.
         let mut genotype =
             std::mem::replace(&mut members[m].genotypes[g], Genotype::new("", Vec::new()));

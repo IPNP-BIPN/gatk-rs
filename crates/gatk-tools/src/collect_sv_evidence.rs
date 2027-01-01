@@ -1,367 +1,34 @@
 //! `CollectSVEvidence`: what one BAM contributes to structural-variant calling.
 //!
-//! One traversal writes four evidence files, and each has its own rule for which reads it will
-//! look at: discordant pairs, split-read positions, per-site allele depths and per-interval read
-//! counts.
+//! One traversal writes four evidence files, and each has its own rule for which reads it looks at:
+//! split-read positions, discordant pairs, per-site allele depths and per-interval read counts. The
+//! four collectors here are fed one read at a time, in that order, and hand each record over as
+//! soon as no later read can change it. What a run holds is one locus of pairs, the split positions
+//! the last read can still reach, the sites under it and one interval, whatever the file's size.
 //!
-//! Each writer is a collector fed one read at a time, so a traversal holds the pending split
-//! positions, one locus of discordant pairs and the per-site and per-interval counts, never the
-//! reads. The functions over a slice of reads are those collectors run over the slice.
+//! No collector filters: the tool's default filters are the walker's, and `--disable-read-filter`
+//! turns them off, after which an unmapped read is refused by whichever collector asks it for a
+//! contig first.
+//!
+//! What a damaged or unusual input gives was read off GATK 4.7.0.0 run on small files, which
+//! `crates/gatk-cli/tests/evidence_files_against_gatk.rs` replays.
 
-use crate::block_compressed_interval_stream::{IntervalStreamWriter, SvFeaturesHeader};
-use crate::feature_output_stream::{BlockCompressedFeatures, BlockError};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use gatk_engine::java_format::format_decimals;
+use gatk_engine::locus_iterator::is_base_inside_adaptor;
+use gatk_engine::read::{is_paired, is_proper_pair, is_unmapped, mate_is_unmapped};
+use gatk_engine::read_utils;
+use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SequenceRecord;
-use htsjdk_tribble::tabix::{TabixFormat, ZERO_BASED};
-use std::collections::HashMap;
-use std::io::Write;
+use htsjdk_bam::record::BamRecord;
+use htsjdk_vcf::variant::VariantContext;
 
-/// One read, reduced to what the four writers read off it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Read {
-    pub name: String,
-    pub contig_index: usize,
-    pub contig: String,
-    pub start: i32,
-    pub mapping_quality: i32,
-    /// Cigar as (operator, length), the operator being one of `M`, `S`, `D`, `I`, `N`, `H`.
-    pub cigar: Vec<(char, i32)>,
-    pub paired: bool,
-    pub properly_paired: bool,
-    pub mate_unmapped: bool,
-    pub mate_contig_index: Option<usize>,
-    pub mate_contig: Option<String>,
-    pub mate_start: Option<i32>,
-    pub reverse_strand: bool,
-    pub mate_reverse_strand: bool,
-    pub supplementary: bool,
-    pub secondary: bool,
-    pub duplicate: bool,
-    pub unmapped: bool,
-    /// The bases and their qualities, for the site-depth counter.
-    pub bases: Vec<u8>,
-    pub base_qualities: Vec<i32>,
-    /// `ReadUtils.getAdaptorBoundary`, kept only where `isBaseInsideAdaptor` can be true: the
-    /// boundary computes and the fragment length is at most `DEFAULT_ADAPTOR_SIZE`.
-    pub adaptor_boundary: Option<i32>,
-}
-
-impl Read {
-    /// `ReadUtils.isBaseInsideAdaptor`, which the site-depth walk asks of every site it reaches.
-    pub fn is_inside_adaptor(&self, position: i32) -> bool {
-        match self.adaptor_boundary {
-            None => false,
-            Some(boundary) if self.reverse_strand => position <= boundary,
-            Some(boundary) => position >= boundary,
-        }
-    }
-}
-
-/// The two default read filters this tool adds on top of the walker's own.
-pub fn passes_default_filters(read: &Read) -> bool {
-    !read.unmapped && !read.duplicate
-}
-
-/// The outer test in `apply`: a read whose MATE is unmapped, a supplementary alignment and a
-/// secondary alignment are all skipped by both the split and the discordant writer, and by neither
-/// of the two depth counters.
-pub fn contributes_to_pair_evidence(read: &Read) -> bool {
-    !(read.paired && read.mate_unmapped) && !read.supplementary && !read.secondary
-}
-
-/// `isSoftClipped`: EXACTLY one end. A read clipped at both ends is not a split read at all.
-pub fn is_soft_clipped(read: &Read) -> bool {
-    let Some((first, _)) = read.cigar.first() else {
-        return false;
-    };
-    let Some((last, _)) = read.cigar.last() else {
-        return false;
-    };
-    (*first == 'S') != (*last == 'S')
-}
-
-/// Which side of the split a position marks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Side {
-    Left,
-    Right,
-    /// Neither end is a match, so the read gives no position.
-    Middle,
-}
-
-impl Side {
-    pub fn name(self) -> &'static str {
-        match self {
-            Side::Left => "left",
-            Side::Right => "right",
-            Side::Middle => "middle",
-        }
-    }
-}
-
-fn consumes_reference(operator: char) -> bool {
-    matches!(operator, 'M' | 'D' | 'N' | '=' | 'X')
-}
-
-/// `getSplitPosition`.
-///
-/// The FIRST element being a match wins, whatever the last one is, and the position it gives is the
-/// start plus every reference-consuming length: a deletion inside the alignment moves it out by its
-/// own length. Only when the first is not a match is the last one asked.
-pub fn split_position(read: &Read) -> (i32, Side) {
-    match read.cigar.first() {
-        Some(('M', _)) => {
-            let match_length: i32 = read
-                .cigar
-                .iter()
-                .filter(|(operator, _)| consumes_reference(*operator))
-                .map(|(_, length)| *length)
-                .sum();
-            (read.start + match_length, Side::Right)
-        }
-        _ => match read.cigar.last() {
-            Some(('M', _)) => (read.start, Side::Left),
-            _ => (-1, Side::Middle),
-        },
-    }
-}
-
-/// One split-read record: a position, a side and how many reads were clipped there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SplitRead {
-    pub contig: String,
-    /// The codec writes it zero-based.
-    pub position: i32,
-    pub side: Side,
-    pub count: i32,
-}
-
-/// Every split-read record one BAM produces, in output order.
-///
-/// Identical (position, side) pairs are counted together; the SAME position reached from the two
-/// sides stays two records, because the side is part of what is compared.
-pub fn split_reads(reads: &[Read]) -> Vec<SplitRead> {
-    let mut collector = SplitCollector::default();
-    let mut out = Vec::new();
-    for read in reads {
-        collector.apply(read, &mut |split| out.push(split));
-    }
-    collector.finish(&mut |split| out.push(split));
-    out
-}
-
-/// [`split_reads`] a read at a time: the positions still pending on the current contig.
-///
-/// The buffer is a priority queue over position then side. A read starting at `s` can only add a
-/// position at `s` or past it, so a position before `s` is final and is written; a new contig
-/// writes all of them.
-#[derive(Debug, Default)]
-pub struct SplitCollector {
-    contig: Option<String>,
-    pending: std::collections::BTreeMap<(i32, Side), i32>,
-}
-
-impl SplitCollector {
-    pub fn apply(&mut self, read: &Read, emit: &mut dyn FnMut(SplitRead)) {
-        if !passes_default_filters(read) || !contributes_to_pair_evidence(read) {
-            return;
-        }
-        if !is_soft_clipped(read) {
-            return;
-        }
-        let (position, side) = split_position(read);
-        if side == Side::Middle {
-            return;
-        }
-        if self.contig.as_deref() != Some(read.contig.as_str()) {
-            self.finish(emit);
-            self.contig = Some(read.contig.clone());
-        } else {
-            while let Some(entry) = self.pending.first_entry() {
-                if entry.key().0 >= read.start {
-                    break;
-                }
-                let ((position, side), count) = entry.remove_entry();
-                emit(self.record(position, side, count));
-            }
-        }
-        *self.pending.entry((position, side)).or_default() += 1;
-    }
-
-    /// Writes every pending position.
-    pub fn finish(&mut self, emit: &mut dyn FnMut(SplitRead)) {
-        for ((position, side), count) in std::mem::take(&mut self.pending) {
-            emit(self.record(position, side, count));
-        }
-    }
-
-    fn record(&self, position: i32, side: Side, count: i32) -> SplitRead {
-        SplitRead {
-            contig: self.contig.clone().unwrap_or_default(),
-            // The codec writes zero-based positions.
-            position: position - 1,
-            side,
-            count,
-        }
-    }
-}
-
-/// One discordant-pair record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscordantPair {
-    pub contig: String,
-    /// Zero-based, as the codec writes it.
-    pub position: i32,
-    /// `!isReverseStrand`. The codec prints `+` for true, so the two negations cancel and the
-    /// output shows the read's own strand.
-    pub strand: bool,
-    pub mate_contig: String,
-    pub mate_position: i32,
-    pub mate_strand: bool,
-}
-
-/// `getReportableDiscordantReadPair`: a pair is written ONCE, by whichever of its two reads has the
-/// smaller contig index, or the smaller start, and at an EQUAL start by the first of the two SEEN.
-///
-/// The last case is tracked by NAME within the locus, so two different pairs at one position are
-/// still two records: the name set only ever suppresses a read's own mate.
-pub fn discordant_pairs(reads: &[Read]) -> Vec<DiscordantPair> {
-    let mut collector = PairCollector::default();
-    reads
-        .iter()
-        .filter_map(|read| collector.apply(read))
-        .collect()
-}
-
-/// [`discordant_pairs`] a read at a time: the locus it is on and the names seen there.
-#[derive(Debug)]
-pub struct PairCollector {
-    seen_at_locus: Vec<String>,
-    current_position: i32,
-}
-
-impl Default for PairCollector {
-    fn default() -> Self {
-        PairCollector {
-            seen_at_locus: Vec::new(),
-            current_position: -1,
-        }
-    }
-}
-
-impl PairCollector {
-    pub fn apply(&mut self, read: &Read) -> Option<DiscordantPair> {
-        if !passes_default_filters(read) || !contributes_to_pair_evidence(read) {
-            return None;
-        }
-        // An UNPAIRED read reports properly_paired as false, and the writer then asks it for a
-        // mate it does not have: see `crashes_on_an_unpaired_read`.
-        if read.properly_paired {
-            return None;
-        }
-        if read.start != self.current_position {
-            self.current_position = read.start;
-            self.seen_at_locus.clear();
-        }
-        let mate_index = read.mate_contig_index?;
-        let mate_start = read.mate_start.unwrap_or(0);
-        let reportable = if read.contig_index < mate_index {
-            true
-        } else if read.contig_index == mate_index {
-            if read.start < mate_start {
-                true
-            } else if read.start == mate_start {
-                match self
-                    .seen_at_locus
-                    .iter()
-                    .position(|name| *name == read.name)
-                {
-                    // Seen before at this locus: removed and dropped.
-                    Some(at) => {
-                        self.seen_at_locus.remove(at);
-                        false
-                    }
-                    None => {
-                        self.seen_at_locus.push(read.name.clone());
-                        true
-                    }
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        reportable.then(|| DiscordantPair {
-            contig: read.contig.clone(),
-            position: read.start - 1,
-            strand: !read.reverse_strand,
-            mate_contig: read.mate_contig.clone().unwrap_or_default(),
-            mate_position: mate_start - 1,
-            mate_strand: !read.mate_reverse_strand,
-        })
-    }
-}
-
-/// `DiscordantReadComparator`, which sorts the pairs gathered at one start before they are
-/// written: contig by its dictionary index, start, the read's strand with `+` first, the mate's
-/// contig by its dictionary index, the mate's start, the mate's strand with `+` first. A contig the
-/// dictionary lacks is index -1, `None` here, and sorts first. Equal records are all kept.
-pub fn pair_order(
-    a: &DiscordantPair,
-    b: &DiscordantPair,
-    index: &dyn Fn(&str) -> Option<usize>,
-) -> std::cmp::Ordering {
-    index(&a.contig)
-        .cmp(&index(&b.contig))
-        .then_with(|| a.position.cmp(&b.position))
-        .then_with(|| b.strand.cmp(&a.strand))
-        .then_with(|| index(&a.mate_contig).cmp(&index(&b.mate_contig)))
-        .then_with(|| a.mate_position.cmp(&b.mate_position))
-        .then_with(|| b.mate_strand.cmp(&a.mate_strand))
-}
-
-/// Asking an unpaired read for its mate is what the discordant writer does, and it throws.
-pub const UNPAIRED_MATE_MESSAGE: &str = "Cannot get mate information for an unpaired read";
-
-/// True when the discordant writer would ask this read for a mate it does not have.
-pub fn crashes_on_an_unpaired_read(read: &Read) -> bool {
-    passes_default_filters(read) && contributes_to_pair_evidence(read) && !read.paired
-}
-
-/// One candidate site-depth locus.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Site {
-    pub contig: String,
-    pub position: i32,
-    pub reference: String,
-    pub alternates: Vec<String>,
-}
-
-impl Site {
-    /// `isSNP`, which here also requires the site to be biallelic.
-    pub fn is_biallelic_snp(&self) -> bool {
-        self.reference.len() == 1 && self.alternates.len() == 1 && self.alternates[0].len() == 1
-    }
-}
-
-/// `BAFSiteIterator`: biallelic SNPs at NEW loci only, so a repeated position, a triallelic site
-/// and an indel are all walked past.
-pub fn baf_sites(sites: &[Site]) -> Vec<Site> {
-    let mut out: Vec<Site> = Vec::new();
-    for site in sites {
-        if !site.is_biallelic_snp() {
-            continue;
-        }
-        let new_locus = match out.last() {
-            None => true,
-            Some(last) => last.contig != site.contig || last.position < site.position,
-        };
-        if new_locus {
-            out.push(site.clone());
-        }
-    }
-    out
-}
+use crate::main_entry::Thrown;
+use crate::remove_nearby_indels::{variant_type, VariantType};
+use crate::site_depth_to_baf::nucleotide_ordinal;
+use crate::sv_evidence_text::{Detail, Kind, Record};
 
 /// `MIN_SITE_DEPTH_MAPQ`, `MIN_SITE_DEPTH_BASEQ` and `MIN_DEPTH_EVIDENCE_MAPQ`, whose three
 /// different defaults are what let one read be counted for depth and not for site depth.
@@ -369,638 +36,27 @@ pub const DEFAULT_SITE_DEPTH_MIN_MAPQ: i32 = 30;
 pub const DEFAULT_SITE_DEPTH_MIN_BASEQ: i32 = 20;
 pub const DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ: i32 = 0;
 
-/// One site-depth record: the four base counts, in `A`, `C`, `G`, `T` order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SiteDepth {
-    pub contig: String,
-    /// Zero-based, as the codec writes it.
-    pub position: i32,
-    pub counts: [i32; 4],
-}
-
-fn base_index(base: u8) -> Option<usize> {
-    match base {
-        b'A' | b'a' => Some(0),
-        b'C' | b'c' => Some(1),
-        b'G' | b'g' => Some(2),
-        b'T' | b't' => Some(3),
-        _ => None,
-    }
-}
-
-/// The site depths one BAM produces over the given loci.
-///
-/// The mapping-quality floor removes a whole READ; the base-quality floor removes a single BASE.
-/// A locus no read covers is still written, with four zeros.
-pub fn site_depths(
-    reads: &[Read],
-    sites: &[Site],
-    min_mapping_quality: i32,
-    min_base_quality: i32,
-) -> Vec<SiteDepth> {
-    let mut counter = SiteCounter::new(sites, min_mapping_quality, min_base_quality);
-    for read in reads {
-        counter.apply(read);
-    }
-    counter.finish()
-}
-
-/// [`site_depths`] a read at a time: each read adds to the sites inside its span, found through a
-/// per-contig index, and the counts are written once every read was seen.
-#[derive(Debug)]
-pub struct SiteCounter {
-    sites: Vec<Site>,
-    counts: Vec<[i32; 4]>,
-    by_contig: std::collections::HashMap<String, Vec<(i32, usize)>>,
-    min_mapping_quality: i32,
-    min_base_quality: i32,
-}
-
-impl SiteCounter {
-    pub fn new(sites: &[Site], min_mapping_quality: i32, min_base_quality: i32) -> Self {
-        let sites = baf_sites(sites);
-        let mut by_contig: std::collections::HashMap<String, Vec<(i32, usize)>> =
-            std::collections::HashMap::new();
-        for (index, site) in sites.iter().enumerate() {
-            by_contig
-                .entry(site.contig.clone())
-                .or_default()
-                .push((site.position, index));
-        }
-        for list in by_contig.values_mut() {
-            list.sort_unstable();
-        }
-        SiteCounter {
-            counts: vec![[0; 4]; sites.len()],
-            sites,
-            by_contig,
-            min_mapping_quality,
-            min_base_quality,
-        }
-    }
-
-    pub fn apply(&mut self, read: &Read) {
-        if !passes_default_filters(read) || read.mapping_quality < self.min_mapping_quality {
-            return;
-        }
-        let Some(list) = self.by_contig.get(&read.contig) else {
-            return;
-        };
-        let end = read.start
-            + read
-                .cigar
-                .iter()
-                .filter(|(operator, _)| consumes_reference(*operator))
-                .map(|(_, length)| *length)
-                .sum::<i32>();
-        let first = list.partition_point(|(position, _)| *position < read.start);
-        for &(position, index) in list[first..].iter().take_while(|(p, _)| *p < end) {
-            // Only the aligned matches are walked, so the offset is into the leading match.
-            let Some(offset) = reference_offset(read, position) else {
-                continue;
-            };
-            if read.is_inside_adaptor(position) {
-                continue;
-            }
-            if read.base_qualities.get(offset).copied().unwrap_or(0) < self.min_base_quality {
-                continue;
-            }
-            if let Some(base) = read.bases.get(offset).copied().and_then(base_index) {
-                self.counts[index][base] += 1;
-            }
-        }
-    }
-
-    /// A locus no read covers is still written, with four zeros.
-    pub fn finish(self) -> Vec<SiteDepth> {
-        self.sites
-            .into_iter()
-            .zip(self.counts)
-            .map(|(site, counts)| SiteDepth {
-                contig: site.contig,
-                position: site.position - 1,
-                counts,
-            })
-            .collect()
-    }
-}
-
-/// Where a reference position falls in a read's bases, walking its cigar. `None` when the position
-/// is outside the read or falls in a deletion.
-pub fn reference_offset(read: &Read, position: i32) -> Option<usize> {
-    let mut reference = read.start;
-    let mut query = 0usize;
-    for (operator, length) in &read.cigar {
-        match operator {
-            'M' | '=' | 'X' => {
-                if position >= reference && position < reference + length {
-                    return Some(query + (position - reference) as usize);
-                }
-                reference += length;
-                query += *length as usize;
-            }
-            'D' | 'N' => {
-                if position >= reference && position < reference + length {
-                    return None;
-                }
-                reference += length;
-            }
-            'I' | 'S' => query += *length as usize,
-            _ => {}
-        }
-    }
-    None
-}
-
-/// One depth-evidence interval and the reads that started inside it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DepthEvidence {
-    pub contig: String,
-    /// The interval file's own coordinates, written back unchanged.
-    pub start: i32,
-    pub end: i32,
-    pub count: i32,
-}
-
-/// The read counts one BAM produces over the given intervals.
-///
-/// A read is counted for the interval its START falls in, and an interval no read reaches is still
-/// written with a count of zero.
-pub fn depth_evidence(
-    reads: &[Read],
-    intervals: &[(String, i32, i32)],
-    min_mapping_quality: i32,
-) -> Vec<DepthEvidence> {
-    let mut counter = DepthCounter::new(intervals, min_mapping_quality);
-    for read in reads {
-        counter.apply(read);
-    }
-    counter.finish()
-}
-
-/// [`depth_evidence`] a read at a time. Per contig the intervals are sorted by start beside the
-/// running maximum of their ends, so the intervals holding a read's start are found by walking
-/// back from the last one starting before it while that maximum still reaches it; every one of
-/// them counts the read, overlapping or not.
-#[derive(Debug)]
-pub struct DepthCounter {
-    intervals: Vec<(String, i32, i32)>,
-    counts: Vec<i32>,
-    /// Per contig: (start, end, running maximum end, interval index), sorted by start.
-    by_contig: std::collections::HashMap<String, Vec<(i32, i32, i32, usize)>>,
-    min_mapping_quality: i32,
-}
-
-impl DepthCounter {
-    pub fn new(intervals: &[(String, i32, i32)], min_mapping_quality: i32) -> Self {
-        let mut by_contig: std::collections::HashMap<String, Vec<(i32, i32, i32, usize)>> =
-            std::collections::HashMap::new();
-        for (index, (contig, start, end)) in intervals.iter().enumerate() {
-            by_contig
-                .entry(contig.clone())
-                .or_default()
-                .push((*start, *end, *end, index));
-        }
-        for list in by_contig.values_mut() {
-            list.sort_unstable();
-            let mut reach = i32::MIN;
-            for entry in list.iter_mut() {
-                reach = reach.max(entry.1);
-                entry.2 = reach;
-            }
-        }
-        DepthCounter {
-            counts: vec![0; intervals.len()],
-            intervals: intervals.to_vec(),
-            by_contig,
-            min_mapping_quality,
-        }
-    }
-
-    pub fn apply(&mut self, read: &Read) {
-        if !passes_default_filters(read) || read.mapping_quality < self.min_mapping_quality {
-            return;
-        }
-        let Some(list) = self.by_contig.get(&read.contig) else {
-            return;
-        };
-        // The BED start is exclusive of the first base, so the interval covers start + 1 through
-        // end.
-        let before = list.partition_point(|entry| entry.0 < read.start);
-        for &(_, end, reach, index) in list[..before].iter().rev() {
-            if reach < read.start {
-                break;
-            }
-            if end >= read.start {
-                self.counts[index] += 1;
-            }
-        }
-    }
-
-    /// An interval no read reaches is still written with a count of zero.
-    pub fn finish(self) -> Vec<DepthEvidence> {
-        self.intervals
-            .into_iter()
-            .zip(self.counts)
-            .map(|((contig, start, end), count)| DepthEvidence {
-                contig,
-                start,
-                end,
-                count,
-            })
-            .collect()
-    }
-}
-
 /// The message when no output file was asked for at all.
 pub const NO_OUTPUT_MESSAGE: &str = "You must supply at least one output file: PE, SR, SD, or RD";
 
+/// Asking an unpaired read for its mate is what the discordant writer does, and it throws.
+pub const UNPAIRED_MATE_MESSAGE: &str = "Cannot get mate information for an unpaired read";
+
 /// Each writer refuses a file name it could not read back, with its own wording and its own three
 /// extensions.
-pub fn bad_name_message(kind: &str, filename: &str) -> String {
-    let (what, extensions) = match kind {
-        "pe" => (
-            "discordant pair evidence",
-            ".pe.txt\", \".pe.txt.gz\", or \".pe.bci",
-        ),
-        "sr" => (
-            "split read evidence",
-            ".sr.txt\", \".sr.txt.gz\", or \".sr.bci",
-        ),
-        "sd" => (
-            "site depth evidence",
-            ".sd.txt\", \".sd.txt.gz\", or \".sd.bci",
-        ),
-        "rd" => ("depth evidence", ".rd.txt\", \".rd.txt.gz\", or \".rd.bci"),
-        other => panic!("an unknown writer {other}"),
+pub fn bad_name_message(kind: Kind, filename: &str) -> String {
+    let (what, extension) = match kind {
+        Kind::Pair => ("discordant pair", "pe"),
+        Kind::Split => ("split read", "sr"),
+        Kind::Site => ("site depth", "sd"),
+        Kind::Depth => ("depth", "rd"),
+        Kind::Baf => unreachable!("the tool writes none"),
     };
     format!(
-        "Attempting to write {what} to a file that can't be read as {what}: {filename}.  The \
-         file name should end with \"{extensions}\"."
+        "Attempting to write {what} evidence to a file that can't be read as {what} evidence: \
+         {filename}.  The file name should end with \".{extension}.txt\", \".{extension}.txt.gz\", \
+         or \".{extension}.bci\"."
     )
-}
-
-/// How a writer lays out the file its name selects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Encoding {
-    /// Tab-separated text, block compressed when the name says so.
-    Text { block_compressed: bool },
-    /// The binary container, `.bci`.
-    Bci,
-}
-
-/// `FileExtensions.BLOCK_COMPRESSED`, which `IOUtil.hasBlockCompressedExtension` tests.
-const BLOCK_COMPRESSED: [&str; 4] = [".gz", ".gzip", ".bgz", ".bgzf"];
-
-/// Which of the `kind` writer's two codecs claims `filename`, or `None` where neither does and the
-/// writer refuses it with [`bad_name_message`].
-///
-/// The writer asks the binary codec first: it lower-cases the name and tests `.<kind>.bci`. The text
-/// codec lower-cases it, strips ONE block-compressed extension, and tests `.<kind>.txt`, so
-/// `x.PE.TXT.BGZ` is block-compressed discordant pair evidence and `x.pe.bci.gz` is neither codec's.
-pub fn encoding(kind: &str, filename: &str) -> Option<Encoding> {
-    let lower = filename.to_lowercase();
-    if lower.ends_with(&format!(".{kind}.bci")) {
-        return Some(Encoding::Bci);
-    }
-    let block_compressed = BLOCK_COMPRESSED
-        .iter()
-        .any(|extension| lower.ends_with(extension));
-    let stripped = if block_compressed {
-        &lower[..lower.rfind('.').unwrap_or(lower.len())]
-    } else {
-        &lower[..]
-    };
-    stripped
-        .ends_with(&format!(".{kind}.txt"))
-        .then_some(Encoding::Text { block_compressed })
-}
-
-/// One evidence record as its two codecs see it: the text codec's line and tabix span, the BCI
-/// codec's binary record. Starts and ends here are the feature's own one-based `getStart()` and
-/// `getEnd()`; the text codecs print the start less one.
-pub trait Evidence {
-    /// The feature class's `getSimpleName()`, the BCI header's class name.
-    const CLASS: &'static str;
-    /// The text codec's `getTabixFormat()`.
-    const TABIX: TabixFormat;
-    fn contig(&self) -> &str;
-    fn start(&self) -> i32;
-    fn end(&self) -> i32;
-    /// The text codec's `encode`, without the newline.
-    fn line(&self, sample: &str) -> String;
-    /// The BCI codec's `encode`, given the dictionary index of each contig it names.
-    fn bci(
-        &self,
-        out: &mut Vec<u8>,
-        contig: &dyn Fn(&str) -> Result<i32, String>,
-    ) -> Result<(), String>;
-    /// The line the text codec's `makeSink` writes first, if any.
-    fn header(_sample: &str) -> Option<String> {
-        None
-    }
-}
-
-/// `getTabixFormat()` of the pair, split-read and site-depth codecs: one position, column 2.
-const POINT_TABIX: TabixFormat = TabixFormat::new(ZERO_BASED, 1, 2, 2, b'#', 0);
-/// `DepthEvidenceCodec.getTabixFormat()`: start and end, after a header line.
-const DEPTH_TABIX: TabixFormat = TabixFormat::new(ZERO_BASED, 1, 2, 3, b'#', 1);
-
-fn int(out: &mut Vec<u8>, value: i32) {
-    out.extend(value.to_be_bytes());
-}
-
-impl Evidence for DiscordantPair {
-    const CLASS: &'static str = "DiscordantPairEvidence";
-    const TABIX: TabixFormat = POINT_TABIX;
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.position + 1
-    }
-    fn end(&self) -> i32 {
-        self.position + 1
-    }
-    fn line(&self, sample: &str) -> String {
-        let strand = |plus| if plus { "+" } else { "-" };
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{sample}",
-            self.contig,
-            self.position,
-            strand(self.strand),
-            self.mate_contig,
-            self.mate_position,
-            strand(self.mate_strand)
-        )
-    }
-    fn bci(
-        &self,
-        out: &mut Vec<u8>,
-        contig: &dyn Fn(&str) -> Result<i32, String>,
-    ) -> Result<(), String> {
-        int(out, 0);
-        int(out, contig(&self.contig)?);
-        int(out, self.position + 1);
-        out.push(self.strand as u8);
-        int(out, contig(&self.mate_contig)?);
-        int(out, self.mate_position + 1);
-        out.push(self.mate_strand as u8);
-        Ok(())
-    }
-}
-
-impl Evidence for SplitRead {
-    const CLASS: &'static str = "SplitReadEvidence";
-    const TABIX: TabixFormat = POINT_TABIX;
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.position + 1
-    }
-    fn end(&self) -> i32 {
-        self.position + 1
-    }
-    fn line(&self, sample: &str) -> String {
-        format!(
-            "{}\t{}\t{}\t{}\t{sample}",
-            self.contig,
-            self.position,
-            self.side.name(),
-            self.count
-        )
-    }
-    fn bci(
-        &self,
-        out: &mut Vec<u8>,
-        contig: &dyn Fn(&str) -> Result<i32, String>,
-    ) -> Result<(), String> {
-        int(out, 0);
-        int(out, contig(&self.contig)?);
-        int(out, self.position + 1);
-        int(out, self.count);
-        // `getStrand()` is true for "right".
-        out.push((self.side == Side::Right) as u8);
-        Ok(())
-    }
-}
-
-impl Evidence for SiteDepth {
-    const CLASS: &'static str = "SiteDepth";
-    const TABIX: TabixFormat = POINT_TABIX;
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.position + 1
-    }
-    fn end(&self) -> i32 {
-        self.position + 1
-    }
-    // The SAMPLE sits between the position and the four counts.
-    fn line(&self, sample: &str) -> String {
-        let [a, c, g, t] = self.counts;
-        format!(
-            "{}\t{}\t{sample}\t{a}\t{c}\t{g}\t{t}",
-            self.contig, self.position
-        )
-    }
-    fn bci(
-        &self,
-        out: &mut Vec<u8>,
-        contig: &dyn Fn(&str) -> Result<i32, String>,
-    ) -> Result<(), String> {
-        int(out, contig(&self.contig)?);
-        int(out, self.position + 1);
-        int(out, 0);
-        for count in self.counts {
-            int(out, count);
-        }
-        Ok(())
-    }
-}
-
-impl Evidence for DepthEvidence {
-    const CLASS: &'static str = "DepthEvidence";
-    const TABIX: TabixFormat = DEPTH_TABIX;
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.start + 1
-    }
-    fn end(&self) -> i32 {
-        self.end
-    }
-    fn line(&self, _sample: &str) -> String {
-        format!(
-            "{}\t{}\t{}\t{}",
-            self.contig, self.start, self.end, self.count
-        )
-    }
-    fn bci(
-        &self,
-        out: &mut Vec<u8>,
-        contig: &dyn Fn(&str) -> Result<i32, String>,
-    ) -> Result<(), String> {
-        int(out, contig(&self.contig)?);
-        int(out, self.start + 1);
-        int(out, self.end);
-        int(out, 1);
-        int(out, self.count);
-        Ok(())
-    }
-    /// The one evidence file of the four whose text has a header: a column line naming the sample.
-    fn header(sample: &str) -> Option<String> {
-        Some(format!("#Chr\tStart\tEnd\t{sample}"))
-    }
-}
-
-/// Why an evidence writer stopped.
-#[derive(Debug)]
-pub enum SinkError {
-    /// The block-compressed text's deflater or index.
-    Block(BlockError),
-    /// The BCI writer's `UserException`, e.g. a contig the dictionary lacks.
-    User(String),
-}
-
-impl From<std::io::Error> for SinkError {
-    fn from(error: std::io::Error) -> Self {
-        SinkError::Block(BlockError::Deflate(error))
-    }
-}
-
-enum SinkKind<W: Write> {
-    Text(W),
-    BlockCompressed(BlockCompressedFeatures<W>),
-    Bci {
-        writer: IntervalStreamWriter<W>,
-        contigs: HashMap<String, i32>,
-        record: Vec<u8>,
-    },
-}
-
-/// One of the four writers `onTraversalStart` builds, with the codec its name selected, fed one
-/// record at a time. A `.bci` and a block-compressed name both write at `level`.
-pub struct EvidenceSink<W: Write> {
-    kind: SinkKind<W>,
-    sample: String,
-}
-
-impl<W: Write> EvidenceSink<W> {
-    /// `makeSink` for `E`, over the tool's dictionary and the one sample.
-    pub fn new<E: Evidence>(
-        out: W,
-        encoding: Encoding,
-        sample: &str,
-        dictionary: &[SequenceRecord],
-        level: u32,
-        deflater: htsjdk_bgzf::Deflater,
-    ) -> std::io::Result<Self> {
-        let kind = match encoding {
-            Encoding::Text {
-                block_compressed: false,
-            } => {
-                let mut out = out;
-                if let Some(header) = E::header(sample) {
-                    writeln!(out, "{header}")?;
-                }
-                SinkKind::Text(out)
-            }
-            Encoding::Text {
-                block_compressed: true,
-            } => {
-                let mut out =
-                    BlockCompressedFeatures::new(out, E::TABIX, dictionary, level, deflater);
-                if let Some(header) = E::header(sample) {
-                    out.write_header(&header)?;
-                }
-                SinkKind::BlockCompressed(out)
-            }
-            Encoding::Bci => {
-                let samples = [sample.to_string()];
-                let header = SvFeaturesHeader {
-                    class_name: E::CLASS,
-                    version: "1.0",
-                    samples: &samples,
-                    dictionary,
-                };
-                SinkKind::Bci {
-                    writer: IntervalStreamWriter::new(out, &header, level, deflater)?,
-                    contigs: dictionary
-                        .iter()
-                        .enumerate()
-                        .map(|(index, sequence)| (sequence.name.clone(), index as i32))
-                        .collect(),
-                    record: Vec::new(),
-                }
-            }
-        };
-        Ok(Self {
-            kind,
-            sample: sample.to_string(),
-        })
-    }
-
-    pub fn write<E: Evidence>(&mut self, evidence: &E) -> Result<(), SinkError> {
-        match &mut self.kind {
-            SinkKind::Text(out) => writeln!(out, "{}", evidence.line(&self.sample))?,
-            SinkKind::BlockCompressed(out) => out
-                .write(
-                    evidence.contig(),
-                    evidence.start(),
-                    evidence.end(),
-                    &evidence.line(&self.sample),
-                )
-                .map_err(SinkError::Block)?,
-            SinkKind::Bci {
-                writer,
-                contigs,
-                record,
-            } => {
-                let index = |name: &str| {
-                    contigs.get(name).copied().ok_or_else(|| {
-                        format!(
-                            "can't find contig name {name}.  Please check your dictionaries for \
-                             completeness and consistency."
-                        )
-                    })
-                };
-                record.clear();
-                evidence.bci(record, &index).map_err(SinkError::User)?;
-                writer.write(
-                    index(evidence.contig()).map_err(SinkError::User)?,
-                    evidence.start(),
-                    evidence.end(),
-                    record,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// `close`: the stream, and the `.tbi` bytes of a block-compressed one.
-    pub fn finish(
-        self,
-        index_level: u32,
-        deflater: htsjdk_bgzf::Deflater,
-    ) -> Result<(W, Option<Vec<u8>>), SinkError> {
-        match self.kind {
-            SinkKind::Text(mut out) => {
-                out.flush()?;
-                Ok((out, None))
-            }
-            SinkKind::BlockCompressed(out) => {
-                let (out, index) = out
-                    .finish(index_level, deflater)
-                    .map_err(SinkError::Block)?;
-                Ok((out, Some(index)))
-            }
-            SinkKind::Bci { writer, .. } => Ok((writer.finish()?, None)),
-        }
-    }
 }
 
 /// The message when the interval file holds nothing.
@@ -1008,177 +64,710 @@ pub fn empty_intervals_message(filename: &str) -> String {
     format!("{filename} contains no intervals.")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// What a collector hands a finished record to.
+pub type Out<'a> = dyn FnMut(Record) -> Result<(), Thrown> + 'a;
 
-    fn read(contig: &str, start: i32, cigar: &[(char, i32)]) -> Read {
-        Read {
-            name: format!("{contig}:{start}"),
-            contig_index: 0,
-            contig: contig.to_string(),
-            start,
-            mapping_quality: 60,
-            cigar: cigar.to_vec(),
-            paired: true,
-            properly_paired: true,
-            mate_unmapped: false,
-            mate_contig_index: Some(0),
-            mate_contig: Some(contig.to_string()),
-            mate_start: Some(start),
-            reverse_strand: false,
-            mate_reverse_strand: false,
-            supplementary: false,
-            secondary: false,
-            duplicate: false,
-            unmapped: false,
-            bases: vec![b'A'; 20],
-            base_qualities: vec![30; 20],
-            adaptor_boundary: None,
+fn illegal(message: impl Into<String>) -> Thrown {
+    Thrown::non_user("java.lang.IllegalArgumentException", message)
+}
+
+/// The reads' contigs beside the tool's dictionary, which is what every place is compared by.
+pub struct Contigs {
+    /// Of each contig of the reads' header, its name and its index in the dictionary.
+    reads: Vec<(String, i32)>,
+    dictionary: HashMap<String, i32>,
+}
+
+impl Contigs {
+    pub fn new(reads: &[SequenceRecord], dictionary: &[SequenceRecord]) -> Self {
+        let dictionary: HashMap<String, i32> = (dictionary.iter().zip(0..))
+            .map(|(record, index)| (record.name.clone(), index))
+            .collect();
+        let index = |name: &String| dictionary.get(name).copied().unwrap_or(-1);
+        let reads = (reads.iter())
+            .map(|record| (record.name.clone(), index(&record.name)))
+            .collect();
+        Contigs { reads, dictionary }
+    }
+
+    /// `SAMSequenceDictionary.getSequenceIndex`: -1 for a contig it lacks.
+    fn index(&self, contig: &str) -> i32 {
+        self.dictionary.get(contig).copied().unwrap_or(-1)
+    }
+
+    /// `GATKRead.getContig()`, `None` for its `null`, and that contig's index.
+    fn of(&self, read: &BamRecord) -> (Option<&str>, i32) {
+        if is_unmapped(read) {
+            return (None, -1);
+        }
+        let (name, index) = self.named(read.reference_index);
+        (Some(name), index)
+    }
+
+    fn named(&self, reference: i32) -> (&str, i32) {
+        let (name, index) = &self.reads[reference as usize];
+        (name, *index)
+    }
+}
+
+/// The test `apply` makes before the split reads and the pairs, and the two depths do not: the
+/// read's mate mapped, and the read itself no supplementary and no secondary alignment.
+fn contributes_to_pair_evidence(read: &BamRecord) -> bool {
+    !(is_paired(read) && mate_is_unmapped(read)) && read.flags & 0x900 == 0
+}
+
+/// `getSplitPosition` of a read `isSoftClipped` takes, which is one clipped at EXACTLY one end: the
+/// position, and whether the clip is on its right.
+///
+/// The FIRST element being a match wins, whatever the last one is, and the position it gives is the
+/// start plus every reference-consuming length: a deletion inside the alignment moves it out by its
+/// own length. Only when the first is not a match is the last one asked.
+pub fn split_position(read: &BamRecord) -> Result<Option<(i32, bool)>, Thrown> {
+    let elements = &read.cigar.elements;
+    let (Some(first), Some(last)) = (elements.first(), elements.last()) else {
+        return Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"htsjdk.samtools.CigarElement.getOperator()\" because the return \
+             value of \"htsjdk.samtools.Cigar.getFirstCigarElement()\" is null",
+        ));
+    };
+    if (first.op == Op::S) == (last.op == Op::S) {
+        return Ok(None);
+    }
+    let start = read_utils::start(read);
+    Ok(if first.op == Op::M {
+        Some((start + read.cigar.reference_length() as i32, true))
+    } else {
+        (last.op == Op::M).then_some((start, false))
+    })
+}
+
+/// `countSplitRead`: how many reads were clipped at each position, and on which side.
+///
+/// A read starting at `s` can only add a position at `s` or past it, so what lies before `s` is
+/// final; a new contig ends all of them.
+pub struct Splits {
+    sample: String,
+    contig: Option<String>,
+    pending: BTreeMap<(i32, bool), i32>,
+}
+
+impl Splits {
+    pub fn new(sample: &str) -> Self {
+        Splits {
+            sample: sample.to_string(),
+            contig: None,
+            pending: BTreeMap::new(),
         }
     }
 
-    #[test]
-    fn a_read_counts_in_every_interval_holding_its_start() {
-        let intervals = [
-            ("c".to_string(), 0, 100),
-            ("c".to_string(), 50, 60),
-            ("c".to_string(), 100, 200),
-        ];
-        let reads = [read("c", 55, &[('M', 10)]), read("c", 150, &[('M', 10)])];
-        let counts: Vec<i32> = depth_evidence(&reads, &intervals, 0)
+    pub fn apply(
+        &mut self,
+        read: &BamRecord,
+        contigs: &Contigs,
+        out: &mut Out,
+    ) -> Result<(), Thrown> {
+        if !contributes_to_pair_evidence(read) {
+            return Ok(());
+        }
+        let Some(split) = split_position(read)? else {
+            return Ok(());
+        };
+        let (contig, _) = contigs.of(read);
+        if self.contig.as_deref() == contig && contig.is_some() {
+            self.flush(read_utils::start(read) - 1, out)?;
+        } else {
+            // What an unmapped read left is not on a contig yet, and goes to the next one.
+            if self.contig.is_some() {
+                self.finish(out)?;
+            }
+            self.contig = contig.map(str::to_string);
+        }
+        *self.pending.entry(split).or_default() += 1;
+        Ok(())
+    }
+
+    /// Writes every position left.
+    pub fn finish(&mut self, out: &mut Out) -> Result<(), Thrown> {
+        self.flush(i32::MAX, out)
+    }
+
+    fn flush(&mut self, before: i32, out: &mut Out) -> Result<(), Thrown> {
+        while let Some(entry) = self.pending.first_entry() {
+            if entry.key().0 >= before {
+                break;
+            }
+            let ((start, right), count) = entry.remove_entry();
+            let contig =
+                (self.contig.clone()).ok_or_else(|| illegal("Null object is not allowed here."))?;
+            out(Record {
+                contig,
+                start,
+                end: start,
+                sample: self.sample.clone(),
+                detail: Detail::Split { right, count },
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// A pair as `DiscordantReadComparator` orders it, and the reads' header's indices of its contigs.
+struct Pair {
+    /// Contig, start, reverse strand, then the mate's three; `false` sorts first.
+    order: (i32, i32, bool, i32, i32, bool),
+    /// `None` for an unmapped read.
+    contig: Option<i32>,
+    mate: i32,
+}
+
+/// `reportDiscordantReadPair`: the pairs that start at one locus, written in order when a read
+/// starts elsewhere, whatever its contig.
+pub struct Pairs {
+    sample: String,
+    start: i32,
+    seen: HashSet<String>,
+    held: Vec<Pair>,
+}
+
+impl Pairs {
+    pub fn new(sample: &str) -> Self {
+        Pairs {
+            sample: sample.to_string(),
+            start: -1,
+            seen: HashSet::new(),
+            held: Vec::new(),
+        }
+    }
+
+    /// `getReportableDiscordantReadPair`: a pair is written ONCE, by whichever of its two reads has
+    /// the smaller contig index, or the smaller start, and at an EQUAL start by the first of the two
+    /// SEEN. That last case goes by NAME, so two different pairs at one position are two records.
+    pub fn apply(
+        &mut self,
+        read: &BamRecord,
+        contigs: &Contigs,
+        out: &mut Out,
+    ) -> Result<(), Thrown> {
+        // An UNPAIRED read is not properly paired either, and is then asked for its mate.
+        if !contributes_to_pair_evidence(read) || is_proper_pair(read) {
+            return Ok(());
+        }
+        let start = read_utils::start(read);
+        if start != self.start {
+            self.finish(contigs, out)?;
+            self.start = start;
+            self.seen.clear();
+        }
+        if !is_paired(read) {
+            return Err(Thrown::non_user(
+                "java.lang.IllegalStateException",
+                UNPAIRED_MATE_MESSAGE,
+            ));
+        }
+        let (contig, index) = contigs.of(read);
+        let (_, mate_index) = contigs.named(read.mate_reference_index);
+        let mate_start = read.mate_alignment_start;
+        let reported = match (index, start).cmp(&(mate_index, mate_start)) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => {
+                !self.seen.remove(&read.read_name) && self.seen.insert(read.read_name.clone())
+            }
+        };
+        if reported {
+            let (reverse, mate_reverse) = (read.flags & 0x10 != 0, read.flags & 0x20 != 0);
+            self.held.push(Pair {
+                order: (index, start, reverse, mate_index, mate_start, mate_reverse),
+                contig: contig.map(|_| read.reference_index),
+                mate: read.mate_reference_index,
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes the locus it is on.
+    pub fn finish(&mut self, contigs: &Contigs, out: &mut Out) -> Result<(), Thrown> {
+        self.held.sort_by_key(|pair| pair.order);
+        for pair in self.held.drain(..) {
+            let Some(contig) = pair.contig else {
+                return Err(illegal("Null object is not allowed here."));
+            };
+            let (_, start, reverse, _, mate_start, mate_reverse) = pair.order;
+            out(Record {
+                contig: contigs.named(contig).0.to_string(),
+                start,
+                end: start,
+                sample: self.sample.clone(),
+                detail: Detail::Pair {
+                    strand: !reverse,
+                    mate_contig: contigs.named(pair.mate).0.to_string(),
+                    mate_start,
+                    mate_strand: !mate_reverse,
+                },
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// `BAFSiteIterator`: biallelic SNPs at NEW loci only, so a repeated position, a triallelic site
+/// and an indel are all walked past.
+pub struct BafSites<I> {
+    records: I,
+    last: Option<(String, i64)>,
+}
+
+impl<I> BafSites<I> {
+    pub fn new(records: I) -> Self {
+        BafSites {
+            records,
+            last: None,
+        }
+    }
+}
+
+impl<I: Iterator<Item = Result<VariantContext, Thrown>>> Iterator for BafSites<I> {
+    type Item = Result<VariantContext, Thrown>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let site = match self.records.next()? {
+                Ok(site) => site,
+                refused => return Some(refused),
+            };
+            let new = (self.last.as_ref())
+                .is_none_or(|(contig, start)| *contig != site.contig || *start < site.start);
+            if new && site.alleles.len() == 2 && variant_type(&site) == VariantType::Snp {
+                self.last = Some((site.contig.clone(), site.start));
+                return Some(Ok(site));
+            }
+        }
+    }
+}
+
+/// `SiteDepthCounter`: the bases read at each site, the sites taken from their file as the reads
+/// reach them. A site no read covers is written too, with four zeros.
+///
+/// The mapping-quality floor removes a whole READ; the base-quality floor removes a single BASE.
+pub struct Sites<I> {
+    sample: String,
+    sites: BafSites<I>,
+    /// The sites from the last read's start to one past its end, each with its contig's index.
+    queue: VecDeque<(i32, Record)>,
+    min_mapping_quality: i32,
+    min_base_quality: i32,
+}
+
+/// `LocusComparator.compareLocus`: a site before, inside or after `from..=to` of a contig.
+fn compare(site: &(i32, Record), contig: i32, from: i32, to: i32) -> Ordering {
+    let start = site.1.start;
+    site.0.cmp(&contig).then(if start < from {
+        Ordering::Less
+    } else if start > to {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    })
+}
+
+/// `new SimpleInterval(contig, start, end)`, for what it refuses.
+fn check_interval(contig: Option<&str>, start: i32, end: i32) -> Result<(), Thrown> {
+    if contig.is_some() && start > 0 && end >= start {
+        return Ok(());
+    }
+    let contig = contig.unwrap_or("null");
+    Err(illegal(format!(
+        "Invalid interval. Contig:{contig} start:{start} end:{end}"
+    )))
+}
+
+impl<I: Iterator<Item = Result<VariantContext, Thrown>>> Sites<I> {
+    pub fn new(
+        sample: &str,
+        sites: I,
+        contigs: &Contigs,
+        min_mapping_quality: i32,
+        min_base_quality: i32,
+    ) -> Result<Self, Thrown> {
+        let mut counter = Sites {
+            sample: sample.to_string(),
+            sites: BafSites::new(sites),
+            queue: VecDeque::new(),
+            min_mapping_quality,
+            min_base_quality,
+        };
+        counter.read_next(contigs)?;
+        Ok(counter)
+    }
+
+    /// `readNextLocus`: whether there was one.
+    fn read_next(&mut self, contigs: &Contigs) -> Result<bool, Thrown> {
+        let Some(site) = self.sites.next().transpose()? else {
+            return Ok(false);
+        };
+        let index = contigs.index(&site.contig);
+        let start = site.start as i32;
+        let record = Record {
+            contig: site.contig,
+            start,
+            end: start,
+            sample: self.sample.clone(),
+            detail: Detail::Site([0; 4]),
+        };
+        if let Some(message) = record.unconstructible() {
+            return Err(illegal(message));
+        }
+        self.queue.push_back((index, record));
+        Ok(true)
+    }
+
+    pub fn apply(
+        &mut self,
+        read: &BamRecord,
+        contigs: &Contigs,
+        out: &mut Out,
+    ) -> Result<(), Thrown> {
+        if i32::from(read.mapping_quality) < self.min_mapping_quality || self.queue.is_empty() {
+            return Ok(());
+        }
+        let (contig, index) = contigs.of(read);
+        let (start, end) = (read_utils::start(read), read_utils::end(read));
+        check_interval(contig, start, end)?;
+        while let Some(site) = self.queue.front() {
+            if compare(site, index, start, end) != Ordering::Less {
+                break;
+            }
+            out(self.queue.pop_front().expect("the front").1)?;
+            if self.queue.is_empty() && !self.read_next(contigs)? {
+                return Ok(());
+            }
+        }
+        // One site past the read, if there is one.
+        while self
+            .queue
+            .back()
+            .is_some_and(|site| compare(site, index, start, end) != Ordering::Greater)
+            && self.read_next(contigs)?
+        {}
+        self.count(read, contig, index)
+    }
+
+    /// `walkReadMatches`.
+    fn count(&mut self, read: &BamRecord, contig: Option<&str>, index: i32) -> Result<(), Thrown> {
+        let mut reference = read.alignment_start;
+        let mut query = 0;
+        for element in &read.cigar.elements {
+            let length = element.length as i32;
+            if matches!(element.op, Op::M | Op::Eq | Op::X) {
+                let end = reference + length - 1;
+                check_interval(contig, reference, end)?;
+                for site in &mut self.queue {
+                    match compare(site, index, reference, end) {
+                        Ordering::Less => continue,
+                        Ordering::Greater => break,
+                        Ordering::Equal => {}
+                    }
+                    let record = &mut site.1;
+                    if is_base_inside_adaptor(read, record.start) {
+                        continue;
+                    }
+                    let call = (query + record.start - reference) as usize;
+                    let missing = |held: &[u8]| {
+                        let held = held.len();
+                        let message = format!("Index {call} out of bounds for length {held}");
+                        Thrown::non_user("java.lang.ArrayIndexOutOfBoundsException", message)
+                    };
+                    let (bases, qualities) = (&read.read_bases, &read.base_qualities);
+                    let quality = qualities.get(call).ok_or_else(|| missing(qualities))?;
+                    if i32::from(*quality as i8) < self.min_base_quality {
+                        continue;
+                    }
+                    let base = bases.get(call).ok_or_else(|| missing(bases))?;
+                    let Detail::Site(counts) = &mut record.detail else {
+                        unreachable!("a site");
+                    };
+                    // Above three for a base that is none of the four.
+                    if let Some(count) = counts.get_mut(nucleotide_ordinal(*base)) {
+                        *count += 1;
+                    }
+                }
+            }
+            if element.op.consumes_read_bases() {
+                query += length;
+            }
+            if element.op.consumes_reference_bases() {
+                reference += length;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the sites left, those still in the file with no count.
+    pub fn finish(&mut self, contigs: &Contigs, out: &mut Out) -> Result<(), Thrown> {
+        loop {
+            for (_, site) in self.queue.drain(..) {
+                out(site)?;
+            }
+            if !self.read_next(contigs)? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// `DepthEvidenceCollector`: how many reads start in each interval.
+///
+/// ONE interval is counted at a time and left for good once a read starts past it. Intervals that
+/// overlap or go backwards therefore do not get every read that starts in them: that read is
+/// counted by the interval it finds, and only by that one.
+pub struct Depths<I> {
+    sample: String,
+    intervals: I,
+    /// With its contig's index; `None` once the last one was left.
+    current: Option<(i32, Record)>,
+    min_mapping_quality: i32,
+    /// `CountCounter`: how many of the intervals written have each count.
+    written: BTreeMap<i32, i64>,
+    /// How many intervals were counted, and their lengths. The tool leaves out the ones no read
+    /// came as far as, which it only writes.
+    reached: i64,
+    length: i64,
+}
+
+fn counts_of(record: &mut Record) -> &mut i32 {
+    match &mut record.detail {
+        Detail::Depth(counts) => &mut counts[0],
+        _ => unreachable!("depth evidence"),
+    }
+}
+
+impl<I: Iterator<Item = Result<(String, i32, i32), Thrown>>> Depths<I> {
+    /// `None` where there is no interval at all.
+    pub fn new(
+        intervals: I,
+        contigs: &Contigs,
+        min_mapping_quality: i32,
+    ) -> Result<Option<Self>, Thrown> {
+        let mut collector = Depths {
+            sample: String::new(),
+            intervals,
+            current: None,
+            min_mapping_quality,
+            written: BTreeMap::new(),
+            reached: 0,
+            length: 0,
+        };
+        collector.advance(contigs)?;
+        Ok(collector.current.is_some().then_some(collector))
+    }
+
+    fn next(&mut self) -> Result<Option<Record>, Thrown> {
+        let next = self.intervals.next().transpose()?;
+        Ok(next.map(|(contig, start, end)| Record {
+            contig,
+            start,
+            end,
+            sample: self.sample.clone(),
+            detail: Detail::Depth(vec![0]),
+        }))
+    }
+
+    fn advance(&mut self, contigs: &Contigs) -> Result<(), Thrown> {
+        self.current = self.next()?.map(|next| (contigs.index(&next.contig), next));
+        if let Some((_, interval)) = &self.current {
+            self.reached += 1;
+            self.length += i64::from(interval.end - interval.start + 1);
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, mut record: Record, out: &mut Out) -> Result<(), Thrown> {
+        let count = *counts_of(&mut record);
+        out(record)?;
+        *self.written.entry(count).or_default() += 1;
+        Ok(())
+    }
+
+    pub fn apply(
+        &mut self,
+        read: &BamRecord,
+        contigs: &Contigs,
+        out: &mut Out,
+    ) -> Result<(), Thrown> {
+        if i32::from(read.mapping_quality) < self.min_mapping_quality {
+            return Ok(());
+        }
+        let (_, contig) = contigs.of(read);
+        let start = read_utils::start(read);
+        while let Some((index, interval)) = &mut self.current {
+            if (contig, start) < (*index, interval.start) {
+                return Ok(());
+            }
+            if contig == *index && start <= interval.end {
+                *counts_of(interval) += 1;
+                return Ok(());
+            }
+            let (_, left) = self.current.take().expect("the interval");
+            self.write(left, out)?;
+            self.advance(contigs)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the interval it is on and those left in the file, with no count.
+    pub fn finish(&mut self, out: &mut Out) -> Result<(), Thrown> {
+        let mut left = self.current.take().map(|(_, interval)| interval);
+        while let Some(interval) = left {
+            self.write(interval, out)?;
+            left = self.next()?;
+        }
+        Ok(())
+    }
+
+    /// `reportSummaryStats`, the text of `--depth-summary-file`: the quartiles and the mean of the
+    /// counts written, then the intervals reached and the bases in them.
+    pub fn summary(&self, sample: &str) -> String {
+        let intervals: i64 = self.written.values().sum();
+        let total: i64 = (self.written.iter())
+            .map(|(count, times)| i64::from(*count) * times)
+            .sum();
+        // The least count that a quarter, a half and three quarters of the intervals do not pass.
+        let quartile = |quarter: i64| {
+            let wanted = (quarter * intervals + 3) / 4;
+            let mut seen = 0;
+            let found = self.written.iter().find(|(_, times)| {
+                seen += **times;
+                seen >= wanted
+            });
+            found.map_or(0, |(count, _)| *count)
+        };
+        let mean = format_decimals(total as f64 / intervals as f64, 2);
+        format!(
+            "rd_q25\t{sample}\t{}\nrd_q50\t{sample}\t{}\nrd_q75\t{sample}\t{}\n\
+             rd_mean\t{sample}\t{mean}\nrd_num_intervals\t{sample}\t{}\n\
+             rd_intervals_size\t{sample}\t{}\n",
+            quartile(1),
+            quartile(2),
+            quartile(3),
+            self.reached,
+            self.length
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::cigar::{Cigar, CigarElement};
+
+    fn read(contig: i32, start: i32, cigar: &[(Op, u32)]) -> BamRecord {
+        let elements = cigar
             .iter()
-            .map(|depth| depth.count)
+            .map(|&(op, length)| CigarElement { op, length });
+        BamRecord {
+            read_name: format!("{contig}:{start}"),
+            flags: 0x3,
+            reference_index: contig,
+            alignment_start: start,
+            mapping_quality: 60,
+            cigar: Cigar::new(elements.collect()),
+            mate_reference_index: contig,
+            mate_alignment_start: start,
+            read_bases: vec![b'A'; 20],
+            base_qualities: vec![30; 20],
+            ..BamRecord::default()
+        }
+    }
+
+    fn contigs(names: &[&str]) -> Contigs {
+        let sequences: Vec<SequenceRecord> = (names.iter())
+            .map(|name| SequenceRecord::new(name, 1000))
             .collect();
-        assert_eq!(counts, [1, 1, 1]);
+        Contigs::new(&sequences, &sequences)
+    }
+
+    fn depths(reads: &[BamRecord], intervals: &[(i32, i32)]) -> (Vec<i32>, String) {
+        let contigs = contigs(&["c"]);
+        let intervals = (intervals.iter()).map(|&(start, end)| Ok(("c".to_string(), start, end)));
+        let mut depths = Depths::new(intervals, &contigs, 0).unwrap().unwrap();
+        let mut counts = Vec::new();
+        let mut out = |mut record: Record| {
+            counts.push(*counts_of(&mut record));
+            Ok(())
+        };
+        for read in reads {
+            depths.apply(read, &contigs, &mut out).unwrap();
+        }
+        depths.finish(&mut out).unwrap();
+        (counts, depths.summary("s"))
+    }
+
+    /// GATK 4.7.0.0 has one current interval: a read past it moves on to the next, and never looks
+    /// back at one that holds it too. An earlier version of this test had every interval that holds
+    /// a read count it, which was the port's own behaviour.
+    #[test]
+    fn a_read_counts_in_the_first_interval_it_finds() {
+        let at = |start| read(0, start, &[(Op::M, 10)]);
+        let (counts, summary) = depths(&[at(55), at(150)], &[(1, 100), (51, 60), (101, 200)]);
+        assert_eq!(counts, [1, 0, 1]);
+        assert_eq!(
+            summary,
+            "rd_q25\ts\t0\nrd_q50\ts\t1\nrd_q75\ts\t1\nrd_mean\ts\t0.67\n\
+             rd_num_intervals\ts\t3\nrd_intervals_size\ts\t210\n"
+        );
+        // Two intervals no read came as far as: written, and not among those reached.
+        let (counts, summary) = depths(&[at(5)], &[(1, 10), (11, 20), (21, 30)]);
+        assert_eq!(counts, [1, 0, 0]);
+        assert!(summary.ends_with("rd_num_intervals\ts\t1\nrd_intervals_size\ts\t10\n"));
     }
 
     #[test]
     fn split_positions_are_written_contig_by_contig_in_traversal_order() {
-        let reads = [
-            read("chr2", 10, &[('S', 5), ('M', 15)]),
-            read("chr2", 30, &[('M', 15), ('S', 5)]),
-            read("chr10", 5, &[('S', 5), ('M', 15)]),
-        ];
-        let written: Vec<(String, i32)> = split_reads(&reads)
-            .into_iter()
-            .map(|split| (split.contig, split.position))
-            .collect();
+        let contigs = contigs(&["chr2", "chr10"]);
+        let mut splits = Splits::new("s");
+        let mut written = Vec::new();
+        let mut out = |record: Record| {
+            written.push((record.contig, record.start));
+            Ok(())
+        };
+        for read in [
+            read(0, 10, &[(Op::S, 5), (Op::M, 15)]),
+            read(0, 30, &[(Op::M, 15), (Op::S, 5)]),
+            read(1, 5, &[(Op::S, 5), (Op::M, 15)]),
+        ] {
+            splits.apply(&read, &contigs, &mut out).unwrap();
+        }
+        splits.finish(&mut out).unwrap();
+        let expected = [("chr2", 10), ("chr2", 45), ("chr10", 5)];
         assert_eq!(
             written,
-            [
-                ("chr2".to_string(), 9),
-                ("chr2".to_string(), 44),
-                ("chr10".to_string(), 4)
-            ]
+            expected.map(|(contig, start)| (contig.to_string(), start))
         );
     }
 
     #[test]
     fn a_base_inside_the_adaptor_is_not_a_site_depth() {
-        let site = Site {
-            contig: "c".to_string(),
-            position: 15,
-            reference: "A".to_string(),
-            alternates: vec!["C".to_string()],
+        let contigs = contigs(&["c"]);
+        let vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                   c\t15\t.\tA\tC\t.\t.\t.\n";
+        let sites = htsjdk_vcf::reader::read_vcf(vcf).ok().unwrap().records;
+        let sites = sites.into_iter().map(Ok);
+        let mut sites = Sites::new("s", sites, &contigs, 0, 0).unwrap();
+        let mut written = Vec::new();
+        let mut out = |record: Record| {
+            written.push(record.detail);
+            Ok(())
         };
-        let mut inside = read("c", 10, &[('M', 20)]);
-        inside.adaptor_boundary = Some(14);
-        let outside = read("c", 10, &[('M', 20)]);
-        let depths = site_depths(&[inside, outside], &[site], 0, 0);
-        assert_eq!(depths[0].counts, [1, 0, 0, 0]);
-    }
-
-    #[test]
-    fn each_evidence_encodes_one_based_records_for_the_bci_codec() {
-        let index = |name: &str| match name {
-            "a" => Ok(0),
-            "b" => Ok(1),
-            other => Err(other.to_string()),
-        };
-        let mut out = Vec::new();
-        let pair = DiscordantPair {
-            contig: "a".into(),
-            position: 9,
-            strand: true,
-            mate_contig: "b".into(),
-            mate_position: 19,
-            mate_strand: false,
-        };
-        pair.bci(&mut out, &index).unwrap();
-        assert_eq!(
-            out,
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 1, 0, 0, 0, 1, 0, 0, 0, 20, 0]
-        );
-        out.clear();
-        let split = SplitRead {
-            contig: "b".into(),
-            position: 4,
-            side: Side::Right,
-            count: 3,
-        };
-        split.bci(&mut out, &index).unwrap();
-        assert_eq!(out, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 3, 1]);
-        out.clear();
-        let site = SiteDepth {
-            contig: "a".into(),
-            position: 0,
-            counts: [1, 2, 3, 4],
-        };
-        site.bci(&mut out, &index).unwrap();
-        let ints: Vec<i32> = out
-            .chunks(4)
-            .map(|word| i32::from_be_bytes(word.try_into().unwrap()))
-            .collect();
-        assert_eq!(ints, [0, 1, 0, 1, 2, 3, 4]);
-        out.clear();
-        let depth = DepthEvidence {
-            contig: "b".into(),
-            start: 100,
-            end: 200,
-            count: 7,
-        };
-        depth.bci(&mut out, &index).unwrap();
-        let ints: Vec<i32> = out
-            .chunks(4)
-            .map(|word| i32::from_be_bytes(word.try_into().unwrap()))
-            .collect();
-        assert_eq!(ints, [1, 101, 200, 1, 7]);
-        assert_eq!((depth.start(), depth.end(), site.start()), (101, 200, 1));
-        assert!(SplitRead {
-            contig: "z".into(),
-            ..split
+        // A fragment of five bases read from its start by both reads: base 15 is adaptor.
+        let mut inside = read(0, 10, &[(Op::M, 20)]);
+        inside.inferred_insert_size = 5;
+        inside.flags |= 0x20;
+        assert!(is_base_inside_adaptor(&inside, 15));
+        for read in [inside, read(0, 10, &[(Op::M, 20)])] {
+            sites.apply(&read, &contigs, &mut out).unwrap();
         }
-        .bci(&mut out, &index)
-        .is_err());
-    }
-
-    #[test]
-    fn a_block_compressed_depth_sink_writes_its_header_unindexed() {
-        let dictionary = [SequenceRecord::new("b", 1000)];
-        let mut sink = EvidenceSink::new::<DepthEvidence>(
-            Vec::new(),
-            Encoding::Text {
-                block_compressed: true,
-            },
-            "s",
-            &dictionary,
-            4,
-            htsjdk_bgzf::Deflater::Jdk,
-        )
-        .unwrap();
-        let depth = DepthEvidence {
-            contig: "b".into(),
-            start: 100,
-            end: 200,
-            count: 7,
-        };
-        sink.write(&depth).unwrap();
-        let (data, index) = sink.finish(5, htsjdk_bgzf::Deflater::Jdk).unwrap();
-        assert_eq!(
-            htsjdk_bgzf::read::decompress_all(&data).unwrap(),
-            b"#Chr\tStart\tEnd\ts\nb\t100\t200\t7\n"
-        );
-        assert!(index.is_some());
+        sites.finish(&contigs, &mut out).unwrap();
+        assert_eq!(written, [Detail::Site([1, 0, 0, 0])]);
     }
 }

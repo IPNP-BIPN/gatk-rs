@@ -47,7 +47,6 @@ import htsjdk.samtools.util.BlockCompressedOutputStream;
 import htsjdk.samtools.util.zip.DeflaterFactory;
 import org.broadinstitute.hellbender.tools.GetSampleName;
 
-import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -98,7 +97,7 @@ public class GetSampleNameDump {
         final Path bam = dir.resolve(label + ".bam");
         final SAMFileHeader header = header(groups);
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, bam.toFile())) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, bam)) {
             if (withReads && groups.length > 0) {
                 writer.addAlignment(read(header, "r1", 10, groups[0][0]));
             }

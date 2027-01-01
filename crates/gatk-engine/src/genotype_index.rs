@@ -94,7 +94,9 @@
 //!   Java's `IntStream.range(..).map(..).sum()`;
 //! - a function's last expression is its return value; `return` is only written for early exits.
 
-/// What the combinatorics refuses, as the reference's `IllegalArgumentException`s.
+/// What the combinatorics refuses, as the reference's `IllegalArgumentException`s, and what
+/// `AlleleSubsettingUtils.subsetSACAlleles` meets in a genotype's strand counts, which it does not
+/// check: the exceptions of the Java it is written with, which stop the run as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenotypeIndexError {
     /// `Utils.validateArg((alleleCountArray.length & 1) == 0, ...)`. Of the reference's checks in
@@ -103,12 +105,27 @@ pub enum GenotypeIndexError {
     OddLengthCounts,
     /// A binomial too large for the reference's `int`, which it refuses rather than wraps.
     TooManyGenotypes { ploidy: usize, alleles: usize },
+    /// htsjdk's `GenotypeLikelihoods.numLikelihoods` of a call without alleles.
+    /// It keeps its table by the number of alleles and the ploidy and asks for both to be above zero
+    /// before it looks there, so the refusal is htsjdk's and not that of the binomial coefficient.
+    NoPloidy { alleles: usize },
+    /// `Integer.parseInt` over one strand count of a genotype's `SAC`. The attribute is a `String`
+    /// when the genotype was read from a file, and `getSACs` splits it at its commas; a missing value
+    /// among the counts (`3,.,0,1`) is no integer.
+    NotAnInteger(String),
+    /// An `AD` or a `SAC` with fewer values than its record's alleles ask for. `makeNewSACs` reads
+    /// two counts for each allele kept without looking at the array's length: too short an array is
+    /// refused when an allele past its end is kept, and passes otherwise.
+    /// The array is the one `String.split` or `int[]` gave, as long as the file made it, and the runtime
+    /// names the first index past its end.
+    IndexOutOfBounds { index: usize, length: usize },
 }
 
 impl GenotypeIndexError {
     /// The reference's message text. For `TooManyGenotypes` it stops where the Java's format
     /// string goes on to `: approx. %.0f` (a `CombinatoricsUtils.binomialCoefficientDouble`
     /// estimate, `GenotypeIndexCalculator.genotypeCount`), so that tail is not reproduced.
+    /// The words of the exception, whose numbers are the ones the Java computed and not the file's.
     pub fn message(&self) -> String {
         // `match` is Java's `switch` over the variants; the compiler rejects it if one is missing.
         match self {
@@ -118,12 +135,34 @@ impl GenotypeIndexError {
             GenotypeIndexError::TooManyGenotypes { ploidy, alleles } => format!(
                 "the number of genotypes is too large for ploidy {ploidy} and {alleles} alleles"
             ),
+            GenotypeIndexError::NoPloidy { alleles } => format!(
+                "numAlleles and ploidy must both exceed 0, but they are numAlleles: {alleles}, \
+                 ploidy: 0"
+            ),
+            GenotypeIndexError::IndexOutOfBounds { index, length } => {
+                format!("Index {index} out of bounds for length {length}")
+            }
+            GenotypeIndexError::NotAnInteger(text) => format!("For input string: \"{text}\""),
         }
     }
 
-    /// Both refusals are `Utils.validateArg`, which throws `IllegalArgumentException`.
+    /// The refusals of the index are `Utils.validateArg`, which throws `IllegalArgumentException`, as
+    /// htsjdk does of a call without alleles; the others are thrown by the Java library itself.
+    /// None of the four classes is a `UserException`, so a genotype whose numbers do not fit its alleles
+    /// ends a tool with status 3, as a defect of the tool would, whatever the file it came from.
+    ///
+    /// An `ArrayIndexOutOfBoundsException` is a kind of `IndexOutOfBoundsException`; the exact class is
+    /// kept because it is printed.
     pub fn java_class(&self) -> &'static str {
-        "java.lang.IllegalArgumentException"
+        match self {
+            GenotypeIndexError::OddLengthCounts
+            | GenotypeIndexError::TooManyGenotypes { .. }
+            | GenotypeIndexError::NoPloidy { .. } => "java.lang.IllegalArgumentException",
+            GenotypeIndexError::IndexOutOfBounds { .. } => {
+                "java.lang.ArrayIndexOutOfBoundsException"
+            }
+            GenotypeIndexError::NotAnInteger(_) => "java.lang.NumberFormatException",
+        }
     }
 }
 

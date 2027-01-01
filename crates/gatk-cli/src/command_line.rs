@@ -19,7 +19,8 @@
 //!
 //! # A collection is one pair per element
 //!
-//! Two `-I` become two `--input` pairs rather than one with a list after it.
+//! Two `-I` become two `--input` pairs rather than one with a list after it. A file of values is
+//! named, not what it holds: `-I bams.list` comes back as `--input bams.list`.
 //!
 //! # A plugin's own argument is not a default
 //!
@@ -50,6 +51,30 @@ pub fn set_staged_paths(paths: Vec<(String, String)>) {
 /// `NULL_ARGUMENT_STRING`, which is what a default has to differ from to be printed.
 pub const NULL_ARGUMENT_STRING: &str = "null";
 
+/// The arguments GATK keeps in a `HashSet`: a value given twice prints once, and the values print
+/// in the order of their hash codes.
+const HASH_SETS: [&str; 7] = [
+    "columns-of-interest",
+    "exclude-field",
+    "exclude-ids",
+    "expression",
+    "keep-ids",
+    "sample",
+    "transcript-list",
+];
+
+/// Those it keeps in a `LinkedHashSet`: a value given twice prints once, where it first came.
+const LINKED_SETS: [&str; 8] = [
+    "black-listed-lanes",
+    "exclude-sample-expressions",
+    "exclude-sample-name",
+    "library",
+    "platform-filter-name",
+    "read-name",
+    "sample-expressions",
+    "sample-name",
+];
+
 /// The values one argument contributes, each of which becomes its own `--name value` pair.
 fn display_values(value: &Value) -> Vec<String> {
     match value {
@@ -68,10 +93,38 @@ fn display_one(value: &Value) -> String {
     }
 }
 
+/// `FeatureInput.makeIntoAbsolutePath`.
+fn feature_path(raw: &str) -> String {
+    use crate::runners::java_absolute_path;
+    if let Some(path) = gatk_tools::gatk_path::of_file_uri(raw) {
+        return path;
+    }
+    match raw.split_once("://") {
+        None => java_absolute_path(raw),
+        Some(("gendb", path)) => format!("gendb://{}", java_absolute_path(path)),
+        Some(_) => raw.to_string(),
+    }
+}
+
+pub(crate) fn is_feature_input(definition: &gatk_barclay::Definition) -> bool {
+    matches!(
+        definition.class,
+        gatk_barclay::ValueClass::Constructed {
+            simple_name: "FeatureInput",
+            ..
+        }
+    )
+}
+
 /// What one definition's field prints: a `float` is held widened and prints as the `float` it is,
-/// so `--min-category-reads-percentage` says 0.05 where the widened double says 0.05000000074505806.
+/// so `--min-category-reads-percentage` says 0.05 where the widened double says 0.05000000074505806,
+/// and a `FeatureInput` prints its absolute path.
 fn definition_values(definition: &gatk_barclay::Definition) -> Vec<String> {
     match (&definition.class, &definition.value) {
+        (_, value) if is_feature_input(definition) => display_values(value)
+            .iter()
+            .map(|raw| feature_path(raw))
+            .collect(),
         (gatk_barclay::ValueClass::Float, Value::Double(value)) => {
             vec![jmath::to_string::float_to_string(*value as f32)]
         }
@@ -86,6 +139,20 @@ fn definition_values(definition: &gatk_barclay::Definition) -> Vec<String> {
                 .filter(|constant| asked.iter().any(|level| level == *constant))
                 .map(|constant| constant.to_string())
                 .collect()
+        }
+        (_, Value::List(_)) if HASH_SETS.contains(&definition.long_name()) => {
+            let values = display_values(&definition.value);
+            // shortcut: a bucket of eight or more prints as given, until java_hash.rs orders one
+            gatk_engine::java_hash::hash_set_order(&values).unwrap_or(values)
+        }
+        (_, Value::List(_)) if LINKED_SETS.contains(&definition.long_name()) => {
+            let mut values: Vec<String> = Vec::new();
+            for value in display_values(&definition.value) {
+                if !values.contains(&value) {
+                    values.push(value);
+                }
+            }
+            values
         }
         (_, value) => display_values(value),
     }
@@ -110,13 +177,7 @@ fn tagged_pairs(definition: &gatk_barclay::Definition) -> Vec<(String, String)> 
         Value::List(values) => values.clone(),
         other => vec![other.clone()],
     };
-    let feature_input = matches!(
-        definition.class,
-        gatk_barclay::ValueClass::Constructed {
-            simple_name: "FeatureInput",
-            ..
-        }
-    );
+    let feature_input = is_feature_input(definition);
     let gatk_path = matches!(
         definition.class,
         gatk_barclay::ValueClass::Constructed {
@@ -136,14 +197,7 @@ fn tagged_pairs(definition: &gatk_barclay::Definition) -> Vec<(String, String)> 
                     .chain(attributes.iter().map(|(key, val)| format!(",{key}={val}")))
                     .collect();
                 let shown = if feature_input {
-                    let absolute = if value.contains("://") {
-                        value.clone()
-                    } else {
-                        std::path::absolute(value)
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_else(|_| value.clone())
-                    };
-                    format!("{tag}:{absolute}")
+                    format!("{tag}:{}", feature_path(value))
                 } else if gatk_path {
                     format!("{value}{display}")
                 } else {
@@ -151,6 +205,10 @@ fn tagged_pairs(definition: &gatk_barclay::Definition) -> Vec<(String, String)> 
                 };
                 (format!("{}{display}", definition.long_name()), shown)
             }
+            other if feature_input => (
+                definition.long_name().to_string(),
+                feature_path(&display_one(other)),
+            ),
             other => (definition.long_name().to_string(), display_one(other)),
         })
         .collect()
@@ -172,7 +230,11 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
         }
     };
 
-    for definition in parser.definitions() {
+    for definition in parser.definitions_as_parsed() {
+        if let Some(values) = definition.original_values() {
+            push(&mut line, definition.long_name(), values.to_vec());
+            continue;
+        }
         if definition.has_been_set() && has_tag(&definition.value) {
             for (name, value) in tagged_pairs(definition) {
                 push(&mut line, &name, vec![value]);
@@ -191,7 +253,7 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
             }
         }
     }
-    for definition in parser.definitions() {
+    for definition in parser.definitions_as_parsed() {
         if definition.has_been_set() {
             continue;
         }

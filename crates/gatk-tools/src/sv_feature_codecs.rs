@@ -69,28 +69,13 @@ const BCI: [(&str, &str); 5] = [
     (".sr.bci", "SplitReadEvidence"),
 ];
 
-/// `FileExtensions.BLOCK_COMPRESSED`.
-const BLOCK_COMPRESSED: [&str; 4] = [".gz", ".gzip", ".bgz", ".bgzf"];
-
-/// `IOUtil.hasBlockCompressedExtension(String)` (htsjdk 5.0.0):
-///
-/// ```java
-/// String cleanedPath = stripQueryStringIfPathIsAnHttpUrl(fileName);
-/// for (final String extension : FileExtensions.BLOCK_COMPRESSED) {
-///     if (cleanedPath.toLowerCase().endsWith(extension)) return true;
-/// }
-/// return false;
-/// ```
-///
-/// The first line is not ported: a name starting `http://` or `https://` keeps its query string
-/// here, so `https://h/x.rd.txt.gz?y` is not block compressed in this port and is in
-/// htsjdk.
-pub fn has_block_compressed_extension(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    BLOCK_COMPRESSED
-        .iter()
-        .any(|extension| lower.ends_with(extension))
-}
+// `IOUtil.hasBlockCompressedExtension(String)`, by the last extension and in any case: `.gz`, `.gzip`,
+// `.bgz` and `.bgzf`. The feature readers ask the same question of the same names, so it is answered
+// where they are.
+//
+// htsjdk first takes the query string off a name that begins with `http://` or `https://`; that is not
+// ported, since the port opens no such address.
+pub use gatk_engine::feature_reader::has_block_compressed_extension;
 
 /// `FeatureOutputCodecFinder.find`, short of its refusal: `None` is the
 /// `No feature output codec found for ...` the caller raises. No two codecs claim one name, so the

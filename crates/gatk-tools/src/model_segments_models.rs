@@ -37,7 +37,7 @@ use gatk_engine::java_random::JavaRandom;
 use crate::main_entry::Thrown;
 
 /// A locatable point: a copy-ratio interval, a het site, or a segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Span {
     pub contig: String,
     pub start: i32,

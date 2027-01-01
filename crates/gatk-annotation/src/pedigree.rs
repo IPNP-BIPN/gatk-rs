@@ -68,6 +68,7 @@
 //!   compared with a `double`.
 
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::{as_int, AttributeError};
 use htsjdk_vcf::variant::{Genotype, VariantContext};
 
 /// `GATKVCFConstants.HI_CONF_DENOVO_KEY`.
@@ -232,33 +233,29 @@ pub fn context_has_trio_gqs(vc: &VariantContext, trio: &Trio) -> bool {
 /// father, is judged from the other parent's homozygosity alone; otherwise the containment test
 /// quoted in the module note.
 ///
-/// **What is not reproduced**: a child with fewer than two alleles. The reference indexes
-/// `getAlleles().get(1)` and throws `IndexOutOfBoundsException`; here it is "not a violation".
-pub fn is_violation(mother: &Genotype, father: &Genotype, child: &Genotype) -> bool {
+/// `None` is the `IndexOutOfBoundsException` of `getAlleles().get(1)`, which a haploid child
+/// reaches whatever its first allele.
+pub fn is_violation(mother: &Genotype, father: &Genotype, child: &Genotype) -> Option<bool> {
     if is_no_call(child) {
-        return false;
+        return Some(false);
     }
     if is_hom_ref(mother) && is_hom_ref(father) && is_hom_ref(child) {
-        return false;
+        return Some(false);
     }
+    let opposite = |parent: &Genotype| {
+        is_hom_ref(parent) && is_hom_var(child) || is_hom_var(parent) && is_hom_ref(child)
+    };
     if !is_called(mother) {
-        return (is_hom_ref(father) && is_hom_var(child))
-            || (is_hom_var(father) && is_hom_ref(child));
+        return Some(opposite(father));
     }
     if !is_called(father) {
-        return (is_hom_ref(mother) && is_hom_var(child))
-            || (is_hom_var(mother) && is_hom_ref(child));
+        return Some(opposite(mother));
     }
-    // Diploid-only: indexes the child's alleles at 0 and 1. `.first()` and `.get(1)` answer `None`
-    // past the end where Java's `get` throws.
-    let Some(child_first) = child.alleles.first() else {
-        return false;
-    };
-    let Some(child_second) = child.alleles.get(1) else {
-        return false;
-    };
-    !(mother.alleles.contains(child_first) && father.alleles.contains(child_second)
-        || mother.alleles.contains(child_second) && father.alleles.contains(child_first))
+    let (first, second) = (child.alleles.first()?, child.alleles.get(1)?);
+    Some(
+        !(mother.alleles.contains(first) && father.alleles.contains(second)
+            || mother.alleles.contains(second) && father.alleles.contains(first)),
+    )
 }
 
 /// `MendelianViolation.isViolation(mother, father, child, vc)` and `getParentsRefRefChildHet`
@@ -286,7 +283,7 @@ pub fn is_de_novo_violation(
     trio: &Trio,
     min_genotype_quality: f64,
     complete_trios_only: bool,
-) -> bool {
+) -> Option<bool> {
     let (Some(mother), Some(father), Some(child)) = (
         vc.genotype(&trio.maternal_id),
         vc.genotype(&trio.paternal_id),
@@ -294,14 +291,14 @@ pub fn is_de_novo_violation(
     ) else {
         // `abortOnSampleNotFound` is true for the constructor `PossibleDeNovo` uses, so this is an
         // `IllegalArgumentException`. It is unreachable here because `contextHasTrioGQs` ran first.
-        return false;
+        return Some(false);
     };
     // `updateViolations`' `noCall++` branches: either one ends the call with no violation.
     if complete_trios_only && (!is_called(mother) || !is_called(father) || !is_called(child)) {
-        return false;
+        return Some(false);
     }
     if (!is_called(mother) && !is_called(father)) || !is_called(child) {
-        return false;
+        return Some(false);
     }
     // The `lowQual++` branch. With a minimum of zero, which is the only value `PossibleDeNovo`
     // uses, it never fires, so an absent `GQ` (read as -1) is not rejected here.
@@ -310,13 +307,11 @@ pub fn is_de_novo_violation(
             || (genotype_quality(father) as f64) < min_genotype_quality
             || (genotype_quality(child) as f64) < min_genotype_quality)
     {
-        return false;
+        return Some(false);
     }
-    if !is_violation(mother, father, child) {
-        return false;
-    }
+    let violation = is_violation(mother, father, child)?;
     // `getParentsRefRefChildHet() > 0`: the one cell of the inheritance table this call filled.
-    is_hom_ref(mother) && is_hom_ref(father) && is_het(child)
+    Some(violation && is_hom_ref(mother) && is_hom_ref(father) && is_het(child))
 }
 
 /// `VariantContext.getCalledChrCount(allele)`: how many copies of one allele the genotypes carry.
@@ -347,15 +342,15 @@ pub fn called_chromosome_count_for(vc: &VariantContext, allele: &Allele) -> usiz
 ///
 /// `parent_gq_threshold` and `depth_threshold` are the `--denovo-parent-gq-threshold` and
 /// `--denovo-depth-threshold` arguments, defaulting to 20 and 0 in the reference. The returned
-/// pairs are in the order of the reference's `LinkedHashMap` puts.
+/// pairs are in the order of the reference's `LinkedHashMap` puts. `None` is [`is_violation`]'s.
 pub fn possible_de_novo(
     vc: &VariantContext,
     trios: &[Trio],
     parent_gq_threshold: i32,
     depth_threshold: i32,
-) -> Vec<(String, Vec<String>)> {
+) -> Option<Vec<(String, Vec<String>)>> {
     if trios.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut high = Vec::new();
     let mut low = Vec::new();
@@ -365,7 +360,7 @@ pub fn possible_de_novo(
         if !(vc.alleles.len() == 2 && context_has_trio_gqs(vc, trio)) {
             continue;
         }
-        if !is_de_novo_violation(vc, trio, 0.0, true) {
+        if !is_de_novo_violation(vc, trio, 0.0, true)? {
             continue;
         }
         // `contextHasTrioGQs` just proved all three present, so these cannot fail.
@@ -403,7 +398,7 @@ pub fn possible_de_novo(
     // VariantAnnotator's engine raises that before calling here; the port answers an empty
     // result instead.
     let Some(first_alternate) = vc.alternate_alleles().first() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let de_novo_allele_count = called_chromosome_count_for(vc, first_alternate) as f64;
 
@@ -414,14 +409,14 @@ pub fn possible_de_novo(
     if !low.is_empty() && de_novo_allele_count < af_cutoff {
         out.push((LO_CONF_DENOVO_KEY.to_string(), low));
     }
-    out
+    Some(out)
 }
 
 /// `TransmittedSingleton.annotate`: the parents that transmitted, and those that did not.
 ///
-/// `allele_count` is the site's `AC` attribute, defaulting to zero, which is what gates the two
-/// branches: exactly two copies for a transmitted singleton and exactly one for a non-transmitted
-/// one. It is the caller's reading of `vc.getAttributeAsInt(VCFConstants.ALLELE_COUNT_KEY, 0)`.
+/// The site's `AC` attribute, zero without one, gates the two branches: exactly two copies for a
+/// transmitted singleton and exactly one for a non-transmitted one. It is read for a trio whose
+/// child is deep enough, so a malformed one is refused there and nowhere else.
 ///
 /// **The call-rate gate** counts genotypes whose `GQ` is above 20, not called genotypes, though
 /// the reference's documentation says "Call Rate". A genotype with no `GQ` reads as -1 and so
@@ -436,10 +431,9 @@ pub fn possible_de_novo(
 pub fn transmitted_singleton(
     vc: &VariantContext,
     trios: &[Trio],
-    allele_count: i32,
-) -> Vec<(String, Vec<String>)> {
+) -> Result<Vec<(String, Vec<String>)>, AttributeError> {
     if vc.alleles.len() != 2 || trios.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Strictly greater than the threshold here, where the per-trio GQ tests below are
     // greater-or-equal.
@@ -451,7 +445,7 @@ pub fn transmitted_singleton(
     // `(double) highQualCalls / vc.getNSamples()`: a `double` division.
     let call_rate = high_quality_calls as f64 / vc.genotypes.len() as f64;
     if call_rate < CALL_RATE_THRESHOLD {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut transmitted = Vec::new();
     let mut non_transmitted = Vec::new();
@@ -480,17 +474,17 @@ pub fn transmitted_singleton(
         let child_high_gq_hom_ref =
             is_hom_ref(child) && genotype_quality(child) >= TS_HI_GQ_THRESHOLD;
 
-        // All three read the **child's** depth in the reference. See the module note.
-        let child_deep = depth(child) >= TS_HI_DP_THRESHOLD;
-        let mom_deep = depth(child) >= TS_HI_DP_THRESHOLD;
-        let dad_deep = depth(child) >= TS_HI_DP_THRESHOLD;
+        // `childIsHighDepth`, `momIsHighDepth` and `dadIsHighDepth` all read the **child's** depth
+        // in the reference. See the module note.
+        if depth(child) < TS_HI_DP_THRESHOLD {
+            continue;
+        }
+        let count = vc.attributes.iter().find(|(key, _)| key == "AC");
+        let allele_count = as_int(count.map(|(_, value)| value), 0)?;
 
         // Two independent `if`s, as in the reference, not an `if`/`else`: a trio is tested for
         // both lists.
-        if child_deep
-            && mom_deep
-            && dad_deep
-            && allele_count == 2
+        if allele_count == 2
             && child_high_gq_het
             && one_parent_has_allele
             && mom_high_gq
@@ -498,14 +492,7 @@ pub fn transmitted_singleton(
         {
             transmitted.push(matching_parent.clone());
         }
-        if child_deep
-            && mom_deep
-            && dad_deep
-            && allele_count == 1
-            && child_high_gq_hom_ref
-            && mom_high_gq
-            && dad_high_gq
-        {
+        if allele_count == 1 && child_high_gq_hom_ref && mom_high_gq && dad_high_gq {
             non_transmitted.push(matching_parent.clone());
         }
     }
@@ -516,7 +503,7 @@ pub fn transmitted_singleton(
     if !non_transmitted.is_empty() {
         out.push((NON_TRANSMITTED_SINGLETON_KEY.to_string(), non_transmitted));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -556,7 +543,13 @@ mod tests {
         let mother = genotype("m", vec![reference(), reference()], Some(50), Some(30));
         let father = genotype("f", vec![reference(), reference()], Some(50), Some(30));
         let child = genotype("c", vec![reference(), alternate()], Some(50), Some(30));
-        assert!(is_violation(&mother, &father, &child));
+        assert_eq!(is_violation(&mother, &father, &child), Some(true));
+        // `getAlleles().get(1)` of a haploid child throws, whichever allele it carries.
+        for allele in [reference(), alternate()] {
+            let child = genotype("c", vec![allele], Some(50), Some(30));
+            let father = genotype("f", vec![alternate(), alternate()], Some(50), Some(30));
+            assert_eq!(is_violation(&mother, &father, &child), None);
+        }
     }
 
     #[test]

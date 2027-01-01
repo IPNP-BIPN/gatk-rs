@@ -184,11 +184,11 @@ fn run(case: &Case) -> Vec<String> {
         .map(|k| k.parse().unwrap())
         .collect();
     let settings = AssemblerSettings {
-        max_allowed_paths: case.int("maxPaths") as usize,
+        max_allowed_paths: case.int("maxPaths"),
         kmer_sizes,
         dont_increase_kmer_sizes_for_cycles: case.flag("dontIncrease"),
         allow_non_unique_kmers_in_ref: case.flag("allowNonUnique"),
-        num_pruning_samples: case.int("pruningSamples") as usize,
+        num_pruning_samples: case.int("pruningSamples"),
         prune_factor: case.int("pruneFactor"),
         use_adaptive_pruning: case.flag("adaptive"),
         initial_error_rate_for_pruning: case.bits("initialErrorRate"),

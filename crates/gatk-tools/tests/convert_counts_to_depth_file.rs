@@ -16,11 +16,14 @@
 //! wrong-typed input, `-L` without a dictionary) are the runner's, not this module's.
 
 use gatk_corpus as corpus;
+use gatk_tools::condense_depth_evidence::DepthEvidence;
 use gatk_tools::convert_counts_to_depth_file::{
-    check_output, header_error_chain, read_counts, to_depth, write_block_compressed, write_text,
-    Counts,
+    check_output, header_error_chain, read_counts, Counts, HeaderError,
 };
+use gatk_tools::sv_evidence_text::{Kind, Sink};
 use gatk_tools::sv_feature_codecs::Encoding;
+use htsjdk_bam::header::SequenceRecord;
+use htsjdk_bgzf::Deflater;
 
 /// Where the golden lands once a CI run has produced it.
 const GOLDEN: &str = "tests/data/convert_counts_to_depth_file.txt.gz";
@@ -42,8 +45,62 @@ fn field<'a>(text: &'a str, kind: &str, label: &str) -> &'a str {
         .unwrap_or_else(|| panic!("the golden carries {kind}/{label}"))
 }
 
-fn input(text: &str, label: &str) -> Counts {
-    read_counts(&unescape(field(text, "input", label))).expect("a well-formed counts file")
+/// The input of one run, through the codec: its header, or what refuses it.
+fn read(
+    text: &str,
+    label: &str,
+) -> Result<Counts<impl FnMut(&mut String) -> std::io::Result<bool>>, HeaderError> {
+    let lines: Vec<String> = unescape(field(text, "input", label))
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut lines = lines.into_iter();
+    read_counts(move |line: &mut String| {
+        let next = lines.next();
+        Ok(next.map(|next| *line = next).is_some())
+    })
+}
+
+/// The sample, the dictionary and the records of a well-formed input.
+fn input(text: &str, label: &str) -> (String, Vec<SequenceRecord>, Vec<DepthEvidence>) {
+    let mut counts = read(text, label).unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    let (sample, sequences) = (counts.sample.clone(), counts.header.sequences.clone());
+    let records = counts.by_ref().map(|count| count.expect("a count"));
+    (sample, sequences, records.collect())
+}
+
+/// What the tool's sink writes, and the index beside it.
+fn written(
+    sample: &str,
+    sequences: &[SequenceRecord],
+    records: Vec<DepthEvidence>,
+    levels: Option<(u32, u32)>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (mut data, mut line) = (Vec::new(), String::new());
+    let (level, index_level) = levels.unwrap_or_default();
+    let mut sink = Sink::new(
+        Kind::Depth,
+        &mut data,
+        Encoding::Text {
+            block_compressed: levels.is_some(),
+        },
+        &[sample.to_string()],
+        sequences,
+        level,
+        Deflater::Jdk,
+    )
+    .expect("a sink");
+    for record in records {
+        let written = sink.write(&record.into(), &mut line);
+        written.unwrap_or_else(|error| panic!("{error:?}"));
+    }
+    let index = sink.finish(index_level, Deflater::Jdk);
+    let index = index.unwrap_or_else(|error| panic!("{error:?}"));
+    (data, index)
+}
+
+fn text_of(sample: &str, records: Vec<DepthEvidence>) -> String {
+    String::from_utf8(written(sample, &[], records, None).0).expect("text")
 }
 
 /// `error` then every `cause`, as `class:message`.
@@ -57,18 +114,6 @@ fn refusals(text: &str, label: &str) -> Vec<String> {
         .collect()
 }
 
-fn converted(
-    counts: &Counts,
-    keep: impl Fn(&gatk_tools::print_read_counts::SimpleCount) -> bool,
-) -> Vec<gatk_tools::condense_depth_evidence::DepthEvidence> {
-    counts
-        .records
-        .iter()
-        .filter(|count| keep(count))
-        .map(to_depth)
-        .collect()
-}
-
 #[test]
 fn every_text_output_matches_the_golden() {
     let Some(text) = golden() else { return };
@@ -79,21 +124,20 @@ fn every_text_output_matches_the_golden() {
         ("plain-level-9", None),
         ("empty", None),
     ] {
-        let counts = input(&text, label);
-        let sample = sample.unwrap_or(&counts.sample);
+        let (own, _, records) = input(&text, label);
         assert_eq!(
-            write_text(sample, &converted(&counts, |_| true)),
+            text_of(sample.unwrap_or(&own), records),
             unescape(field(&text, "out", label)),
             "{label}"
         );
     }
     // -L chr1:150-160 -L chr1:180-250 -L chr2: the second count overlaps two and is written once.
-    let counts = input(&text, "intervals");
-    let kept = converted(&counts, |count| {
+    let (sample, _, mut records) = input(&text, "intervals");
+    records.retain(|count| {
         (count.contig == "chr1" && count.start <= 250 && count.end >= 150) || count.contig == "chr2"
     });
     assert_eq!(
-        write_text(&counts.sample, &kept),
+        text_of(&sample, records),
         unescape(field(&text, "out", "intervals"))
     );
 }
@@ -110,17 +154,9 @@ fn every_block_compressed_output_and_index_match_the_golden() {
         ("gz-level-9", 9),
         ("gz-empty", 4),
     ] {
-        let counts = input(&text, label);
-        let (data, index) = match write_block_compressed(
-            &counts.sample,
-            &converted(&counts, |_| true),
-            &counts.header.sequences,
-            level,
-            index_level,
-        ) {
-            Ok(written) => written,
-            Err(error) => panic!("{label}: {error:?}"),
-        };
+        let (sample, sequences, records) = input(&text, label);
+        let (data, index) = written(&sample, &sequences, records, Some((level, index_level)));
+        let index = index.expect("an index");
         let plain = gatk_engine::bgzf::decompress_all(&data).expect("BGZF");
         assert_eq!(
             String::from_utf8(plain).expect("text"),
@@ -147,8 +183,7 @@ fn a_header_without_a_sample_is_refused_by_the_reader() {
     let Some(text) = golden() else { return };
     // With --sample-name or without: the reader refuses before the tool reads it.
     for label in ["no-sample", "no-sample-named", "no-read-groups"] {
-        let inner =
-            read_counts(&unescape(field(&text, "input", label))).expect_err("a header refusal");
+        let inner = read(&text, label).err().expect("a header refusal");
         let path = format!("<dir>/{label}/input.counts.tsv");
         let ours: Vec<String> = header_error_chain(&path, &inner)
             .into_iter()

@@ -37,6 +37,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coverage"))
+from run_array import on_an_older_array  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[2]
 INVENTORY = REPO / "tools" / "inventory" / "generated" / "inventory.json"
 STATUS = REPO / "docs" / "STATUS.md"
@@ -64,6 +67,8 @@ PORT_REF = "origin/main"
 MANIFEST_PATH = "tools/conformance/manifest.json"
 MEASURED_PATH = "tools/coverage/measured.json"
 FUZZED_PATH = "tools/fuzz/measured.json"
+# Picard's own tests replayed against the port (its tools/coverage/picard_tests.py).
+TESTS_PATH = "tools/coverage/picard_tests/measured.json"
 
 # This repository's own manifest is read in place, not vendored.
 #
@@ -135,6 +140,9 @@ def refresh():
         fuzzed = git(clone, "show", f"{PORT_REF}:{FUZZED_PATH}")
         if fuzzed is not None:
             summary["fuzz"] = json.loads(fuzzed).get("tools", {})
+        tested = git(clone, "show", f"{PORT_REF}:{TESTS_PATH}")
+        if tested is not None:
+            summary["tests"] = json.loads(tested).get("tools", {})
         out = VENDORED / f"{name}.json"
         out.write_text(json.dumps(summary, indent=2) + "\n")
         written.append((name, len(summary["suites"])))
@@ -164,6 +172,8 @@ def load_manifests():
         if LOCAL_MEASURED.exists():
             with open(LOCAL_MEASURED) as fh:
                 summary["coverage"] = json.load(fh).get("tools", {})
+            for tool, value in summary["coverage"].items():
+                value["older"] = on_an_older_array(tool, value)
         found[name] = summary
     else:
         missing.append((name, path))
@@ -204,6 +214,8 @@ def coverage_cell(entry, manifests):
         f"t={measured['t']}, {measured['matched']}/{measured['rows']} rows "
         f"({measured['share']:.0%}){measured_by}"
     )
+    if measured.get("older"):
+        cell += ", **on an older array**"
     if measured["distinct_outputs"] <= 1:
         cell += ", **1 distinct output**"
     return cell

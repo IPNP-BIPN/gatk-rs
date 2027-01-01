@@ -55,12 +55,15 @@
 //! nothing is lost, and it is also why a line-by-line comparison of input and output shows a
 //! difference that is not a rewriting.
 
-use gatk_engine::genotype_index::GenotypeIndexError;
 use gatk_engine::java_hash::compare_strings;
 use gatk_engine::java_regex::{self, PatternSyntaxError};
-use gatk_engine::jexl::{create_expression, JexlError, Value as JexlValue};
+use gatk_engine::jexl::{create_expression, Expression, JexlError};
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
-use gatk_engine::variant_context_utils::{trim_alleles, Allele, Variant};
+use gatk_engine::variant_context_utils::{
+    never_trimmed, trim_alleles, Allele, SplitError, Variant,
+};
+
+use crate::jexl_match::{self, Names, Refusal};
 
 /// The four sample arguments and the flag that forgives a missing name.
 #[derive(Debug, Clone, Default)]
@@ -83,6 +86,13 @@ pub struct SampleSelection {
     pub samples: Vec<String>,
     /// Whether nothing was asked for, which is what keeps a record from being rewritten.
     pub no_samples_specified: bool,
+}
+
+impl SampleSelection {
+    pub fn holds(&self, name: &str) -> bool {
+        let found = |held: &String| compare_strings(held, name);
+        self.samples.binary_search_by(found).is_ok()
+    }
 }
 
 /// The two refusals, plus the regex engine's own.
@@ -256,7 +266,9 @@ mod tests {
             samples: names(&["dad", "kid", "mom"]),
         };
         let family: Vec<Family> = vec![(Some("mom".into()), Some("dad".into()), "kid".into())];
-        let judged = |record: &Record, gq: f64| has_mendelian_violation(record, &family, gq);
+        let judged = |record: &Record, gq: f64| {
+            has_mendelian_violation(record, &family, gq).expect("a diploid child")
+        };
         assert!(judged(&trio("0/0", "0/1", 40, "0/0"), 0.0));
         assert!(!judged(&trio("0/1", "0/1", 40, "0/0"), 0.0));
         assert!(judged(&trio("1/1", "0/0", 40, "0/0"), 0.0));
@@ -268,11 +280,13 @@ mod tests {
         assert!(!judged(&trio("0/0", "0/0", 40, "0/0"), 0.0));
         // A child the PED names but the record does not carry is skipped, not refused.
         let orphan: Vec<Family> = vec![(Some("mom".into()), None, "kid".into())];
-        assert!(!has_mendelian_violation(
-            &trio("0/0", "1/1", 40, "0/0"),
-            &orphan,
-            0.0
-        ));
+        let judged = |kid: &str, families: &[Family]| {
+            has_mendelian_violation(&trio("0/0", kid, 40, "0/0"), families, 0.0)
+        };
+        assert_eq!(judged("1/1", &orphan), Some(false));
+        // `getAlleles().get(1)` of a haploid child, unless all three are homozygous reference.
+        assert_eq!(judged("1", &family), None);
+        assert_eq!(judged("0", &family), Some(false));
     }
 
     fn names(values: &[&str]) -> Vec<String> {
@@ -311,6 +325,13 @@ pub struct SubsetArguments {
     pub keep_original_depth: bool,
     /// `--remove-fraction-genotypes`, which no-calls genotypes of a record the subset rewrote.
     pub remove_fraction_genotypes: f64,
+    /// `--concordance` is given. A record it kept went through `isConcordant`, whose
+    /// `vc.getSampleNames().retainAll(samples)` cut the record's own sample map down to the
+    /// selected samples, so `subContextFromSamples` takes its fast path and the record is written
+    /// as read, with no AC, AN, AF or DP recomputed (broadinstitute/gatk#9646).
+    pub concordance_track: bool,
+    /// `--fully-decode`, under which `addAnnotations` leaves the counts and the depth as they were.
+    pub fully_decode: bool,
 }
 
 /// A record and the names its genotype columns carry, which the engine's `Variant` does not hold.
@@ -327,47 +348,53 @@ pub struct Record {
 /// whole-cohort run from gaining annotations. The two early exits are both the reference's: the
 /// first is `noSamplesSpecified && !removeUnusedAlternates`, before anything is decoded, and the
 /// second is the subset having as many samples and as many alleles as the original.
-/// [`subset_record`] of a record the caller is done with, which the first early exit hands back
-/// rather than copies.
-pub fn into_subset(
-    record: Record,
-    selection: &SampleSelection,
-    arguments: &SubsetArguments,
-) -> Result<Record, GenotypeIndexError> {
-    if selection.no_samples_specified && !arguments.remove_unused_alternates {
-        return Ok(record);
-    }
-    subset_record(&record, selection, arguments)
-}
-
 pub fn subset_record(
     record: &Record,
     selection: &SampleSelection,
     arguments: &SubsetArguments,
-) -> Result<Record, GenotypeIndexError> {
+) -> Result<Record, SplitError> {
+    into_subset(record.clone(), selection, arguments)
+}
+
+/// [`subset_record`] of a record the caller is done with.
+pub fn into_subset(
+    record: Record,
+    selection: &SampleSelection,
+    arguments: &SubsetArguments,
+) -> Result<Record, SplitError> {
+    fn keep<T>(columns: &mut Vec<T>, kept: &[bool]) {
+        let mut kept = kept.iter();
+        columns.retain(|_| kept.next() == Some(&true));
+    }
     if selection.no_samples_specified && !arguments.remove_unused_alternates {
-        return Ok(record.clone());
+        return Ok(record);
     }
 
     // `subContextFromSamples`: the kept columns, in the record's own order.
-    let kept_samples: Vec<usize> = record
+    let kept: Vec<bool> = record
         .samples
         .iter()
-        .enumerate()
-        .filter(|(_, name)| selection.samples.contains(name))
-        .map(|(index, _)| index)
+        .map(|name| selection.holds(name))
         .collect();
-    let kept_genotypes: Vec<Genotype> = kept_samples
-        .iter()
-        .map(|index| record.variant.genotypes[*index].clone())
-        .collect();
+    if arguments.concordance_track && !arguments.remove_unused_alternates {
+        // The writer prints the header's samples, and only theirs.
+        let mut record = record;
+        keep(&mut record.variant.genotypes, &kept);
+        keep(&mut record.samples, &kept);
+        return Ok(record);
+    }
+    let kept_genotypes = || {
+        let columns = record.variant.genotypes.iter().zip(&kept);
+        columns.filter(|(_, kept)| **kept).map(|(call, _)| call)
+    };
 
     // `rederiveAllelesFromGenotypes`: the alleles some kept genotype actually calls, in the
     // record's order, with the reference put back when no genotype called it.
+    let allele_count = record.variant.alleles.len();
     let kept_alleles: Vec<usize> = if arguments.remove_unused_alternates {
-        let mut called = vec![false; record.variant.alleles.len()];
+        let mut called = vec![false; allele_count];
         let mut added_reference = false;
-        for genotype in &kept_genotypes {
+        for genotype in kept_genotypes() {
             for allele in genotype.alleles.iter().flatten() {
                 added_reference = added_reference || *allele == 0;
                 called[*allele] = true;
@@ -376,91 +403,83 @@ pub fn subset_record(
         if !added_reference {
             called[0] = true;
         }
-        (0..record.variant.alleles.len())
-            .filter(|index| called[*index])
-            .collect()
+        (0..allele_count).filter(|index| called[*index]).collect()
     } else {
-        (0..record.variant.alleles.len()).collect()
+        (0..allele_count).collect()
     };
 
     // The second early exit, which is why an exclusion naming nobody leaves the record alone.
-    if kept_samples.len() == record.variant.genotypes.len()
-        && kept_alleles.len() == record.variant.alleles.len()
-    {
-        return Ok(record.clone());
+    if kept.iter().all(|kept| *kept) && kept_alleles.len() == allele_count {
+        return Ok(record);
     }
 
-    let genotypes = if kept_alleles.len() == record.variant.alleles.len() {
-        kept_genotypes
-    } else {
-        subset_alleles(
-            &kept_genotypes,
-            2,
-            record.variant.alleles.len(),
+    // `Genotype.hasGQ` and `hasDP`: a field written -1 is one the genotype does not have.
+    // shortcut: htsjdk-rs's reader is the place for it, for every tool; move it there when decision
+    // 0056 lets that crate change.
+    let mut record = record;
+    for genotype in &mut record.variant.genotypes {
+        genotype.gq = genotype.gq.filter(|gq| *gq != -1);
+        genotype.dp = genotype.dp.filter(|dp| *dp != -1);
+    }
+    let kept_genotypes = || {
+        let columns = record.variant.genotypes.iter().zip(&kept);
+        columns.filter(|(_, kept)| **kept).map(|(call, _)| call)
+    };
+
+    // The depth is summed over the kept samples' ORIGINAL genotypes (`originalVC.getGenotype`),
+    // so a DP the subsetting clears still counts, skipping the filtered ones, and written only
+    // where at least one of them had a DP at all: where none does, the record keeps its own.
+    let depth = kept_genotypes()
+        .filter(|genotype| !is_filtered(genotype))
+        .filter_map(|genotype| genotype.dp)
+        .reduce(i32::wrapping_add);
+
+    let Record {
+        mut variant,
+        mut samples,
+    } = record;
+    keep(&mut variant.genotypes, &kept);
+    keep(&mut samples, &kept);
+    if kept_alleles.len() != allele_count {
+        variant.genotypes = subset_alleles(
+            &variant.genotypes,
+            0,
+            allele_count,
             &kept_alleles,
             AssignmentMethod::DoNotAssignGenotypes,
-        )?
-    };
+        )
+        .map_err(SplitError::GenotypeIndex)?;
+        variant.alleles = kept_alleles
+            .iter()
+            .map(|index| variant.alleles[*index].clone())
+            .collect();
+    }
 
     // `--remove-fraction-genotypes`: a genotype is no-called, everything but its GQ kept, unless
     // `randomGenotypes.nextDouble() > fraction`. That generator is an UNSEEDED `new Random()`, so a
     // fraction under one is a draw no run repeats, and one or more no-calls every genotype.
-    let genotypes = if arguments.remove_fraction_genotypes > 0.0 {
-        genotypes
-            .into_iter()
-            .map(|genotype| {
-                if unseeded_double() > arguments.remove_fraction_genotypes {
-                    genotype
-                } else {
-                    Genotype {
-                        alleles: vec![None; genotype.alleles.len()],
-                        gq: None,
-                        ..genotype
-                    }
-                }
-            })
-            .collect()
-    } else {
-        genotypes
-    };
+    if arguments.remove_fraction_genotypes > 0.0 {
+        for genotype in &mut variant.genotypes {
+            if unseeded_double() <= arguments.remove_fraction_genotypes {
+                genotype.alleles.fill(None);
+                genotype.gq = None;
+            }
+        }
+    }
 
-    let mut subset = Variant {
-        contig: record.variant.contig.clone(),
-        start: record.variant.start,
-        stop: record.variant.stop,
-        alleles: kept_alleles
-            .iter()
-            .map(|index| record.variant.alleles[*index].clone())
-            .collect(),
-        genotypes,
-        // The MLE tags describe a calling that no longer applies, so the reference strips them
-        // rather than recomputing them. AC and AF are recomputed below, not stripped.
-        attributes: record
-            .variant
-            .attributes
-            .iter()
-            .filter(|(key, _)| key != "MLEAC" && key != "MLEAF")
-            .cloned()
-            .collect(),
-    };
-    let names: Vec<String> = kept_samples
-        .iter()
-        .map(|index| record.samples[*index].clone())
-        .collect();
+    // The MLE tags describe a calling that no longer applies, so the reference strips them rather
+    // than recomputing them. AC and AF are recomputed below, not stripped.
+    variant
+        .attributes
+        .retain(|(key, _)| key != "MLEAC" && key != "MLEAF");
+    if !arguments.fully_decode {
+        add_annotations(&mut variant, allele_count, depth, &kept_alleles, arguments);
+    }
 
-    add_annotations(&mut subset, &record.variant, &kept_alleles, arguments);
-
-    let variant = if arguments.preserve_alleles {
-        subset
-    } else {
-        // The trimmer refuses nothing this path can produce: the alleles come from the record's
-        // own list, and a subset of them is still a set of plain alleles.
-        trim_alleles(&subset, true, true).expect("a subset of the record's own alleles")
-    };
-    Ok(Record {
-        variant,
-        samples: names,
-    })
+    if !arguments.preserve_alleles && !never_trimmed(&variant.alleles) {
+        variant = trim_alleles(&variant, true, true).map_err(SplitError::Alignment)?;
+    }
+    Ok(Record { variant, samples })
 }
 
 /// `new Random().nextDouble()`, from a generator seeded off the clock as the reference's is.
@@ -476,11 +495,12 @@ fn unseeded_double() -> f64 {
     RANDOM.with(|random| random.borrow_mut().next_double())
 }
 
-/// `addAnnotations`, in the reference's order: the originals first, then the recount, then the
-/// depth.
+/// `addAnnotations`, in the reference's order: the originals first, read before anything here
+/// replaces them, then the recount, then the depth.
 fn add_annotations(
     subset: &mut Variant,
-    original: &Variant,
+    allele_count: usize,
+    depth: Option<i32>,
     kept_alleles: &[usize],
     arguments: &SubsetArguments,
 ) {
@@ -488,7 +508,7 @@ fn add_annotations(
         // The per-allele originals are reordered to the new allele list; `.` stands where an
         // allele the original counted no longer exists. AN is a single number and is copied.
         let reorder = |value: &str| -> String {
-            if kept_alleles.len() == original.alleles.len() {
+            if kept_alleles.len() == allele_count {
                 return value.to_string();
             }
             let parts: Vec<&str> = value.split(',').collect();
@@ -509,38 +529,24 @@ fn add_annotations(
             }
         };
         for (key, original_key) in [("AC", "AC_Orig"), ("AF", "AF_Orig")] {
-            if let Some((_, value)) = original.attributes.iter().find(|(name, _)| name == key) {
-                let reordered = reorder(value);
+            if let Some(reordered) = attribute(subset, key).map(reorder) {
                 set_attribute(subset, original_key, &reordered);
             }
         }
-        if let Some((_, value)) = original.attributes.iter().find(|(name, _)| name == "AN") {
-            set_attribute(subset, "AN_Orig", &value.clone());
+        if let Some(value) = attribute(subset, "AN").map(str::to_string) {
+            set_attribute(subset, "AN_Orig", &value);
         }
     }
 
     calculate_chromosome_counts(subset);
 
     if arguments.keep_original_depth {
-        if let Some((_, value)) = original.attributes.iter().find(|(name, _)| name == "DP") {
-            set_attribute(subset, "DP_Orig", &value.clone());
+        if let Some(value) = attribute(subset, "DP").map(str::to_string) {
+            set_attribute(subset, "DP_Orig", &value);
         }
     }
 
-    // The depth is summed over the KEPT genotypes, skipping the filtered ones, and written only
-    // where at least one of them had a DP at all: where none does, the record keeps its own.
-    let mut saw_depth = false;
-    let mut depth = 0;
-    for genotype in &subset.genotypes {
-        if is_filtered(genotype) {
-            continue;
-        }
-        if let Some(value) = genotype.dp {
-            depth += value;
-            saw_depth = true;
-        }
-    }
-    if saw_depth {
+    if let Some(depth) = depth {
         set_attribute(subset, "DP", &depth.to_string());
     }
 }
@@ -558,16 +564,16 @@ pub fn calculate_chromosome_counts(variant: &mut Variant) {
     if variant.genotypes.is_empty() {
         return;
     }
-    let called: Vec<Genotype> = variant
-        .genotypes
-        .iter()
-        .filter(|genotype| !is_filtered(genotype))
-        .cloned()
-        .collect();
-    let allele_number: i32 = called
-        .iter()
-        .map(|genotype| genotype.alleles.iter().flatten().count() as i32)
-        .sum();
+    // How many chromosomes carry each allele, over the genotypes that are not filtered.
+    let mut counts = vec![0i32; variant.alleles.len()];
+    for genotype in &variant.genotypes {
+        if !is_filtered(genotype) {
+            for allele in genotype.alleles.iter().flatten() {
+                counts[*allele] += 1;
+            }
+        }
+    }
+    let allele_number: i32 = counts.iter().sum();
     set_attribute(variant, "AN", &allele_number.to_string());
 
     if variant.alleles.len() < 2 {
@@ -576,31 +582,21 @@ pub fn calculate_chromosome_counts(variant: &mut Variant) {
             .retain(|(key, _)| key != "AC" && key != "AF");
         return;
     }
-    let mut counts: Vec<String> = Vec::new();
-    let mut frequencies: Vec<String> = Vec::new();
-    for index in 1..variant.alleles.len() {
-        let count: i32 = called
-            .iter()
-            .map(|genotype| {
-                genotype
-                    .alleles
-                    .iter()
-                    .filter(|allele| **allele == Some(index))
-                    .count() as i32
-            })
-            .sum();
-        counts.push(count.to_string());
-        // `(double) count / AN`, formatted by the writer rather than here, which is why 0.5 is
-        // `0.500` and 0.0 is `0.00`.
-        let frequency = if allele_number == 0 {
+    let joined = |text: &dyn Fn(i32) -> String| -> String {
+        let alternates: Vec<String> = counts[1..].iter().map(|count| text(*count)).collect();
+        alternates.join(",")
+    };
+    set_attribute(variant, "AC", &joined(&|count| count.to_string()));
+    // `(double) count / AN`, formatted by the writer rather than here, which is why 0.5 is `0.500`
+    // and 0.0 is `0.00`.
+    let frequencies = joined(&|count| {
+        htsjdk_vcf::variant::format_vcf_double(if allele_number == 0 {
             0.0
         } else {
             f64::from(count) / f64::from(allele_number)
-        };
-        frequencies.push(htsjdk_vcf::variant::format_vcf_double(frequency));
-    }
-    set_attribute(variant, "AC", &counts.join(","));
-    set_attribute(variant, "AF", &frequencies.join(","));
+        })
+    });
+    set_attribute(variant, "AF", &frequencies);
 }
 
 /// `Genotype.isFiltered()`, which `PASS` and an absent field are not.
@@ -609,6 +605,11 @@ fn is_filtered(genotype: &Genotype) -> bool {
         .attributes
         .iter()
         .any(|(key, value)| key == "FT" && value != "PASS" && value != ".")
+}
+
+fn attribute<'a>(variant: &'a Variant, key: &str) -> Option<&'a str> {
+    let held = variant.attributes.iter().find(|(name, _)| name == key);
+    held.map(|(_, value)| value.as_str())
 }
 
 fn set_attribute(variant: &mut Variant, key: &str, value: &str) {
@@ -636,12 +637,21 @@ pub enum VariantType {
 /// The spanning deletion is not symbolic here: `*` is one base against a one-base reference, so a
 /// record whose only alternate is `*` is a SNP, and `--select-type-to-include SNP` keeps it.
 pub fn variant_type(alleles: &[Allele]) -> VariantType {
+    variant_type_of(alleles, false)
+}
+
+/// `vc.getType(ignoreNonRef)`: with it, `<NON_REF>` and `<*>` are skipped, and a record of only
+/// those is NO_VARIATION.
+pub fn variant_type_of(alleles: &[Allele], ignore_non_ref: bool) -> VariantType {
     if alleles.len() < 2 {
         return VariantType::NoVariation;
     }
     let reference = &alleles[0];
     let mut kind: Option<VariantType> = None;
     for alternate in &alleles[1..] {
+        if ignore_non_ref && matches!(alternate.bases.as_slice(), b"<NON_REF>" | b"<*>") {
+            continue;
+        }
         let this = if alternate.is_symbolic() {
             VariantType::Symbolic
         } else if alternate.len() == reference.len() {
@@ -662,13 +672,39 @@ pub fn variant_type(alleles: &[Allele]) -> VariantType {
     kind.unwrap_or(VariantType::NoVariation)
 }
 
+#[cfg(test)]
+mod variant_type_tests {
+    use super::*;
+
+    #[test]
+    fn non_ref_is_ignored_only_when_asked() {
+        let alleles = |alts: &[&str]| -> Vec<Allele> {
+            std::iter::once(Allele::new(b"A", true))
+                .chain(alts.iter().map(|alt| Allele::new(alt.as_bytes(), false)))
+                .collect()
+        };
+        assert_eq!(
+            variant_type_of(&alleles(&["G", "<NON_REF>"]), false),
+            VariantType::Mixed
+        );
+        assert_eq!(
+            variant_type_of(&alleles(&["G", "<NON_REF>"]), true),
+            VariantType::Snp
+        );
+        assert_eq!(
+            variant_type_of(&alleles(&["<NON_REF>"]), true),
+            VariantType::NoVariation
+        );
+    }
+}
+
 /// `getIndelLengths`, which is `null` for anything but an INDEL or a MIXED record.
 fn indel_lengths(alleles: &[Allele]) -> Option<Vec<i32>> {
     match variant_type(alleles) {
         VariantType::Indel | VariantType::Mixed => Some(
             alleles[1..]
                 .iter()
-                .map(|alternate| alternate.len() as i32 - alleles[0].len() as i32)
+                .map(|alternate| alternate.indel_length(&alleles[0]))
                 .collect(),
         ),
         _ => None,
@@ -688,6 +724,8 @@ pub enum AlleleRestriction {
 pub struct FilterArguments {
     pub types_to_include: Vec<VariantType>,
     pub types_to_exclude: Vec<VariantType>,
+    /// `--ignore-non-ref-in-types`: `vc.getType(true)`, blind to `<NON_REF>` and `<*>`.
+    pub ignore_non_ref_in_types: bool,
     pub allele_restriction: AlleleRestriction,
     pub max_indel_size: i32,
     pub min_indel_size: i32,
@@ -705,6 +743,8 @@ pub struct FilterArguments {
     pub select_genotype_expressions: Vec<String>,
     pub invert_select: bool,
     pub apply_jexl_filters_first: bool,
+    /// The two lists compiled, at the first record that evaluates them, in the order they are.
+    pub compiled: std::cell::OnceCell<[Vec<Compiled>; 2]>,
 }
 
 impl Default for FilterArguments {
@@ -712,6 +752,7 @@ impl Default for FilterArguments {
         FilterArguments {
             types_to_include: Vec::new(),
             types_to_exclude: Vec::new(),
+            ignore_non_ref_in_types: false,
             allele_restriction: AlleleRestriction::All,
             max_indel_size: i32::MAX,
             min_indel_size: 0,
@@ -729,6 +770,7 @@ impl Default for FilterArguments {
             select_genotype_expressions: Vec::new(),
             invert_select: false,
             apply_jexl_filters_first: false,
+            compiled: Default::default(),
         }
     }
 }
@@ -747,6 +789,9 @@ impl FilterArguments {
     }
 }
 
+/// An expression, and its place on the command line.
+pub type Compiled = (usize, Result<Expression, JexlError>);
+
 /// What an expression can refuse with, both of which reach the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectError {
@@ -758,22 +803,23 @@ pub enum SelectError {
         text: String,
         genotype: bool,
     },
-    /// The expression evaluated to something that is not a Boolean, which the reference CASTS
-    /// rather than tests: `(Boolean) filter.evaluate(...)`. A `--select QUAL` is a Double there and
-    /// the JVM's own `ClassCastException` reaches the handler, which prints its class and ends the
-    /// run at three. Carries the class the value had, because the message names it twice.
-    NotBoolean { class: &'static str },
+    /// What the reference lets through: a value that is no Boolean, which it CASTS rather than
+    /// tests, or another exception of the evaluation.
+    Thrown {
+        class: &'static str,
+        message: String,
+    },
+    /// An expression the port does not evaluate.
+    NotPorted(String),
 }
 
 impl SelectError {
     pub fn message(&self) -> String {
         match self {
-            SelectError::Invalid { index, genotype } => format!(
-                "Invalid JEXL expression detected for {}-{index}\nSee \
-                 https://gatk.broadinstitute.org/hc/en-us/articles/360035891011-JEXL-filtering-expressions \
-                 for documentation on using JEXL in GATK",
-                if *genotype { "select-genotype" } else { "select" }
-            ),
+            SelectError::Invalid { index, genotype } => user_error(&format!(
+                "Invalid JEXL expression detected for {}select-{index}",
+                if *genotype { "genotype-" } else { "" }
+            )),
             // The reference's own string, missing the space after the argument name.
             SelectError::Unparseable {
                 index,
@@ -784,12 +830,13 @@ impl SelectError {
                  Please see the JEXL docs for correct syntax.",
                 if *genotype { "genotype-" } else { "" }
             ),
-            // The JVM's message for a failed cast, which names the class, the target, and the
-            // module and loader both live in.
-            SelectError::NotBoolean { class } => format!(
-                "class {class} cannot be cast to class java.lang.Boolean ({class} and \
-                 java.lang.Boolean are in module java.base of loader 'bootstrap')"
-            ),
+            // A `NumberFormatException` is an `IllegalArgumentException`, so the tool catches it.
+            SelectError::Thrown {
+                class: "java.lang.NumberFormatException",
+                message,
+            } => user_error(message),
+            SelectError::Thrown { message, .. } => message.clone(),
+            SelectError::NotPorted(what) => format!("JEXL construct not ported: {what}"),
         }
     }
 
@@ -797,143 +844,23 @@ impl SelectError {
         match self {
             SelectError::Invalid { .. } => "org.broadinstitute.hellbender.exceptions.UserException",
             SelectError::Unparseable { .. } => "java.lang.IllegalArgumentException",
-            SelectError::NotBoolean { .. } => "java.lang.ClassCastException",
+            SelectError::Thrown {
+                class: "java.lang.NumberFormatException",
+                ..
+            } => "org.broadinstitute.hellbender.exceptions.UserException",
+            SelectError::Thrown { class, .. } => class,
+            SelectError::NotPorted(_) => "gatk_rs::PortLimitation",
         }
     }
 }
 
-/// The Java class a JEXL value has, which a failed cast to Boolean names.
-///
-/// The engine's literals are the reference's: a real is a Float unless it needs a Double, an
-/// integer is an Integer unless it needs a Long, and a variable's value keeps whatever class the
-/// context put in it. `QUAL` is a Double, which is the one this port has measured.
-fn jexl_value_class(value: &JexlValue) -> &'static str {
-    match value {
-        JexlValue::Null => "null",
-        JexlValue::Bool(_) => "java.lang.Boolean",
-        JexlValue::Int(_) => "java.lang.Integer",
-        JexlValue::Long(_) => "java.lang.Long",
-        JexlValue::Float(_) => "java.lang.Float",
-        JexlValue::Double(_) => "java.lang.Double",
-        JexlValue::Str(_) => "java.lang.String",
-    }
-}
-
-/// As much of a record as the filtering reads, beside the [`Record`] the subsetting works on.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FilterRecord {
-    pub id: String,
-    /// The FILTER column: empty for `.` or `PASS`, the names otherwise.
-    pub filters: Vec<String>,
-    /// The names an expression reads, TYPED as `VariantJEXLContext` hands them over: `POS` is an
-    /// `Integer`, `QUAL` a `Double`, an INFO attribute the `String` htsjdk's codec decoded it to.
-    /// A `Number=A` field decodes to a list, so its value here is `[2]` or `[1, 1]`, and nothing
-    /// numeric compares against that: an expression over a per-allele annotation is a refusal
-    /// rather than a false, which is what the golden holds.
-    pub info: gatk_engine::jexl::Context,
-    /// Per sample, the fields a genotype expression reads.
-    pub genotype_fields: Vec<gatk_engine::jexl::Context>,
-}
-
-/// `GenotypeJEXLContext.get` for one genotype, in its order: the fixed map, then
-/// `getAnyAttribute`, then a name the genotype's filters contain. What none of them knows falls
-/// through to the variant's context, which [`passes_jexl_filters`] lays underneath.
-///
-/// The fixed map is `"1"`/`"0"` text for every `is*` name, `GT` as `getGenotypeString()`, `FT` as
-/// the filter text or `PASS`, and `GQ` as `getGQ()`, an `Integer` that is -1 when there is none.
-/// `isFiltered()` is asked rather than `filters` read, because htsjdk-rs holds a genotype
-/// `FT=PASS` as `Some("")` where htsjdk holds null. `getAnyAttribute` makes `DP` an `Integer` and
-/// `AD`/`PL` lists, which an expression sees as their `toString`; the rest are the codec's text.
-/// `g`, the Genotype object itself, is not here: its only use is a method call, which the engine
-/// refuses.
-pub fn genotype_jexl_context(
-    genotype: &htsjdk_vcf::variant::Genotype,
-) -> gatk_engine::jexl::Context {
-    let flag = |value: bool| JexlValue::Str(if value { "1" } else { "0" }.to_string());
-    let java_list = |values: &Vec<i32>| {
-        let items: Vec<String> = values.iter().map(|value| value.to_string()).collect();
-        JexlValue::Str(format!("[{}]", items.join(", ")))
-    };
-    let mut fields: gatk_engine::jexl::Context = genotype
-        .extended
-        .iter()
-        .map(|(key, value)| {
-            (
-                key.clone(),
-                JexlValue::Str(value.format().unwrap_or_default()),
-            )
-        })
-        .collect();
-    if let Some(dp) = genotype.dp {
-        fields.insert("DP".to_string(), JexlValue::Int(dp));
-    }
-    if let Some(ad) = &genotype.ad {
-        fields.insert("AD".to_string(), java_list(ad));
-    }
-    if let Some(pl) = &genotype.pl {
-        fields.insert("PL".to_string(), java_list(pl));
-    }
-    let filtered = genotype.is_filtered();
-    // `getFilters()`: `GenotypeBuilder.filters(List)` sorts two or more names before joining them,
-    // where htsjdk-rs keeps the order the FT field was written in.
-    let filters = genotype
-        .filters
-        .as_ref()
-        .filter(|_| filtered)
-        .map(|filters| {
-            let mut names: Vec<&str> = filters.split(';').collect();
-            names.sort_unstable();
-            names.join(";")
-        });
-    let separator = if genotype.phased { "|" } else { "/" };
-    let alleles: Vec<String> = genotype
-        .alleles
-        .iter()
-        .map(|allele| allele.base_string())
-        .collect();
-    let fixed = [
-        (
-            "GT",
-            JexlValue::Str(if alleles.is_empty() {
-                "NA".to_string()
-            } else {
-                alleles.join(separator)
-            }),
-        ),
-        ("isHom", flag(genotype.is_hom())),
-        ("isHomRef", flag(genotype.is_hom_ref())),
-        ("isHet", flag(genotype.is_het())),
-        ("isHomVar", flag(genotype.is_hom_var())),
-        ("isCalled", flag(genotype.is_called())),
-        ("isNoCall", flag(genotype.is_no_call())),
-        ("isMixed", flag(genotype.is_mixed())),
-        ("isAvailable", flag(genotype.is_available())),
-        ("isPassFT", flag(!filtered)),
-        (
-            "FT",
-            JexlValue::Str(filters.clone().unwrap_or_else(|| "PASS".to_string())),
-        ),
-        ("GQ", JexlValue::Int(genotype.gq.unwrap_or(-1))),
-    ];
-    for (name, value) in fixed {
-        fields.insert(name.to_string(), value);
-    }
-    // `getFilters().contains(name)`: String.contains, so every substring of the filter text is a
-    // name that resolves to "1", and `LowQD` answers for `QD` before the INFO field can.
-    // shortcut: every substring is a key, quadratic in the FT length; fine for filter names, and
-    // a lookup hook in the engine is the upgrade if one ever runs long.
-    if let Some(filters) = &filters {
-        for start in 0..filters.len() {
-            for end in start + 1..=filters.len() {
-                if let Some(name) = filters.get(start..end) {
-                    fields
-                        .entry(name.to_string())
-                        .or_insert_with(|| JexlValue::Str("1".to_string()));
-                }
-            }
-        }
-    }
-    fields
+/// The `UserException` a failed expression becomes.
+fn user_error(message: &str) -> String {
+    format!(
+        "{message}\nSee \
+         https://gatk.broadinstitute.org/hc/en-us/articles/360035891011-JEXL-filtering-expressions \
+         for documentation on using JEXL in GATK"
+    )
 }
 
 /// `applyFirstRoundOfFiltering` plus the two genotype-count gates, which run before the subset.
@@ -942,23 +869,19 @@ pub fn genotype_jexl_context(
 /// [`keeps_after_tracks`], without the random, Mendelian and concordance gates that sit between.
 pub fn keeps_before_subset(
     record: &Record,
-    filter_record: &FilterRecord,
+    names: &Names,
     arguments: &FilterArguments,
     selection: &SampleSelection,
 ) -> Result<bool, SelectError> {
-    if !passes_variant_filter(record, filter_record, arguments) {
+    if !passes_variant_filter(record, names, arguments) {
         return Ok(false);
     }
-    keeps_after_tracks(record, filter_record, arguments, selection)
+    keeps_after_tracks(record, names, arguments, selection)
 }
 
 /// `makeVariantFilter` and `--exclude-filtered`: everything before the first random draw.
-pub fn passes_variant_filter(
-    record: &Record,
-    filter_record: &FilterRecord,
-    arguments: &FilterArguments,
-) -> bool {
-    if arguments.exclude_filtered && !filter_record.filters.is_empty() {
+pub fn passes_variant_filter(record: &Record, names: &Names, arguments: &FilterArguments) -> bool {
+    if arguments.exclude_filtered && names.vc().is_filtered() {
         return false;
     }
 
@@ -971,14 +894,22 @@ pub fn passes_variant_filter(
     // the port had dropped.
     let selected_types = selected_types(arguments);
     if !selected_types.is_empty()
-        && !selected_types.contains(&variant_type(&record.variant.alleles))
+        && !selected_types.contains(&variant_type_of(
+            &record.variant.alleles,
+            arguments.ignore_non_ref_in_types,
+        ))
     {
         return false;
     }
-    if !arguments.keep_ids.is_empty() && !arguments.keep_ids.contains(&filter_record.id) {
+    // `VariantIDsVariantFilter` matches any one of the record's `;`-separated IDs.
+    let any_id = |ids: &[String]| {
+        let held = &names.vc().id;
+        held.split(';').any(|id| ids.iter().any(|k| k == id))
+    };
+    if !arguments.keep_ids.is_empty() && !any_id(&arguments.keep_ids) {
         return false;
     }
-    !arguments.exclude_ids.contains(&filter_record.id)
+    !any_id(&arguments.exclude_ids)
 }
 
 /// `Genotype.getType()`, which `determineType` reads off the alleles.
@@ -1021,49 +952,50 @@ pub type Family = (Option<String>, Option<String>, String);
 /// `new MendelianViolation(threshold, false, true).countFamilyViolations(db, samples, vc) > 0`.
 ///
 /// Complete trios only: a family with a member missing from the record, or one not called, is
-/// skipped, and so is one with a GQ under a positive threshold (an absent GQ is `-1`).
-pub fn has_mendelian_violation(record: &Record, families: &[Family], min_gq: f64) -> bool {
-    families.iter().any(|(mother, father, child)| {
+/// skipped, and so is one with a GQ under a positive threshold (an absent GQ is `-1`). `None` is
+/// the `IndexOutOfBoundsException` of a haploid child's `getAlleles().get(1)`.
+pub fn has_mendelian_violation(record: &Record, families: &[Family], min_gq: f64) -> Option<bool> {
+    let mut violations = families.iter().map(|(mother, father, child)| {
         let find = |id: Option<&str>| id.and_then(|id| genotype_of(record, id)).map(|(g, _)| g);
         let (Some(mom), Some(dad), Some(kid)) = (
             find(mother.as_deref()),
             find(father.as_deref()),
             find(Some(child)),
         ) else {
-            return false;
+            return Some(false);
         };
         if !is_called(mom) || !is_called(dad) || !is_called(kid) {
-            return false;
+            return Some(false);
         }
         if min_gq > 0.0
             && [mom, dad, kid]
                 .iter()
                 .any(|g| f64::from(g.gq.unwrap_or(-1)) < min_gq)
         {
-            return false;
+            return Some(false);
         }
         // `isViolation(gMom, gDad, gChild)` with all three called, so only its last branch.
         if [mom, dad, kid]
             .iter()
             .all(|g| call_type(g) == CallType::HomRef)
         {
-            return false;
+            return Some(false);
         }
-        // shortcut: a haploid child is an IndexOutOfBoundsException in the reference and no
-        // violation here; no fixture has one.
-        let (Some(first), Some(second)) = (kid.alleles.first(), kid.alleles.get(1)) else {
-            return false;
-        };
-        !(mom.alleles.contains(first) && dad.alleles.contains(second)
-            || mom.alleles.contains(second) && dad.alleles.contains(first))
-    })
+        let (first, second) = (kid.alleles.first()?, kid.alleles.get(1)?);
+        Some(
+            !(mom.alleles.contains(first) && dad.alleles.contains(second)
+                || mom.alleles.contains(second) && dad.alleles.contains(first)),
+        )
+    });
+    // Every family is judged, so a child that throws does whatever the one before it answered.
+    violations.try_fold(false, |found, one| Some(found | one?))
 }
 
 /// The rest of `applyFirstRoundOfFiltering` after the concordance tracks, and the two
 /// genotype-count gates.
 pub fn keeps_after_tracks(
     record: &Record,
-    filter_record: &FilterRecord,
+    names: &Names,
     arguments: &FilterArguments,
     selection: &SampleSelection,
 ) -> Result<bool, SelectError> {
@@ -1084,25 +1016,19 @@ pub fn keeps_after_tracks(
         }
     }
 
-    if arguments.apply_jexl_filters_first && !passes_jexl_filters(filter_record, arguments)? {
+    if arguments.apply_jexl_filters_first && !passes_jexl_filters(names, arguments)? {
         return Ok(false);
     }
 
     // The two counting gates, over the SELECTED samples.
-    let kept: Vec<usize> = record
-        .samples
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| selection.samples.contains(name))
-        .map(|(index, _)| index)
-        .collect();
+    let kept = || {
+        let calls = record.samples.iter().zip(&record.variant.genotypes);
+        calls.filter(|(name, _)| selection.holds(name))
+    };
     let sample_count = selection.samples.len();
 
     if arguments.consider_filtered_genotypes() {
-        let filtered = kept
-            .iter()
-            .filter(|index| is_filtered(&record.variant.genotypes[**index]))
-            .count() as i32;
+        let filtered = kept().filter(|(_, genotype)| is_filtered(genotype)).count() as i32;
         // `numFilteredSamples / samples.size()` is INT OVER INT in the reference, assigned to a
         // double afterwards: the fraction is 0 unless every sample is filtered. Reproduced, since
         // a port that divided properly would keep different records.
@@ -1121,10 +1047,8 @@ pub fn keeps_after_tracks(
     }
 
     if arguments.consider_no_call_genotypes() {
-        let no_calls = kept
-            .iter()
-            .filter(|index| {
-                let genotype = &record.variant.genotypes[**index];
+        let no_calls = kept()
+            .filter(|(_, genotype)| {
                 !genotype.alleles.is_empty() && genotype.alleles.iter().all(Option::is_none)
             })
             .count() as i32;
@@ -1146,7 +1070,7 @@ pub fn keeps_after_tracks(
 /// record as the subset left it.
 pub fn keeps_after_subset(
     subset: &Record,
-    filter_record: &FilterRecord,
+    names: &Names,
     arguments: &FilterArguments,
 ) -> Result<bool, SelectError> {
     if arguments.exclude_non_variants {
@@ -1169,15 +1093,35 @@ pub fn keeps_after_subset(
         }
     }
 
-    Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(filter_record, arguments)?)
+    Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(names, arguments)?)
+}
+
+/// The order `initializeMatchExps` leaves the expressions in, that of a `HashMap` of their names:
+/// `select-1` comes before `select-0`, so with two the second answers first, or fails first.
+fn evaluation_order(genotype: bool, count: usize) -> Vec<usize> {
+    let kind = if genotype { "genotype-" } else { "" };
+    let names: Vec<String> = (0..count)
+        .map(|index| format!("{kind}select-{index}"))
+        .collect();
+    let order = gatk_engine::java_hash::hash_set_order(&names).expect("names of distinct hashes");
+    (order.iter())
+        .filter_map(|name| names.iter().position(|one| one == name))
+        .collect()
 }
 
 /// `initializeMatchExps` at `onTraversalStart`: every expression parses, or the run is refused
 /// before a record is read, whether or not one would have reached it.
 pub fn check_expressions(arguments: &FilterArguments) -> Result<(), SelectError> {
-    let site = arguments.select_expressions.iter().enumerate();
-    let genotype = arguments.select_genotype_expressions.iter().enumerate();
-    for (genotype, (index, text)) in site.map(|e| (false, e)).chain(genotype.map(|e| (true, e))) {
+    let site = evaluation_order(false, arguments.select_expressions.len());
+    let genotype = evaluation_order(true, arguments.select_genotype_expressions.len());
+    let texts = [
+        &arguments.select_expressions,
+        &arguments.select_genotype_expressions,
+    ];
+    let all = (site.into_iter().map(|index| (false, index)))
+        .chain(genotype.into_iter().map(|index| (true, index)));
+    for (genotype, index) in all {
+        let text = &texts[usize::from(genotype)][index];
         // What the port's JEXL lacks is said at the first record that needs it.
         if matches!(create_expression(text), Err(error) if !matches!(error, JexlError::Unsupported(_)))
         {
@@ -1193,77 +1137,57 @@ pub fn check_expressions(arguments: &FilterArguments) -> Result<(), SelectError>
 
 /// `passesJexlFilters`: the expressions are OR-ed, and `--invert-select` inverts EACH of them
 /// before the or, which is not the complement of the whole.
-fn passes_jexl_filters(
-    record: &FilterRecord,
-    arguments: &FilterArguments,
-) -> Result<bool, SelectError> {
-    if arguments.select_expressions.is_empty() && arguments.select_genotype_expressions.is_empty() {
+fn passes_jexl_filters(names: &Names, arguments: &FilterArguments) -> Result<bool, SelectError> {
+    let texts = [
+        &arguments.select_expressions,
+        &arguments.select_genotype_expressions,
+    ];
+    if texts.iter().all(|texts| texts.is_empty()) {
         return Ok(true);
     }
-    for (index, text) in arguments.select_expressions.iter().enumerate() {
-        let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
-            index,
-            text: text.clone(),
-            genotype: false,
-        })?;
-        let matched = match expression.evaluate(&record.info) {
-            Ok(JexlValue::Bool(value)) => value,
-            // `JEXLMap.evaluateExpression` catches `JexlException.Variable` and a null result and
-            // answers with the default `TREAT_AS_MISMATCH`, so a name nothing resolves is a false,
-            // which `--invert-select` then turns into a true like any other false.
-            Ok(JexlValue::Null) | Err(JexlError::UndefinedVariable(_)) => false,
-            // `(Boolean) filter.evaluate(...)`: a value of any other class is a failed CAST and not
-            // a false. Measured on rows of this tool's array where `--select QUAL` reaches a Double.
-            Ok(other) => {
-                return Err(SelectError::NotBoolean {
-                    class: jexl_value_class(&other),
-                })
-            }
-            // A per-allele annotation reaches here: the comparison is not defined over a list, and
-            // the reference turns the engine's complaint into a UserException naming the index.
+    let compiled = (arguments.compiled).get_or_init(|| {
+        [false, true].map(|genotype| {
+            let texts = texts[usize::from(genotype)];
+            (evaluation_order(genotype, texts.len()).into_iter())
+                .map(|index| (index, create_expression(&texts[index])))
+                .collect()
+        })
+    });
+    // `JEXLMap` answers a null and a name nothing resolves with its `TREAT_AS_MISMATCH`, a false
+    // that `--invert-select` turns into a true like any other.
+    let matches = |genotype: bool, (index, expression): &Compiled, names: &Names| {
+        let index = *index;
+        let expression = match expression {
+            Ok(expression) => expression,
+            Err(JexlError::Unsupported(what)) => return Err(SelectError::NotPorted(what.clone())),
             Err(_) => {
-                return Err(SelectError::Invalid {
+                return Err(SelectError::Unparseable {
                     index,
-                    genotype: false,
+                    text: texts[usize::from(genotype)][index].clone(),
+                    genotype,
                 })
             }
         };
-        if matched != arguments.invert_select {
+        match jexl_match::matches(expression, names, false, false) {
+            Ok(matched) => Ok(matched != arguments.invert_select),
+            Err(Refusal::Invalid) => Err(SelectError::Invalid { index, genotype }),
+            Err(Refusal::Thrown { class, message }) => Err(SelectError::Thrown { class, message }),
+            Err(Refusal::NotPorted(what)) => Err(SelectError::NotPorted(what)),
+        }
+    };
+    for expression in &compiled[0] {
+        if matches(false, expression, names)? {
             return Ok(true);
         }
     }
-    for (index, text) in arguments.select_genotype_expressions.iter().enumerate() {
-        let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
-            index,
-            text: text.clone(),
-            genotype: true,
-        })?;
+    for expression in &compiled[1] {
         // Any genotype matching is enough, and the result joins the or above rather than an and.
-        for fields in &record.genotype_fields {
-            // `GenotypeJEXLContext extends VariantJEXLContext`: what the genotype does not know,
-            // the variant's context answers.
-            let mut context = record.info.clone();
-            context.extend(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            let matched = match expression.evaluate(&context) {
-                Ok(JexlValue::Bool(value)) => value,
-                Ok(JexlValue::Null) | Err(JexlError::UndefinedVariable(_)) => false,
-                Ok(other) => {
-                    return Err(SelectError::NotBoolean {
-                        class: jexl_value_class(&other),
-                    })
-                }
-                Err(_) => {
-                    return Err(SelectError::Invalid {
-                        index,
-                        genotype: true,
-                    })
-                }
-            };
-            if matched != arguments.invert_select {
+        let genotypes = names.genotypes().map_err(|error| SelectError::Thrown {
+            class: error.class,
+            message: error.message,
+        })?;
+        for genotype in genotypes {
+            if matches(true, expression, &names.of_genotype(genotype))? {
                 return Ok(true);
             }
         }
@@ -1307,7 +1231,7 @@ pub struct OutputArguments {
 /// replaced: `calculateChromosomeCounts` is called with `removeStaleValues`, so a whole-cohort run
 /// that rewrites nothing else still rewrites this record's AC and AN, and adds the AF an input
 /// without one never had.
-pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
+pub fn set_filtered_genotypes_to_no_call(record: &mut Record) -> bool {
     let mut replaced = false;
     for genotype in &mut record.variant.genotypes {
         let called = !genotype.alleles.is_empty() && genotype.alleles.iter().any(Option::is_some);
@@ -1332,6 +1256,7 @@ pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
                 .retain(|(key, _)| key != "AN" && key != "AC" && key != "AF");
         }
     }
+    replaced
 }
 
 /// `dropAnnotations`, which is a no-op when nothing is named.
@@ -1486,7 +1411,7 @@ pub fn is_discordant(
         return others.is_empty();
     }
     for (index, name) in record.samples.iter().enumerate() {
-        if !selection.samples.contains(name) {
+        if !selection.holds(name) {
             continue;
         }
         let genotype = &record.variant.genotypes[index];
@@ -1527,7 +1452,7 @@ pub fn is_concordant(
         return true;
     }
     for (index, name) in record.samples.iter().enumerate() {
-        if !selection.samples.contains(name) {
+        if !selection.holds(name) {
             continue;
         }
         let genotype = &record.variant.genotypes[index];

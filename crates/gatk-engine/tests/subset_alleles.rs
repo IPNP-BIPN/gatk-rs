@@ -11,7 +11,7 @@
 //!  * **and the two no-call methods differ**, one keeping everything and one keeping the depth.
 
 use gatk_corpus as corpus;
-use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
+use gatk_engine::subset_alleles::{subset_alleles, subset_sac, AssignmentMethod, Genotype};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -223,4 +223,45 @@ fn the_two_no_call_methods_differ() {
     // One keeps the likelihoods, the depth and the AD; the other keeps only the depth.
     assert!(plain.starts_with("/|50,0,60|50|10,12|30|"));
     assert_eq!(no_annotations, "/||||30|");
+}
+
+/// `subsetSACAlleles`: two strand counts per kept allele, in the record's order.
+#[test]
+fn sac_keeps_the_strand_counts_of_the_kept_alleles() {
+    let genotype = Genotype {
+        alleles: vec![Some(0), Some(0)],
+        pl: Some(vec![0, 30, 300, 30, 300, 300]),
+        gq: Some(30),
+        ad: Some(vec![10, 0, 0]),
+        dp: Some(10),
+        attributes: vec![("SAC".to_string(), "4,6,1,2,3,5".to_string())],
+    };
+    let ours = subset_alleles(
+        &[genotype],
+        2,
+        3,
+        &[0, 2],
+        AssignmentMethod::DoNotAssignGenotypes,
+    )
+    .expect("a genotype");
+    assert_eq!(
+        ours[0].attributes,
+        vec![("SAC".to_string(), "4,6,3,5".to_string())]
+    );
+}
+
+/// A `SAC` that is not two integers for each allele stops GATK 4.7.0.0's SelectVariants and
+/// LeftAlignAndTrimVariants, whatever alleles are kept.
+#[test]
+fn a_malformed_sac_is_refused_as_integer_parse_int_and_the_array_do() {
+    let refused = |sac: &str, kept: &[usize]| {
+        let error = subset_sac(sac, 3, kept).expect_err("a malformed SAC");
+        format!("{}: {}", error.java_class(), error.message())
+    };
+    let past = "java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length 2";
+    let word = "java.lang.NumberFormatException: For input string: \".\"";
+    assert_eq!(refused("6,4", &[0, 1]), past);
+    assert_eq!(refused("6,4,.,1,2,3", &[0, 1]), word);
+    assert_eq!(refused("6,4,.,1,2,3", &[0, 1, 2]), word);
+    assert_eq!(subset_sac("6,4", 3, &[0, 1, 2]), Ok(vec![6, 4]));
 }

@@ -158,7 +158,7 @@ fn run(text: &str, label: &str) -> Vec<String> {
         .cloned()
         .collect();
     let dictionary: Vec<String> = DICTIONARY.iter().map(|name| name.to_string()).collect();
-    let steps = concordance(&kept_truth, &eval, &dictionary, concordant);
+    let steps = concordance(&kept_truth, &eval, &dictionary, concordant).unwrap();
     merge(&steps, &kept_truth, &eval)
         .iter()
         .map(rendered)

@@ -54,6 +54,7 @@ public class AssemblyComplexityDump {
 
     static final String REF = "GATTACACGTTGCAAGTCCGATAGCTTAGGCATCGATCGGATCCATGCAAGTCAGT";
     static final int START = 1000;
+    static final String NO_EVENT_MAP = "no-event-map";
     static final SAMFileHeader HEADER = ArtificialReadUtils.createArtificialSamHeader();
 
     record Hap(String bases, String cigar, boolean ref) {
@@ -112,6 +113,12 @@ public class AssemblyComplexityDump {
         // An allele no haplotype carries: findFirst() on nothing.
         run("allele-not-carried", false, 1020, List.of(alt2(20)), List.of(ref, snp20),
                 lk(new int[][]{{0, 0, -5}, {-5, -5, 0}}));
+        // Reference mode without a reference haplotype: getAllele(indexOfReference()), which is -1.
+        run("no-reference-haplotype", true, 1020, List.of(alt(20)), List.of(snp20, snp20and40),
+                lk(new int[][]{{0, 0, -5}, {-5, -5, 0}}));
+        // Haplotypes whose event maps were never built.
+        run(NO_EVENT_MAP, false, 1020, List.of(alt(20)), List.of(ref, snp20),
+                lk(new int[][]{{0, 0, -5}, {-5, -5, 0}}));
         // Two samples.
         run("two-samples", false, 1020, List.of(alt(20)), List.of(ref, snp20, snp20and40),
                 lk(new int[][]{{0, 0, -5}, {-5, -5, 0}, {-5, -5, -5}}), lk(new int[][]{{0, -5}, {-5, -5}, {-5, 0}}));
@@ -167,8 +174,10 @@ public class AssemblyComplexityDump {
                 final Haplotype hap = new Haplotype(h.bases().getBytes(StandardCharsets.US_ASCII), h.ref());
                 hap.setCigar(TextCigarCodec.decode(h.cigar()));
                 hap.setAlignmentStartHapwrtRef(0);
-                hap.setEventMap(EventMap.fromHaplotype(hap, REF.getBytes(StandardCharsets.US_ASCII),
-                        new SimpleInterval("chr1", START, START + REF.length() - 1), 0));
+                if (!label.equals(NO_EVENT_MAP)) {
+                    hap.setEventMap(EventMap.fromHaplotype(hap, REF.getBytes(StandardCharsets.US_ASCII),
+                            new SimpleInterval("chr1", START, START + REF.length() - 1), 0));
+                }
                 haplotypes.add(hap);
             }
             final List<String> samples = new ArrayList<>();

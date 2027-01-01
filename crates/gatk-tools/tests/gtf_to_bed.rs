@@ -10,10 +10,13 @@
 //!  * **`--sort-by-transcript` selecting rather than sorting**;
 //!  * **the order**, which is the dictionary's contig index, then the start, then the key as a
 //!    string;
-//!  * **and the two refusals**, one from the traversal and one from the comparator.
+//!  * **the two refusals**, one from the traversal and one from the comparator;
+//!  * **and what the codec refuses** on the way there.
 
 use gatk_corpus as corpus;
-use gatk_tools::gtf_to_bed::{run, Feature, GtfError};
+use gatk_tools::gtf_codec::GtfCodec;
+use gatk_tools::gtf_to_bed::{no_dictionary, Rows};
+use gatk_tools::main_entry::Thrown;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -58,17 +61,29 @@ fn dictionary(text: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every gene and transcript line of the GTF; the exons the tool walks past are dropped here.
-fn features(gtf: &str) -> Vec<Feature> {
-    // The parser is the TOOL's, so the golden's own annotation is what covers it.
-    gatk_tools::gtf_to_bed::parse_features(gtf)
+/// The tool over the annotation of the golden, which the TOOL's own reader decodes.
+fn run(
+    gtf: &str,
+    dictionary: &[String],
+    by_transcript: bool,
+    use_basic: bool,
+) -> Result<String, Thrown> {
+    let mut codec = GtfCodec::open("annotation.gtf", gtf)?;
+    let mut rows = Rows::default();
+    rows.walk(codec.genes(gtf.lines()), use_basic)?;
+    rows.bed(dictionary, by_transcript)
+}
+
+fn words(error: &Thrown) -> String {
+    let message = error.message.as_deref().unwrap_or_default();
+    format!("{}:{message}", error.exception)
 }
 
 fn check(text: &str, label: &str, by_transcript: bool, use_basic: bool) {
-    let gtf = features(&field(text, "input\tannotation="));
+    let gtf = field(text, "input\tannotation=");
     let dict = dictionary(text, "gtf");
     assert_eq!(
-        run(&gtf, Some(&dict), by_transcript, use_basic).expect("an output"),
+        run(&gtf, &dict, by_transcript, use_basic).expect("an output"),
         bed(text, label),
         "{label}"
     );
@@ -118,30 +133,238 @@ fn two_features_at_one_position_are_ordered_by_their_keys() {
 
 #[test]
 fn the_dictionary_is_required() {
-    let text = golden();
-    let gtf = features(&field(&text, "input\tannotation="));
-    let error = run(&gtf, None, false, false).expect_err("a refusal");
-    assert_eq!(error, GtfError::NoDictionary);
-    assert_eq!(
-        format!("{}:{}", error.java_class(), error.message()),
-        refusal(&text, "no-dictionary")
-    );
+    let error = no_dictionary();
+    assert!(error.is_user());
+    assert_eq!(words(&error), refusal(&golden(), "no-dictionary"));
 }
 
 #[test]
 fn a_contig_the_dictionary_does_not_know_is_refused_by_the_comparator() {
     let text = golden();
-    let gtf = features(&field(&text, "input\tannotation="));
-    let error =
-        run(&gtf, Some(&dictionary(&text, "chr1only")), false, false).expect_err("a refusal");
-    assert_eq!(
-        error,
-        GtfError::UnknownContig {
-            contig: "chr2".to_string()
+    let gtf = field(&text, "input\tannotation=");
+    let error = run(&gtf, &dictionary(&text, "chr1only"), false, false).expect_err("a refusal");
+    assert!(!error.is_user());
+    assert_eq!(words(&error), refusal(&text, "unknown-contig"));
+}
+
+/// A line of `kind` over `span` whose ninth column is `fields`.
+fn line(kind: &str, span: &str, fields: &str) -> String {
+    let (start, end) = span.split_once('-').expect("a span");
+    format!("chr1\tHAVANA\t{kind}\t{start}\t{end}\t.\t+\t.\t{fields}\n")
+}
+
+const GENE: &str = "gene_id \"g\"; gene_type \"t\"; gene_name \"n\";";
+const TRANSCRIPT: &str = "gene_id \"g\"; transcript_id \"x\"; gene_name \"n\"; tag \"basic\";";
+
+/// What the codec refuses, and what it reads otherwise than line by line. The answers are GATK
+/// 4.7.0.0's by its source.
+#[test]
+fn a_gene_is_read_and_refused_as_the_codec_does() {
+    let dictionary = ["chr1".to_string()];
+    let gene = || line("gene", "10-90", GENE);
+    let transcript = || line("transcript", "20-95", TRANSCRIPT);
+    let exon = || line("exon", "20-60", TRANSCRIPT);
+    let whole = || gene() + &transcript() + &exon();
+    let next = whole().replace("\"g\"", "\"h\"").replace("\"x\"", "\"y\"");
+    const FILE: &str = "UserException$MalformedFile:Unknown file is malformed: ";
+    const ILLEGAL: &str = "IllegalArgumentException:";
+    let null = |call: &str, what: &str| {
+        let package = "org.broadinstitute.hellbender.utils.codecs.gtf.Gencode";
+        format!(
+            "NullPointerException:Cannot invoke \"{package}{}\" because {what} is null",
+            call.replace("(Gtf", &format!("({package}Gtf"))
+        )
+    };
+    let unread = "Found an invalid number of columns in the given GTF file on line";
+    let cases = [
+        (whole(), Ok("chr1\t10\t95\tn\n")),
+        (whole() + &next, Ok("chr1\t10\t95\tn\nchr1\t10\t95\tn\n")),
+        // A comment loses the gene around it, the one after it is read.
+        (
+            gene() + &transcript() + "##\n" + &next,
+            Ok("chr1\t10\t95\tn\n"),
+        ),
+        // A second transcript is as good an end as an exon.
+        (
+            gene() + &transcript() + &transcript(),
+            Ok("chr1\t10\t95\tn\n"),
+        ),
+        // `GENE` is a gene, and its lines take their quotes or not.
+        (
+            whole().replace("gene\t1", "GENE\t1").replace("\"n\"", "n"),
+            Ok("chr1\t10\t95\tn\n"),
+        ),
+        (
+            whole() + "\n",
+            Err(format!("{FILE}{unread} 4 - Given: 1 Expected: 9 : ")),
+        ),
+        (
+            "#!v\n".to_string() + &whole() + "# end\n",
+            Err(format!("{FILE}{unread} 5 - Given: 1 Expected: 9 : # end")),
+        ),
+        (
+            whole().replace("20\t60", "20\t6o"),
+            Err(format!(
+                "{FILE}Cannot read integer value for start/end position!"
+            )),
+        ),
+        (
+            whole().replace("20\t60", "60\t20"),
+            Err(format!(
+                "{ILLEGAL}Invalid interval. Contig:chr1 start:60 end:20"
+            )),
+        ),
+        (
+            whole().replace("exon\t", "five_prime_utr\t"),
+            Err(format!("{ILLEGAL}Unexpected value: five_prime_utr")),
+        ),
+        (
+            whole().replace('+', "?"),
+            Err(format!("{ILLEGAL}Unexpected value: ?")),
+        ),
+        (
+            whole().replace("+\t.", "+\t3"),
+            Err(format!("{ILLEGAL}Unexpected value: 3")),
+        ),
+        (
+            whole().replace("tag ", "tag"),
+            Err(format!(
+                "{FILE}Extraneous optional field data - not in a key/value pair:  tag\"basic\""
+            )),
+        ),
+        (
+            whole().replace("basic", "very basic"),
+            Err(
+                "UserException:Expected a key/value pair but found several values tag/very basic"
+                    .to_string(),
+            ),
+        ),
+        (
+            whole() + &line("CDS", "20-60", "exon_number 1.5"),
+            Err(format!(
+                "{FILE}Could not convert field value into integer: 1.5"
+            )),
+        ),
+        (
+            whole() + &line("CDS", "20-30", "") + &line("CDS", "40-50", ""),
+            Err(format!(
+                "{ILLEGAL}Attempting to set cds, but it already contains a value!"
+            )),
+        ),
+        (
+            gene() + &transcript(),
+            Err(format!("{FILE}Decoded feature is not valid: null")),
+        ),
+        (
+            whole().replace("gene_type \"t\"; ", "level 2; ont \"7\"; "),
+            Err(format!(
+                "{FILE}Decoded feature is not valid: {}",
+                whole()
+                    .replace(
+                        "gene_type \"t\"; gene_name \"n\";",
+                        "gene_name \"n\"; level 2; ont 7;"
+                    )
+                    .trim_end()
+            )),
+        ),
+        (
+            exon(),
+            Err(
+                "GATKException$ShouldNeverReachHereException:Aggregated data left over after \
+                 parsing complete: Exons: 1 ; LeafFeatures: 0"
+                    .to_string(),
+            ),
+        ),
+        (
+            gene() + &next,
+            Err(null(
+                "GtfTranscriptFeature.getAllFeatures()",
+                "\"transcript\"",
+            )),
+        ),
+        (
+            gene() + &exon(),
+            Err(null(
+                "GtfTranscriptFeature.addExon(GtfExonFeature)",
+                "\"transcript\"",
+            )),
+        ),
+        (
+            transcript() + &transcript(),
+            Err(null(
+                "GtfGeneFeature.addTranscript(GtfTranscriptFeature)",
+                "\"gene\"",
+            )),
+        ),
+        (
+            whole().replacen("gene_id \"g\"", "gene_id \"other\"", 1),
+            Err(
+                "NullPointerException:Cannot invoke \"org.broadinstitute.hellbender.tools.walkers.\
+                 conversion.GtfInfo.getStart()\" because the return value of \
+                 \"java.util.Map.get(Object)\" is null"
+                    .to_string(),
+            ),
+        ),
+        // The reader is a gene ahead of the tool, so what it refuses comes first.
+        (
+            gene() + &next + "x\n",
+            Err(format!("{FILE}{unread} 5 - Given: 1 Expected: 9 : x")),
+        ),
+    ];
+    for (gtf, expected) in cases {
+        let found = run(&gtf, &dictionary, false, false).map_err(|error| words(&error));
+        match expected {
+            Ok(bed) => assert_eq!(found.as_deref(), Ok(bed), "{gtf}"),
+            Err(end) => {
+                let found = found.expect_err(&gtf);
+                assert!(found.ends_with(&end), "{found:?} is not {end:?}");
+            }
         }
-    );
+    }
+}
+
+/// A GENCODE file is told by its name and its five header lines, and asks more of a gene.
+#[test]
+fn a_gencode_file_asks_what_its_version_wrote() {
+    let gtf = |version: &str, gene: &str| {
+        format!(
+            "##description: evidence, version {version} (Ensembl 1)\n##provider: GENCODE\n\
+             ##contact: gencode-help@ebi.ac.uk\n##format: gtf\n##date: 2023-01-01\n{}{}",
+            line("gene", "1-9", gene),
+            line("transcript", "1-9", TRANSCRIPT) + &line("exon", "1-9", TRANSCRIPT),
+        )
+    };
+    let read = |name: &str, text: &str| {
+        let mut codec = GtfCodec::open(name, text)?;
+        codec
+            .genes(text.lines())
+            .collect::<Result<Vec<_>, _>>()
+            .map(|genes| genes.len())
+    };
+    let old = GENE.to_string() + " gene_status \"s\"; transcript_status \"s\";";
+    let oldest =
+        old.clone() + " transcript_id \"g\"; transcript_type \"t\"; transcript_name \"n\";";
+    for (name, version, gene, valid) in [
+        ("gencode.v43.gtf", "43", GENE, true),
+        ("gencode.v25.gtf", "25", GENE, false),
+        ("gencode.v25.gtf", "25", &old, true),
+        ("Gencode.v19.gtf", "19", &old, false),
+        ("Gencode.v19.gtf", "19", &oldest, true),
+        // The other codec takes what this one leaves.
+        ("genes.gtf", "19", GENE, true),
+        ("gencode.v19.gtf", "x", GENE, true),
+    ] {
+        let found = read(name, &gtf(version, gene));
+        assert_eq!(found.is_ok(), valid, "{name} {found:?}");
+    }
+    let source = gtf("43", GENE).replace("HAVANA", "ena");
+    assert!(read("gencode.gtf", &source).is_err() && read("genes.gtf", &source).is_ok());
+    let early = read("gencode.v18.gtf", &gtf("18", &oldest)).expect_err("a version too old");
     assert_eq!(
-        format!("{}:{}", error.java_class(), error.message()),
-        refusal(&text, "unknown-contig")
+        early.message.as_deref(),
+        Some(
+            "Unknown file is malformed: GENCODE GTF Header line 1 has an out-of-date (< v19 \
+             version number (18): ##description: evidence, version 18 (Ensembl 1)"
+        )
     );
 }

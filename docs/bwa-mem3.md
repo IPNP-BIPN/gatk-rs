@@ -13,13 +13,11 @@ Moved to bwa-mem3:
 
 Still on bwa-mem4, at the same pin:
 
-- **The index builder** (`bwa-mem4-index`, `bwa_index::build_index`). bwa-mem3 neither builds an
-  index (`bwa-mem3-rs` leaves that out of scope on purpose) nor reads bwa 0.7's `.img`. So an
-  image's FASTA is rebuilt (`fasta_from_image`) and indexed in a temporary directory, as before.
-  bwa-mem4-index writes the five files `bwa-mem2 index` writes, byte for byte (chr20: `.0123`,
-  `.amb`, `.ann`, `.bwt.2bit.64`, `.pac`), and bwa-mem3 loads that format. Decided with Benjamin
-  on 2026-12-16 over refusing `.img`, which would break GATK's command lines.
-  `BwaMemIndexImageCreator` never used bwa-mem4 and is unchanged.
+- **The index builder** (`bwa-mem4-index`), for the JNI's `createReferenceIndex` alone: bwa-mem3
+  builds no index (`bwa-mem3-rs` leaves that out of scope on purpose). It writes the five files
+  `bwa-mem2 index` writes, byte for byte (chr20: `.0123`, `.amb`, `.ann`, `.bwt.2bit.64`, `.pac`).
+  The tools are given an image, see below. `BwaMemIndexImageCreator` never used bwa-mem4 and is
+  unchanged.
 - **`ContigAligner`** (FindBreakpointEvidenceSpark's contig alignment, and the JNI's
   intra-contig case). It needs the Z-dropoff GATK sets (`--z-dropoff`, default 20), and
   `bwa-mem3-rs` has no setter for it (fg-labs/bwa-mem3-rs#112). It also reproduces a GATK quirk the
@@ -41,16 +39,28 @@ and turned back into an unaligned BAM with one read group.
 | Thread independence, 200,000 pairs | 1, 3 and 16 threads give the same BAM (MD5 `60597c79…`), equal to bwa-mem4's; `--single-end-alignment` likewise |
 | GATK 4.7.0.0 goldens | `spark_walkers` (BwaSpark, BwaAndMarkDuplicatesPipelineSpark, PathSeq), `sv_evidence` and `sv_partitions` pass |
 
-The peak RSS is gatk-rs holding the partition. Reads no longer go through FASTQ and SAM text:
-bwa-mem3-rs takes the bases and returns packed BAM records, which `BamRecord::decode` reads
-directly. The speed-up was not broken down between that and the aligner itself.
+Reads no longer go through FASTQ and SAM text: bwa-mem3-rs takes the bases and returns packed BAM
+records, which `BamRecord::decode` reads directly. The speed-up was not broken down between that and
+the aligner itself.
+
+That peak RSS was gatk-rs holding the partition, which it no longer does: the bases and the packed
+records go through a file each. What stays in memory is bwa-mem3's own: the index and, for pairs,
+what seeding found for every read, which the one insert-size model is inferred from. The numbers are
+in [speed/targets.md](speed/targets.md), Scale AF. The rows above also built the index again from the
+image's bases, which the port no longer does either.
 
 ## How it is called
 
-- **The batch is the call**, as the JNI's is. `align_sequences` splits it over `RAYON_NUM_THREADS`
-  threads for `seed_extend` and for `pair_emit`, with one `MemPeStat::infer_cohort` over every
-  pair in between. Global read numbers (`IdBases`) throughout make the answer independent of the
-  thread count.
+- **The image.** bwa-mem3 does not read bwa 0.7's `.img`, and refusing it would break GATK's command
+  lines (decided with Benjamin on 2026-12-16). The image holds the FM-index bwa-mem3 loads, laid out
+  otherwise, so `bwa_index_files` writes it out as the files bwa-mem3-rs 0.6.3 opens
+  (`.bwt.2bit.64`, `.amb`, `.ann`, `.pac`; it never opens `.0123`), byte for byte the index
+  builder's, into a temporary directory that goes once they are loaded. Nothing is built or sorted.
+  A tool loads its image once, when it has a first read to align.
+- **The batch is the call**, as the JNI's is. `align_batch` splits it, `kernel_batch_size()` reads
+  or pairs at a time, over `RAYON_NUM_THREADS` threads for `seed_extend` and for `pair_emit`, with
+  one `MemPeStat::infer_cohort` over every pair in between. Global read numbers (`IdBases`)
+  throughout make the answer independent of the thread count.
 - **Options.** GATK's tools call three setters on `BwaMemAligner`
   (`setMaxXAHits[Alt]Option`, `setMinSeedLengthOption`, `setOutputScoreThresholdOption`).
   `AlignerOptions` maps them to `MemOpts`. The JNI path maps `mem_opt_t` field by field through
@@ -60,7 +70,7 @@ directly. The speed-up was not broken down between that and the aligner itself.
   `mask_level`, `drop_ratio`, `mask_level_redun`, `mapQ_coef_*`, `max_ins`, `max_matesw`, and the
   flags `MEM_F_ALL`, `MEM_F_NOPAIRING`, `MEM_F_NO_RESCUE` and `MEM_F_PRIMARY5`. In GATK only
   FilterAlignmentArtifacts' `RealignmentEngine` sets any of them (`-D`, `-r`, `-a`), and gatk-rs
-  does not realign through BWA there.
+  realigns there with bwa-mem4 (`ContigAligner::for_unitigs`), as it does the SV pipeline's contigs.
 - **No compat target.** fg-labs/bwa-mem3-rs#109 asks for `--compat=bwa-mem`. The measurements
   above show gatk-rs has not needed it so far: the additive `MQ`/`HN` tags are dropped by
   `applyAlignment`'s field list, and no kept field differed. That held against real bwa 0.7.19 on
@@ -88,9 +98,8 @@ binary, and a **named, permanent exception** in the list of the `pure-rust` CI j
 - **The compiler.** bwa-mem3-sys's advisory floor is clang 19 / gcc 15. Below it, Debian
   bullseye's gcc 10 fails to parse `bandedSWA_compact16_256.inc`, so `gatk-native.yml` builds with
   clang 19 from apt.llvm.org on bullseye; `release.yml` builds with zig's clang 18.
-- Every call that opens an image re-indexes its reference: seconds for chr20, minutes for a human
-  genome. Reusing an index built once beside the image is the upgrade (the same shortcut as
-  before).
+- A run writes its image out as files before it loads them: 2.3 s of CPU for chr20, and about 1.6
+  bytes of temporary space for each base of both strands.
 - Each index load prints bwa-mem3's FMI_search banner on stderr, which `-v 0` does not silence.
   The `[PE]` insert-size lines also print, as bwa 0.7's do inside GATK's JNI.
 

@@ -1,0 +1,6 @@
+@HD	VN:1.6	SO:bogus
+@SQ	SN:chr1	LN:6000
+@SQ	SN:chr2	LN:3000
+@RG	ID:g1	SM:s
+a	0	chr1	100	60	4M	*	0	0	ACGT	IIII	RG:Z:g1
+b	0	chr1	120	60	4M	*	0	0	ACGT	IIII	RG:Z:g1

@@ -165,23 +165,33 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
         .collect();
     assert_eq!(fragments.len(), 2, "{added:?}");
 
-    // Consolidating an update would rewrite the fragments already there: refused, untouched.
-    let before_consolidate = files(std::path::Path::new(&workspace));
-    let consolidated = import(&[
-        "-V",
-        &e,
-        "--consolidate",
-        "--genomicsdb-update-workspace-path",
-        &workspace,
-    ]);
+    // An update that fails in its second batch leaves the workspace as it was.
+    let broken = gvcf(&root, "F");
+    let text = std::fs::read_to_string(&broken).expect("the fixture");
+    std::fs::write(&broken, text.replace("GT\t0/1", "GT\t0/x")).expect("the fixture");
+    let consolidate = |variants: &[&str]| {
+        let mut arguments = vec!["--consolidate", "--batch-size", "1"];
+        arguments.extend(variants.iter().flat_map(|path| ["-V", path]));
+        arguments.extend(["--genomicsdb-update-workspace-path", &workspace]);
+        import(&arguments)
+    };
+    let refused = consolidate(&[&e, &broken]);
+    assert_eq!(refused.status, 3, "{}", refused.stderr);
     assert!(
-        consolidated
-            .stderr
-            .contains("This message is the port's own"),
+        refused.stderr.contains("This message is the port's own"),
         "{}",
-        consolidated.stderr
+        refused.stderr
     );
-    assert_eq!(files(std::path::Path::new(&workspace)), before_consolidate);
+    assert_eq!(files(std::path::Path::new(&workspace)), after);
+
+    // A consolidated one leaves a single fragment and a single row-bounds file.
+    let consolidated = consolidate(&[&e]);
+    assert_eq!(consolidated.status, 0, "{}", consolidated.stderr);
+    let whole = files(std::path::Path::new(&workspace));
+    let count = |ending: &str| whole.keys().filter(|path| path.ends_with(ending)).count();
+    assert_eq!(count("/__book_keeping.tdb.gz"), 1);
+    let meta = "genomicsdb_meta_dir/genomicsdb_meta_";
+    assert_eq!(whole.keys().filter(|path| path.contains(meta)).count(), 1);
 
     // The interval list of the workspace, and a workspace that is not there.
     let list = root.join("ws.interval_list").display().to_string();
@@ -201,6 +211,54 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
     assert!(absent
         .stderr
         .contains("We require an existing valid workspace when incremental import is set"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// `--output-interval-list-to-file` prints the arrays as the file system lists them, as GATK
+/// 4.7.0.0 does: measured on twelve contigs, one array each and merged into seven and twelve.
+#[test]
+fn the_interval_list_is_in_the_folder_s_order() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("gatk-cli-genomicsdb-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("a scratch directory");
+    let root = root.canonicalize().expect("a scratch directory");
+    let (workspace, list) = (root.join("ws"), root.join("list"));
+    let (at, listed) = (workspace.display().to_string(), list.display().to_string());
+    let input = gvcf(&root, "A");
+    let intervals: Vec<String> = (0..12)
+        .map(|n| format!("chr1:{}-{}", n * 50 + 1, n * 50 + 20))
+        .collect();
+    let mut arguments = vec!["-V", &input, "--genomicsdb-workspace-path", &at];
+    for interval in &intervals {
+        arguments.extend(["-L", interval]);
+    }
+    let made = import(&arguments);
+    assert_eq!(made.status, 0, "{}", made.stderr);
+    let asked = import(&[
+        "--genomicsdb-update-workspace-path",
+        &at,
+        "--output-interval-list-to-file",
+        &listed,
+    ]);
+    assert_eq!(asked.status, 0, "{}", asked.stderr);
+    let printed: Vec<String> = std::fs::read_to_string(&list)
+        .expect("the list")
+        .lines()
+        .filter(|line| !line.starts_with('@'))
+        .map(|line| line.split('\t').take(3).collect::<Vec<_>>().join("$"))
+        .collect();
+    let folder: Vec<String> = std::fs::read_dir(&workspace)
+        .expect("the workspace")
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.contains('$'))
+        .collect();
+    assert_eq!(printed.len(), 12);
+    assert_eq!(printed, folder);
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -280,4 +338,36 @@ fn consolidated_batches_are_one_batch() {
         }
     }
     std::fs::remove_dir_all(&root).ok();
+}
+
+/// The third column of a sample map names the input's index, which need not lie beside the input.
+#[test]
+fn a_sample_map_names_the_index_of_an_input_that_has_none_beside_it() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("gatk-cli-genomicsdb-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("elsewhere")).expect("a scratch directory");
+    let root = root.canonicalize().expect("a scratch directory");
+    let input = gvcf(&root, "A");
+    let index = root.join("elsewhere/A.idx").display().to_string();
+    std::fs::rename(format!("{input}.idx"), &index).expect("an index");
+    let map = root.join("map.txt").display().to_string();
+    for (named, status) in [(format!("\t{index}"), 0), (String::new(), 2)] {
+        std::fs::write(&map, format!("A\t{input}{named}\n")).expect("a sample map");
+        let workspace = root.join(format!("ws{status}")).display().to_string();
+        let run = import(&[
+            "--sample-name-map",
+            &map,
+            "-L",
+            "chr1:1-100",
+            "--genomicsdb-workspace-path",
+            &workspace,
+        ]);
+        assert_eq!(run.status, status, "{}", run.stderr);
+        assert_eq!(run.stderr.contains("An index is required"), status == 2);
+    }
+    std::fs::remove_dir_all(&root).expect("a scratch directory");
 }

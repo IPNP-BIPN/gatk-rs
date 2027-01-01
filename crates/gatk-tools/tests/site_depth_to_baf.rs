@@ -201,6 +201,29 @@ fn the_formatter_drops_the_leading_zero() {
     assert_eq!(format_baf(0.135), ".14");
 }
 
+/// The value is what is rounded, not a hundred times it, which can be a tie the value is not.
+/// PrintSVEvidence of GATK 4.7.0.0 wrote these.
+#[test]
+fn the_formatter_rounds_the_value_itself() {
+    for (value, expected) in [
+        (0.005, ".01"),
+        (0.115, ".12"),
+        (0.285, ".28"),
+        (0.325, ".33"),
+        (0.375, ".38"),
+        (0.625, ".62"),
+        (0.995, ".99"),
+        (2.675, "2.67"),
+        (-0.0, "-.00"),
+        (-0.005, "-.01"),
+        (1.0e23, "99999999999999990000000.00"),
+        (f64::NAN, "NaN"),
+        (f64::NEG_INFINITY, "-∞"),
+    ] {
+        assert_eq!(format_baf(value), expected, "{value}");
+    }
+}
+
 #[test]
 fn the_three_refusals_match_the_golden() {
     let text = golden();
@@ -226,4 +249,14 @@ fn the_three_refusals_match_the_golden() {
             "{label}"
         );
     }
+}
+
+/// A sites record with no ALT, which HapMap's file is full of, is not a SNP: the depths, which
+/// `CollectSVEvidence` writes for the SNPs alone, skip it. Measured on GATK 4.7.0.0 over chr20.
+#[test]
+fn a_site_with_no_alternate_is_skipped() {
+    let depths = read_depths("chr20\t82589\tS\t0\t9\t10\t0\n");
+    let sites = read_sites("chr20\t82300\tr1\tG\t.\nchr20\t82590\tr2\tG\tC\n");
+    let written = run(&depths, &sites, &Arguments::default()).expect("the SNP is found");
+    assert_eq!(write(&written), "chr20\t82589\t.50\tS\n");
 }

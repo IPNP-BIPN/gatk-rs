@@ -246,7 +246,7 @@ fn mine(setup: &Run, dir: &std::path::Path, bases: &[(String, String)]) -> Vec<S
             }
         })
         .collect();
-    let driving: DrivingVariants = match multi_variant::open(inputs, setup.cross_validate) {
+    let driving: DrivingVariants = match multi_variant::open(inputs, setup.cross_validate, false) {
         Ok(driving) => driving,
         Err(thrown) => {
             error(&mut rows, thrown);

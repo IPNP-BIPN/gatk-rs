@@ -3,12 +3,16 @@
 //! Golden from `tools/readfilter-conformance/HcIsActiveDump.java`. Each case gives its samples,
 //! its arguments and its reads; this test runs them through the locus iterator as the assembly
 //! region walker does, evaluates every locus, and renders the `active` rows, which must be the
-//! golden's in order.
+//! golden's in order. With one sample the loci evaluated one read after the other must give the
+//! same rows.
 
 use gatk_corpus as corpus;
+use gatk_engine::interval::SimpleInterval;
 use gatk_engine::locus_iterator::{self, LocusIteratorOptions};
 use gatk_engine::read_states::{DownsamplingInfo, ReadStateManager};
-use gatk_tools::haplotype_caller_engine::{ActiveRegionEvaluator, IsActiveArguments};
+use gatk_tools::haplotype_caller_engine::{
+    ActiveRegionEvaluator, ActivityState, IsActiveArguments,
+};
 use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue, Tags};
@@ -74,19 +78,34 @@ fn run(reference: &[u8], case: &Case) -> Vec<String> {
         states,
     )
     .unwrap();
-    let mut out = Vec::new();
-    for context in &contexts {
-        let ref_base = reference[context.position as usize - 1];
-        let state = evaluator.is_active(context, ref_base, &header).unwrap();
-        out.push(format!(
-            "active\t{label}\t{}\t{}\t{}\t{}\t{}\t{}",
-            context.position,
-            context.pileup.size(),
+    let row = |position: i32, size: usize, state: &ActivityState| {
+        format!(
+            "active\t{label}\t{position}\t{size}\t{}\t{}\t{}\t{}",
             bits(state.prob),
             state.kind.name(),
             state.result_value.map_or("null".to_string(), bits),
             bits(state.original_active_prob)
-        ));
+        )
+    };
+    let mut out = Vec::new();
+    for context in &contexts {
+        let ref_base = reference[context.position as usize - 1];
+        let state = evaluator.is_active(context, ref_base, &header).unwrap();
+        out.push(row(context.position, context.pileup.size(), &state));
+    }
+    if samples.len() == 1 {
+        let interval = SimpleInterval::new("chr1", 1, reference.len() as i32).unwrap();
+        let reads: Vec<&BamRecord> = reads.iter().collect();
+        let states = evaluator.are_active(&reads, &interval, reference).unwrap();
+        let covered = (1..)
+            .zip(&states)
+            .filter_map(|(p, state)| Some((p, state.as_ref()?)));
+        let rows: Vec<String> = covered
+            .zip(&contexts)
+            .map(|((position, state), context)| row(position, context.pileup.size(), state))
+            .collect();
+        assert_eq!(rows, out, "{label}, one read after the other");
+        assert_eq!(states.iter().flatten().count(), out.len(), "{label}");
     }
     out
 }

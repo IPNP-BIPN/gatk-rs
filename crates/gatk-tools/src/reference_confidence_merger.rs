@@ -43,7 +43,9 @@ use gatk_engine::genotype_index::{
     canonical_genotypes, index_of_first_genotype_with_allele, subsetted_pl_indices,
 };
 use gatk_engine::math_utils::java_math_pow;
+use gatk_engine::variant_getters::attribute_value_to_double_array;
 use htsjdk_vcf::allele::Allele;
+use htsjdk_vcf::attributes::{as_int, AttributeError};
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext, NO_LOG10_PERROR};
 
@@ -156,13 +158,46 @@ pub enum MergeError {
     IndexOutOfBounds { index: usize, length: usize },
     /// `ClassCastException` from sorting a median list that mixed `Integer` and `Double`.
     MixedMedian { key: String },
-    /// A raw annotation value the reducible parser refuses.
-    Annotation { class: String, message: String },
+    /// An annotation's value its parser refuses, in the class it throws.
+    Annotation {
+        class: &'static str,
+        message: String,
+    },
+}
+
+/// Refusals that know the class and the message the reference throws.
+macro_rules! thrown_as_they_are {
+    ($($error:ty),* $(,)?) => {$(
+        impl From<$error> for MergeError {
+            fn from(error: $error) -> Self {
+                MergeError::Annotation {
+                    class: error.class(),
+                    message: error.message(),
+                }
+            }
+        }
+    )*};
+}
+
+thrown_as_they_are!(
+    htsjdk_vcf::attributes::AttributeError,
+    gatk_engine::variant_getters::NonNumericValue,
+    gatk_annotation::mapping_quality::RawMqError,
+    gatk_annotation::raw_gt_count::RawGtCountError,
+    gatk_annotation::allele_specific_rank_sum::AsRankSumError,
+    gatk_annotation::allele_specific_strand_bias::AsStrandBiasError,
+    gatk_annotation::allele_specific_site_statistics::AsSiteStatisticError,
+);
+
+impl gatk_engine::caller_errors::AsException for MergeError {
+    fn exception(&self) -> String {
+        format!("{}: {}", self.java_class(), self.message())
+    }
 }
 
 impl MergeError {
     /// The Java class the reference throws.
-    pub fn java_class(&self) -> &'static str {
+    pub fn java_class(&self) -> &str {
         match self {
             MergeError::InconsistentReferences { .. } | MergeError::WrongReference => {
                 "java.lang.IllegalStateException"
@@ -172,7 +207,7 @@ impl MergeError {
             }
             MergeError::IndexOutOfBounds { .. } => "java.lang.ArrayIndexOutOfBoundsException",
             MergeError::MixedMedian { .. } => "java.lang.ClassCastException",
-            MergeError::Annotation { .. } => "java.lang.NumberFormatException",
+            MergeError::Annotation { class, .. } => class,
         }
     }
 
@@ -327,10 +362,8 @@ fn determine_reference_allele<V: Borrow<VariantContext>>(
 fn best_depth_value(genotype: &Genotype) -> Result<i64, MergeError> {
     if let Some(value) = genotype.get("MIN_DP") {
         let text = value_to_string(value);
-        return text.parse::<i64>().map_err(|_| MergeError::Annotation {
-            class: "java.lang.NumberFormatException".to_string(),
-            message: format!("For input string: \"{text}\""),
-        });
+        let refused = || AttributeError::NumberFormat(format!("For input string: \"{text}\""));
+        return Ok(i64::from(text.parse::<i32>().map_err(|_| refused())?));
     }
     Ok(genotype.dp.unwrap_or(0) as i64)
 }
@@ -339,23 +372,7 @@ fn best_depth_value(genotype: &Genotype) -> Result<i64, MergeError> {
 /// otherwise.
 fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
     if let Some((_, value)) = vc.attributes.iter().find(|(key, _)| key == "DP") {
-        // `getAttributeAsInt(DP, 0)`: a missing value is the default, anything else is parsed.
-        return Ok(match value {
-            Value::Missing => 0,
-            Value::Int(number) => *number,
-            other => {
-                let text = value_to_string(other);
-                if text == "." {
-                    0
-                } else {
-                    text.parse::<i64>().unwrap_or_else(|_| {
-                        htsjdk_vcf::genotype_likelihoods::parse_java_double(&text)
-                            .map(|d| d as i64)
-                            .unwrap_or(0)
-                    })
-                }
-            }
-        });
+        return Ok(i64::from(as_int(Some(value), 0)?));
     }
     let mut depth = 0;
     for genotype in vc.genotypes.iter() {
@@ -369,8 +386,9 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 /// `CHROM POS . REF <NON_REF> . . END=n FORMAT`, FORMAT `GT:DP:GQ:MIN_DP:PL` (the GVCF's) or
 /// `GT:GQ:MIN_DP:PL:DP` (the query's), then for each of `samples` samples a GT of `0`, `0/0`, `.`
 /// or `./.` (CombineGVCFs') and the other four values in FORMAT's order, PL one more number than the GT has alleles, and
-/// nothing after. INFO may be `.` (a query's one-base block). Every number is one to nine digits
-/// and every REF base one of `ACGTN`.
+/// nothing after. INFO may be `.` (a query's one-base block). Every number is one to nine digits,
+/// POS at least 1 and END at least POS (a walker refuses any other interval), and every REF base
+/// one of `ACGTN`.
 ///
 /// Such a line decodes without a refusal (no field the codec checks can fail: a position and END
 /// that parse, `.` ID, QUAL and FILTER, two distinct alleles, a GT of reference or no alleles, integer
@@ -381,6 +399,8 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
     // One pass over the bytes: a stream's every line comes through here.
     let number = |text: &[u8]| (1..=9).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
+    let value =
+        |number: &[u8]| (number.iter()).fold(0, |n, digit| n * 10 + u32::from(digit - b'0'));
     let mut fields = line.as_bytes().split(|byte| *byte == b'\t');
     let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
         std::array::from_fn(|_| fields.next().unwrap_or(b""));
@@ -393,13 +413,16 @@ pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
     let site = !chrom.is_empty()
         && chrom[0] != b'#'
         && number(pos)
+        && value(pos) > 0
         && id == b"."
         && !reference.is_empty()
         && reference.iter().all(|base| b"ACGTN".contains(base))
         && alternate == b"<NON_REF>"
         && qual == b"."
         && filter == b"."
-        && (info == b"." || info.strip_prefix(b"END=").is_some_and(number));
+        && (info == b"."
+            || (info.strip_prefix(b"END="))
+                .is_some_and(|end| number(end) && value(pos) <= value(end)));
     let sample = |column: &[u8]| {
         let gt = column.iter().position(|byte| *byte == b':');
         let (ploidy, rest) = match gt.map(|end| (&column[..end], &column[end + 1..])) {
@@ -544,8 +567,8 @@ fn parse_numeric(header: &VcfHeader, key: &str, text: &str) -> Option<Numeric> {
     }
 }
 
-/// `SOMATIC_INFO_ANNOTATIONS_TO_MOVE`.
-const SOMATIC_INFO_TO_MOVE: [&str; 1] = ["TLOD"];
+/// `SOMATIC_INFO_ANNOTATIONS_TO_MOVE`: TLOD, and since GATK 4.7 DRAGEN's SQ.
+const SOMATIC_INFO_TO_MOVE: [&str; 2] = ["TLOD", "SQ"];
 /// `SOMATIC_INFO_ANNOTATIONS_TO_DROP`.
 const SOMATIC_INFO_TO_DROP: [&str; 1] = ["POPAF"];
 /// `Mutect2FilteringEngine.STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING`.
@@ -660,7 +683,7 @@ impl Merger<'_> {
             None => match reference_base {
                 Some(base) => {
                     Allele::create(&[base], true).map_err(|error| MergeError::Annotation {
-                        class: "java.lang.IllegalArgumentException".to_string(),
+                        class: "java.lang.IllegalArgumentException",
                         message: error.to_string(),
                     })?
                 }
@@ -946,7 +969,8 @@ impl Merger<'_> {
                     genotype.ad = Some(ad);
                 }
                 if let Some(af) = original.get("AF") {
-                    let fractions = attribute_to_doubles(af);
+                    let fractions =
+                        attribute_value_to_double_array(Some(af), "AF", 0.0)?.unwrap_or_default();
                     let remapped_fractions = remap_list(&fractions, &relevant, 1, 0.0);
                     set_extended(
                         &mut genotype,
@@ -1048,26 +1072,6 @@ fn attribute_to_list(value: &Value) -> Vec<String> {
         Value::Str(text) => text.split(',').map(str::to_string).collect(),
         other => vec![value_to_string(other)],
     }
-}
-
-/// `getAttributeAsDoubleArray(g, key, () -> new double[]{0.0}, 0.0)` over a string attribute.
-fn attribute_to_doubles(value: &Value) -> Vec<f64> {
-    let text = value_to_string(value);
-    let cleaned: String = text
-        .trim()
-        .chars()
-        .filter(|c| *c != '[' && *c != ']')
-        .collect();
-    cleaned
-        .split(',')
-        .map(|piece| {
-            if piece == "." {
-                0.0
-            } else {
-                htsjdk_vcf::genotype_likelihoods::parse_java_double(piece).unwrap_or(0.0)
-            }
-        })
-        .collect()
 }
 
 /// `AlleleSubsettingUtils.remapList`: `offset` 0 for a per-allele list, 1 for a per-alternate one,
@@ -1381,19 +1385,11 @@ fn combine_raw_data(
         allele_specific_rank_sum as rank_sum, allele_specific_site_statistics as site,
         allele_specific_strand_bias as strand_bias, mapping_quality, raw_gt_count,
     };
-    let annotation_error = |class: &str, message: String| MergeError::Annotation {
-        class: class.to_string(),
-        message,
-    };
     match name {
         "RMSMappingQuality" => {
             let mut tuples = Vec::new();
             for (_, text) in raw {
-                tuples.push(
-                    mapping_quality::parse_raw_data_string(text).map_err(|error| {
-                        annotation_error("java.lang.NumberFormatException", format!("{error:?}"))
-                    })?,
-                );
+                tuples.push(mapping_quality::parse_raw_data_string(text)?);
             }
             let Some((sum, depth)) = mapping_quality::RmsMappingQuality::combine_raw_data(&tuples)
             else {
@@ -1406,8 +1402,7 @@ fn combine_raw_data(
         }
         "RawGtCount" => {
             let texts: Vec<String> = raw.iter().map(|(_, text)| text.clone()).collect();
-            let combined = raw_gt_count::combine_raw_data(&texts)
-                .map_err(|error| annotation_error(error.class(), error.message()))?;
+            let combined = raw_gt_count::combine_raw_data(&texts)?;
             Ok(vec![("RAW_GT_COUNT".to_string(), Value::Str(combined))])
         }
         "AS_RMSMappingQuality" => {
@@ -1416,9 +1411,7 @@ fn combine_raw_data(
                 .map(|allele| (allele.clone(), None))
                 .collect();
             for (source_alleles, text) in raw {
-                let parsed = site::as_rms_parse_raw(source_alleles, text).map_err(|error| {
-                    annotation_error("java.lang.NumberFormatException", format!("{error:?}"))
-                })?;
+                let parsed = site::as_rms_parse_raw(source_alleles, text)?;
                 for slot in combined.iter_mut() {
                     // `toAdd.getAttribute(currentAllele)`: the LAST entry for an allele the source
                     // lists twice, which is what a `HashMap` put leaves.
@@ -1448,27 +1441,17 @@ fn combine_raw_data(
                 .map(|allele| (allele.clone(), gatk_engine::histogram::Histogram::new()))
                 .collect();
             for (source_alleles, text) in raw {
-                let parsed =
-                    rank_sum::parse_raw_data_string(source_alleles, text).map_err(|error| {
-                        annotation_error("java.lang.IllegalStateException", format!("{error:?}"))
-                    })?;
+                let parsed = rank_sum::parse_raw_data_string(source_alleles, text)?;
                 for slot in combined.iter_mut() {
                     if let Some((_, histogram)) =
                         parsed.iter().rev().find(|(allele, _)| *allele == slot.0)
                     {
-                        slot.1.add_histogram(histogram).map_err(|error| {
-                            annotation_error(
-                                "java.lang.IllegalStateException",
-                                format!("{error:?}"),
-                            )
-                        })?;
+                        (slot.1.add_histogram(histogram))
+                            .map_err(rank_sum::AsRankSumError::Histogram)?;
                     }
                 }
             }
-            let text =
-                rank_sum::make_combined_annotation_string(alleles, &combined).map_err(|error| {
-                    annotation_error("java.lang.IllegalStateException", format!("{error:?}"))
-                })?;
+            let text = rank_sum::make_combined_annotation_string(alleles, &combined)?;
             Ok(vec![(key.to_string(), Value::Str(text))])
         }
         "AS_FisherStrand" | "AS_StrandOddsRatio" => {
@@ -1477,10 +1460,7 @@ fn combine_raw_data(
                 .map(|allele| (allele.clone(), None))
                 .collect();
             for (source_alleles, text) in raw {
-                let parsed =
-                    strand_bias::parse_raw_data_string(source_alleles, text).map_err(|error| {
-                        annotation_error("java.lang.IllegalStateException", format!("{error:?}"))
-                    })?;
+                let parsed = strand_bias::parse_raw_data_string(source_alleles, text)?;
                 for slot in combined.iter_mut() {
                     let Some((_, counts)) =
                         parsed.iter().rev().find(|(allele, _)| *allele == slot.0)
@@ -1521,23 +1501,20 @@ fn combine_raw_data(
                 }
                 let mut parsed: Vec<(Allele, Option<i64>)> = Vec::new();
                 for (index, token) in tokens.iter().enumerate() {
-                    let allele = source_alleles.get(index).ok_or_else(|| {
-                        annotation_error(
-                            "java.lang.IndexOutOfBoundsException",
-                            format!(
-                                "Index {index} out of bounds for length {}",
-                                source_alleles.len()
-                            ),
-                        )
-                    })?;
+                    let allele = source_alleles.get(index).ok_or(
+                        site::AsSiteStatisticError::IndexOutOfBounds {
+                            index,
+                            length: source_alleles.len(),
+                            array: false,
+                        },
+                    )?;
                     let value = if token.is_empty() || *token == "." {
                         None
                     } else {
                         Some(java_parse_int(token).ok_or_else(|| {
-                            annotation_error(
-                                "java.lang.NumberFormatException",
-                                format!("For input string: \"{token}\""),
-                            )
+                            site::AsSiteStatisticError::Malformed {
+                                raw: token.to_string(),
+                            }
                         })? as i64)
                     };
                     parsed.push((allele.clone(), value));
@@ -1597,13 +1574,17 @@ mod inert_reference_block_tests {
         let site = !chrom.is_empty()
             && !chrom.starts_with('#')
             && number(pos)
+            && pos.parse::<u32>().unwrap() > 0
             && id == "."
             && !reference.is_empty()
             && reference.bytes().all(|base| b"ACGTN".contains(&base))
             && alternate == "<NON_REF>"
             && qual == "."
             && filter == "."
-            && (info == "." || info.strip_prefix("END=").is_some_and(number));
+            && (info == "."
+                || info.strip_prefix("END=").is_some_and(|end| {
+                    number(end) && pos.parse::<u32>().unwrap() <= end.parse().unwrap()
+                }));
         let sample = |column: &str| {
             let mut values = column.split(':');
             let five: [&str; 5] = std::array::from_fn(|_| values.next().unwrap_or(""));

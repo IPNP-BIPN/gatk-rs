@@ -64,21 +64,21 @@
 //!
 //! # Reading this file without reading Rust
 //!
-//! - `Result<Option<i64>, NonDoubleValue>` is three outcomes in one type: `Ok(Some(n))` a count,
+//! - `Result<Option<i64>, NonNumericValue>` is three outcomes in one type: `Ok(Some(n))` a count,
 //!   `Ok(None)` "nothing to say", `Err(e)` the exception the `TLOD` parse throws.
 //! - `?` after a call that returns a `Result` hands an `Err` straight back to the caller, like an
 //!   exception that is not caught; otherwise it unwraps the `Ok`.
 //! - `let Some(x) = y else { return ...; };` unwraps an `Option` or leaves early; `continue`
 //!   in its place skips to the next loop iteration.
-//! - `match` with `Some(TagValue::Str(text)) => ...` and `_ => ...` is a type test and a cast in
-//!   one pattern; `_` is every other case.
+//! - `with_str(tag, |text| ...)` hands the closure the tag's text where it lies in the record, or
+//!   `None` when the record has no such string.
 //! - `*b"OA"` is the two bytes `'O'`, `'A'` as a fixed-size array, a SAM tag name.
 
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::context::ReferenceContext;
-use gatk_engine::variant_getters::{get_tumor_log_odds, max_element_index, NonDoubleValue};
+use gatk_engine::variant_getters::{get_tumor_log_odds, max_element_index, NonNumericValue};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::Tag;
 use htsjdk_vcf::variant::VariantContext;
 
 use crate::info_annotation::{AnnotationValue, InfoFieldAnnotation};
@@ -97,11 +97,9 @@ pub const OA_SEPARATOR: char = ',';
 /// Only a string-typed tag gives `Some`. The Java adapter's version ends with
 /// `return attributeValue != null ? attributeValue.toString() : null;`, so an `OA` tag stored as
 /// another type is still a string there; here it reads as absent.
-pub fn oa_value(read: &BamRecord) -> Option<&str> {
-    match read.tags.get(Tag::new(&OA_TAG)) {
-        Some(TagValue::Str(text)) => Some(text.as_str()),
-        _ => None,
-    }
+pub fn oa_value(read: &BamRecord) -> Option<String> {
+    read.tags
+        .with_str(Tag::new(&OA_TAG), |text| text.map(str::to_string))
 }
 
 /// `AddOriginalAlignmentTags.getOAContig`: the first comma-separated field of the tag.
@@ -114,8 +112,8 @@ pub fn oa_value(read: &BamRecord) -> Option<&str> {
 /// (rows `oacontig empty` and `oacontig leading-comma` both give the empty string), but drops
 /// trailing empty pieces, so a value of nothing but commas is an empty array there and `[0]`
 /// throws, where this returns `Some("")`.
-pub fn oa_contig(read: &BamRecord) -> Option<&str> {
-    oa_value(read).map(|value| value.split(OA_SEPARATOR).next().unwrap_or(value))
+pub fn oa_contig(read: &BamRecord) -> Option<String> {
+    oa_value(read).map(|value| value.split(OA_SEPARATOR).next().unwrap_or("").to_string())
 }
 
 pub struct OriginalAlignment;
@@ -130,7 +128,7 @@ impl OriginalAlignment {
         vc: &VariantContext,
         likelihoods: &AlleleLikelihoods<BamRecord>,
         current_contig: &str,
-    ) -> Result<Option<i64>, NonDoubleValue> {
+    ) -> Result<Option<i64>, NonNumericValue> {
         let Some(lods) = get_tumor_log_odds(vc)? else {
             return Ok(None);
         };
@@ -169,7 +167,7 @@ impl OriginalAlignment {
             if best.allele.as_ref() != Some(alt_allele) {
                 continue;
             }
-            if oa_contig(read) != Some(current_contig) {
+            if oa_contig(read).as_deref() != Some(current_contig) {
                 count += 1;
             }
         }

@@ -11,7 +11,7 @@
 //! the index and this crate interprets it.
 
 use gatk_engine::interval::SimpleInterval;
-use gatk_engine::reads::{FilterState, IntervalFilter, ReadsDataSource};
+use gatk_engine::reads::{FilterState, IntervalFilter, ReadWindow, ReadsDataSource};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
 use htsjdk_bam::record::BamRecord;
@@ -254,5 +254,44 @@ fn a_contig_the_reads_do_not_declare_is_an_error_and_not_an_empty_answer() {
         gatk_engine::reads::ReadsError::ContigNotInDictionary("chrX".to_string())
     );
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The window hands over what a query for each interval does, going forward, back, far ahead and
+/// to another contig.
+#[test]
+fn a_window_returns_what_each_query_returns() {
+    let dir = std::env::temp_dir().join(format!("gatk-rs-readwindow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bam, bai) = write_fixture(&dir);
+    let source = ReadsDataSource::open(&bam, &bai).expect("the fixture opens");
+    let keep = |read: &BamRecord| !read.read_name.ends_with('7');
+    let mut window = ReadWindow::new(&source, keep);
+    let mut compared = 0;
+    let steps = (1..20_000)
+        .step_by(37)
+        .map(|start| interval("chr1", start, start + start % 60))
+        .chain([
+            interval("chr1", 300, 300),
+            interval("chr1", 305, 304),
+            interval("chr1", 305, 900),
+            interval("chr1", 310, 320),
+            interval("chr1", 99_995, 100_010),
+            interval("chr2", 1, 1_000),
+            interval("chr2", 5_005, 5_005),
+            interval("chr3", 1, 1_000),
+            interval("chr1", 100, 100),
+        ]);
+    for step in steps {
+        let expected: Vec<BamRecord> = source
+            .query(std::slice::from_ref(&step))
+            .expect("query")
+            .into_iter()
+            .filter(|read| keep(read))
+            .collect();
+        compared += expected.len();
+        assert_eq!(window.query(&step).expect("window"), expected, "{step:?}");
+    }
+    assert!(compared > 1_000);
     std::fs::remove_dir_all(&dir).ok();
 }

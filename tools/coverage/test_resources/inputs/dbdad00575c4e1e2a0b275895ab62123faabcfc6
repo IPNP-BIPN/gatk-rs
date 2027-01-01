@@ -1,0 +1,3 @@
+HG00268 withSpaces	/work/fixtures/src/test/resources/large/gvcfs/HG00268.spaceInSampleName.g.vcf
+NA19625	/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz
+HG00096	/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz

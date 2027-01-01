@@ -17,6 +17,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "coverage"))
+from run_array import on_an_older_array  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[2]
 ROADMAP = REPO / "ROADMAP.md"
 BLOCK = re.compile(r"(<!-- counts:begin -->\n).*?(<!-- counts:end -->)", re.S)
@@ -43,6 +46,8 @@ def block():
     ours = load("tools/conformance/manifest.json")["suites"]
     measured = load("tools/coverage/measured.json")
     t2, t3 = measured.get("tools", {}), measured.get("t3", {})
+    # A measurement of other rows than the committed array's says nothing of that array.
+    t2_now, t3_now = ({name: v for name, v in level.items() if not on_an_older_array(name, v)} for level in (t2, t3))
     arrays_t3 = len(list((REPO / "tools" / "coverage" / "arrays").glob("*.t3.json")))
     fuzz = load("tools/fuzz/measured.json")["tools"]
     picard = load("tools/dashboard/ports/picard-rs.json")
@@ -51,7 +56,7 @@ def block():
     g_n, g_cases, g_ok, _ = suites(ours)
     p_n, p_cases, p_ok, p_pending = suites(picard["suites"])
     h_n, h_cases, h_ok, _ = suites(htsjdk["suites"])
-    t3_text = (f"{len(t3)} measured, {at_one(t3)} at 1.000" if t3
+    t3_text = (f"{len(t3)} measured, {at_one(t3_now)} at 1.000" if t3
                else "none measured yet")
     rows = [
         "| Repo | Scope | State |",
@@ -63,7 +68,7 @@ def block():
         f"oracle-backed and {p_pending} golden-pending; t=2 arrays at 1.000: "
         f"{at_one(picard['coverage'])} of {len(picard['coverage'])} |",
         f"| **gatk-rs** | {len(t2)} tools declared ({origin['gatk']} GATK-origin) | {g_n} conformance "
-        f"suites over {g_cases} cases, {g_ok} oracle-backed. t=2 arrays at 1.000: {at_one(t2)} of "
+        f"suites over {g_cases} cases, {g_ok} oracle-backed. t=2 arrays at 1.000: {at_one(t2_now)} of "
         f"{len(t2)}. t=3 arrays: {arrays_t3} committed, {t3_text}. Fuzzer: {len(fuzz)} tools, "
         f"{sum(v.get('diverged', 0) for v in fuzz.values())} divergences |",
         "",

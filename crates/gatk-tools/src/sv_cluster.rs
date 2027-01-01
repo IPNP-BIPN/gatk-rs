@@ -276,9 +276,10 @@ fn distance(contig_a: &str, position_a: i32, contig_b: &str, position_b: i32) ->
 }
 
 /// `getSampleSetOverlap` and `testSampleOverlap`: the shared carriers over the LARGER set, two
-/// empty sets overlapping perfectly. A threshold of 0 is never computed at all.
+/// empty sets overlapping perfectly. A threshold that is not above 0 is never computed at all, and
+/// `NaN` is not.
 pub fn has_sample_overlap(a: &CallRecord, b: &CallRecord, threshold: f64) -> bool {
-    if threshold <= 0.0 {
+    if threshold <= 0.0 || threshold.is_nan() {
         return true;
     }
     let shared = a
@@ -357,6 +358,15 @@ impl Linkage {
             return LinkageResult::refused();
         };
         cluster_together_with(a, b, &parameters)
+    }
+
+    /// The same linkage with the sample overlap left to the caller: `computeSampleOverlap` compares
+    /// copy states when either side is a CNV, which carrier sets cannot express.
+    pub fn without_samples(mut self) -> Linkage {
+        for parameters in [&mut self.depth, &mut self.mixed, &mut self.pesr] {
+            parameters.sample_overlap = 0.0;
+        }
+        self
     }
 
     /// The parameter set a pair is tested under. The order is PESR, then mixed, then depth: the
@@ -513,7 +523,11 @@ fn test_complex_intervals(
             return LinkageResult::refused();
         }
     }
-    LinkageResult::bare(has_sample_overlap(a, b, parameters.sample_overlap))
+    // This one measures nothing above a threshold of 0 either, but compares it: no overlap is
+    // `>= NaN`.
+    LinkageResult::bare(
+        !parameters.sample_overlap.is_nan() && has_sample_overlap(a, b, parameters.sample_overlap),
+    )
 }
 
 /// `SVClusterEngine.CLUSTERING_TYPE`.

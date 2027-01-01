@@ -265,7 +265,7 @@ public class LocalAssemblerDump {
         final SAMFileHeader header = readHeader();
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, false, bam.toFile())) {
+                .makeBAMWriter(header, false, bam)) {
             for (final Read read : reads) {
                 final SAMRecord record = new SAMRecord(header);
                 record.setReadName(read.name());
@@ -316,7 +316,7 @@ public class LocalAssemblerDump {
     static String asSam(final Path bam) throws Exception {
         final StringBuilder text = new StringBuilder();
         try (final htsjdk.samtools.SamReader reader =
-                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam.toFile())) {
+                     htsjdk.samtools.SamReaderFactory.makeDefault().open(bam)) {
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));
             }

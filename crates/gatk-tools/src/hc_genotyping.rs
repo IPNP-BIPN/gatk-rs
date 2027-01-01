@@ -29,15 +29,13 @@
 //! `retainEvidence` share and narrow it in the reference. With a DRAGstr table the priors are
 //! resolved per event from the STR at the site, and an indel call is annotated with the period,
 //! the repeat count and the table's values there.
-//!
-//! Not ported here: contamination downsampling, and the reduction of sites with more alleles than
-//! the genotype count allows (refused).
 
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::allele_mapping::{
     create_allele_mapper, make_merged_variant_context, replace_span_dels,
     variants_from_active_haplotypes,
 };
+use gatk_engine::caller_errors::{class_and_message, AsException};
 use gatk_engine::dragen_genotypes::{indel_prior, DragenGenotypesModel, DragenSample};
 use gatk_engine::dragstr::{DragstrParams, DragstrReferenceAnalyzer};
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, event_start_positions};
@@ -45,6 +43,7 @@ use gatk_engine::genotype_index::genotype_count;
 use gatk_engine::genotype_likelihood_calculator::{compute_log10_genotype_likelihoods, gls_to_pls};
 use gatk_engine::haplotype::Haplotype;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::java_exception::PORT_FAILURE;
 use gatk_engine::read_utils;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
@@ -55,6 +54,9 @@ use crate::genotyping_engine::{EngineError, GenotypePriors, GenotypingEngine};
 use crate::variant_annotator_engine::{Engine as AnnotatorEngine, Site};
 use crate::variant_trim::reverse_trim_alleles;
 use gatk_engine::java_random::JavaRandom;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// The `HaplotypeCallerArgumentCollection` fields the genotyping engine reads.
 #[derive(Debug, Clone)]
@@ -65,7 +67,7 @@ pub struct HcGenotypingArguments {
     /// `--disable-spanning-event-genotyping`.
     pub disable_spanning_event_genotyping: bool,
     /// `--max-genotype-count`.
-    pub max_genotype_count: usize,
+    pub max_genotype_count: i32,
     /// The maximum MNP distance the event maps are built with.
     pub max_mnp_distance: i32,
     /// `doPhysicalPhasing`, which the tool sets from `--do-not-run-physical-phasing`. Off here
@@ -116,17 +118,143 @@ impl ContaminationDownsampling {
     }
 }
 
-/// The feature inputs the annotator's overlap annotator queries at each call.
-#[derive(Debug, Clone, Default)]
-pub struct VariantResources {
-    /// Each overlap name's records, in the annotator's `overlap_names` order.
-    pub overlaps: Vec<FeatureRecords>,
-    pub dbsnp: Option<FeatureRecords>,
+/// `ReadWalker.FEATURE_CACHE_LOOKAHEAD`: how far past its interval a query reads.
+pub const FEATURE_LOOKAHEAD: i32 = 1000;
+
+/// A feature input the annotator's overlap annotator queries at each call.
+pub trait OverlapInput {
+    /// The records over `span`, read before it is known whether a call asks for them. `None` when a
+    /// line [`FEATURE_LOOKAHEAD`] past it or nearer is one the reference refuses: only the query
+    /// itself says whether it reads that far.
+    fn read_ahead(&self, span: &SimpleInterval) -> Option<Vec<VariantContext>>;
+
+    /// `FeatureContext.getValues`: the records over `span`, `before` being the queries the cache
+    /// holds the answers of: the one that read the file, and the last it answered.
+    fn query(
+        &self,
+        before: &[SimpleInterval],
+        span: &SimpleInterval,
+    ) -> Result<Vec<VariantContext>, EngineError>;
 }
 
-/// One feature input's records by where they start, read as the calls advance when it is indexed.
-/// The `--dbsnp` file is one input under two names.
-pub type FeatureRecords = std::rc::Rc<crate::genotype_gvcfs::Dbsnp>;
+/// What a query found, for a name or two and any thread.
+type Records = Arc<Vec<VariantContext>>;
+
+/// The feature inputs the calls' overlap annotator queries, over the span of each call's region.
+#[derive(Clone, Default)]
+pub struct VariantResources {
+    /// Each overlap name's input, in the annotator's `overlap_names` order: the `--dbsnp` file is
+    /// one input under two names.
+    overlaps: Vec<Rc<dyn OverlapInput>>,
+    dbsnp: Option<Rc<dyn OverlapInput>>,
+    /// Of the calls made so far, the last query that read the files, and the last one it answered.
+    filled: RefCell<Vec<SimpleInterval>>,
+}
+
+impl VariantResources {
+    pub fn new(overlaps: Vec<Rc<dyn OverlapInput>>, dbsnp: Option<Rc<dyn OverlapInput>>) -> Self {
+        VariantResources {
+            overlaps,
+            dbsnp,
+            filled: RefCell::default(),
+        }
+    }
+
+    /// What the calls of a region can ask, `span` being the region's with its padding.
+    pub fn of(&self, span: &SimpleInterval) -> Option<RegionResources> {
+        let mut read: Vec<(&Rc<dyn OverlapInput>, Records)> = Vec::new();
+        let mut records = |input| {
+            if let Some((_, known)) = read.iter().find(|(r, _)| Rc::ptr_eq(r, input)) {
+                return Some(known.clone());
+            }
+            let found = Arc::new(input.read_ahead(span)?);
+            read.push((input, found.clone()));
+            Some(found)
+        };
+        Some(RegionResources {
+            dbsnp: match &self.dbsnp {
+                Some(input) => Some(records(input)?),
+                None => None,
+            },
+            overlaps: (self.overlaps.iter())
+                .map(&mut records)
+                .collect::<Option<_>>()?,
+            span: span.clone(),
+            asked: Cell::new(false),
+        })
+    }
+
+    /// The calls of `region` are made: what they asked, the queries that follow come after.
+    pub fn follow(&self, region: &RegionResources) {
+        if region.asked.get() {
+            self.fill(&region.span);
+        }
+    }
+
+    /// `FeatureCache.cacheHit`, else the cache filled by a query of `span`.
+    fn fill(&self, span: &SimpleInterval) {
+        let mut filled = self.filled.borrow_mut();
+        let answered = match (filled.first(), filled.last()) {
+            (Some(read), Some(last)) => {
+                last.contig == span.contig
+                    && last.start <= span.start
+                    && span.end <= read.end.saturating_add(FEATURE_LOOKAHEAD)
+            }
+            _ => false,
+        };
+        filled.truncate(answered.into());
+        filled.push(span.clone());
+    }
+}
+
+/// The records of [`VariantResources`] over one region, for a call made on any thread.
+#[derive(Debug, Clone)]
+pub struct RegionResources {
+    overlaps: Vec<Records>,
+    dbsnp: Option<Records>,
+    span: SimpleInterval,
+    /// Whether a call asked for them.
+    asked: Cell<bool>,
+}
+
+/// Where the overlap annotator finds the records over a call's region.
+#[derive(Clone, Copy)]
+pub enum Features<'a> {
+    Read(&'a RegionResources),
+    /// Asked for as each call is made, in the calls' order.
+    InTurn(&'a VariantResources),
+}
+
+/// The `--dbsnp` records, then each overlap name's.
+type Overlapping = (Option<Records>, Vec<Records>);
+
+/// `FeatureContext.getValues(input, start)`.
+fn starting_at(records: &[VariantContext], start: i64) -> Vec<&VariantContext> {
+    (records.iter())
+        .filter(|record| record.start == start)
+        .collect()
+}
+
+impl Features<'_> {
+    /// `annotateRsID`'s query, then `annotateOverlaps`', over `span`.
+    fn over(self, span: &SimpleInterval) -> Result<Overlapping, EngineError> {
+        let inputs = match self {
+            Features::Read(region) => {
+                region.asked.set(true);
+                return Ok((region.dbsnp.clone(), region.overlaps.clone()));
+            }
+            Features::InTurn(inputs) => inputs,
+        };
+        let query =
+            |input: &Rc<dyn OverlapInput>| input.query(&inputs.filled.borrow(), span).map(Arc::new);
+        let dbsnp = inputs.dbsnp.as_ref().map(query).transpose()?;
+        let overlaps = (inputs.overlaps.iter())
+            .map(query)
+            .collect::<Result<_, _>>()?;
+        inputs.fill(span);
+        Ok((dbsnp, overlaps))
+    }
+}
 
 /// The DRAGEN genotype models' switches.
 #[derive(Debug, Clone)]
@@ -171,6 +299,13 @@ impl Default for HcGenotypingArguments {
     }
 }
 
+/// `SimpleInterval.expandWithinContig` of a negative margin.
+pub(crate) const NEGATIVE_MARGIN: &str = "java.lang.IllegalArgumentException: padding must be >= 0";
+
+/// `removeExcessAltAllelesFromVC` of no allele at all.
+const NO_REFERENCE_KEPT: &str =
+    "java.lang.IllegalArgumentException: alleles to keep doesn't contain reference allele!";
+
 /// `assignGenotypeLikelihoods`, without annotations or phasing: the calls, in event-start order.
 #[allow(clippy::too_many_arguments)]
 pub fn assign_genotype_likelihoods(
@@ -202,7 +337,7 @@ pub fn assign_genotype_likelihoods(
 /// `QualByDepth` draws from.
 pub struct CallAnnotator<'a> {
     pub engine: &'a AnnotatorEngine,
-    pub resources: &'a VariantResources,
+    pub resources: Features<'a>,
     pub random: &'a mut JavaRandom,
 }
 
@@ -230,6 +365,7 @@ pub fn assign_genotype_likelihoods_annotated(
         reference,
         ref_loc,
         active_region_window,
+        active_region_window,
         contig_length,
         annotator,
         &[],
@@ -240,9 +376,9 @@ pub fn assign_genotype_likelihoods_annotated(
     )
 }
 
-/// `assignGenotypeLikelihoods` as `callRegion` runs it: with the annotations, and with each
-/// sample's reads filtered before genotyping, which the annotations still see
-/// (`addEvidence(overlappingFilteredReads, 0)`) wherever they overlap a call.
+/// `assignGenotypeLikelihoods` as `callRegion` runs it: with the annotations, whose features are
+/// asked for over `features`, and with each sample's reads filtered before genotyping, which the
+/// annotations still see (`addEvidence(overlappingFilteredReads, 0)`) wherever they overlap a call.
 #[allow(clippy::too_many_arguments)]
 pub fn assign_genotype_likelihoods_full(
     engine: &mut GenotypingEngine,
@@ -253,6 +389,7 @@ pub fn assign_genotype_likelihoods_full(
     reference: &[u8],
     ref_loc: &SimpleInterval,
     active_region_window: &SimpleInterval,
+    features: &SimpleInterval,
     contig_length: i32,
     mut annotator: Option<CallAnnotator<'_>>,
     filtered_reads: &[Vec<BamRecord>],
@@ -261,13 +398,16 @@ pub fn assign_genotype_likelihoods_full(
     given: &[gatk_engine::event_map::Event],
     mut bamout: Option<&mut BamoutTags>,
 ) -> Result<Vec<VariantContext>, EngineError> {
-    let refused = |message: String| EngineError::Runtime {
-        class: "IllegalArgumentException".to_string(),
-        message,
+    let refused = |text: String| {
+        let (class, message) = class_and_message(&text).expect("class: message");
+        EngineError::Runtime {
+            class: class.to_string(),
+            message: message.to_string(),
+        }
     };
     build_event_maps_for_haplotypes(haplotypes, reference, ref_loc, arguments.max_mnp_distance)
-        .map_err(|e| refused(e.message()))?;
-    let starts = event_start_positions(haplotypes).map_err(|e| refused(e.message()))?;
+        .map_err(|e| refused(e.exception()))?;
+    let starts = event_start_positions(haplotypes).map_err(|e| refused(e.exception()))?;
     // `constructDragstrReferenceSTRAnalyzerIfNecessary`: only with DRAGstr's priors in use and an
     // indel among the haplotypes' events.
     let dragstrs = match &arguments.dragstr {
@@ -333,24 +473,36 @@ pub fn assign_genotype_likelihoods_full(
             continue;
         }
         let events = variants_from_active_haplotypes(loc, haplotypes, spanning)
-            .map_err(|e| refused(format!("{e:?}")))?;
+            .map_err(|e| refused(e.exception()))?;
         let ref_base = Allele::create(&reference[(loc - ref_loc.start) as usize..][..1], true)
-            .map_err(|e| refused(e.to_string()))?;
+            .map_err(|e| refused(e.exception()))?;
         let replaced = replace_span_dels(events, &ref_base, loc);
         let collapsed = replaced.iter().any(|c| c.collapsed);
         let Some(mut merged) =
-            make_merged_variant_context(&replaced).map_err(|e| refused(format!("{e:?}")))?
+            make_merged_variant_context(&replaced).map_err(|e| refused(e.exception()))?
         else {
             continue;
         };
         let mut merged_allele_count = merged.alleles.len();
-        let mapper = create_allele_mapper(&merged, loc, haplotypes, spanning)
-            .map_err(|e| refused(format!("{e:?}")))?;
-        // `removeAltAllelesIfTooManyGenotypes`.
-        if mapper.len() > max_acceptable_allele_count(ploidy, arguments.max_genotype_count) {
-            return Err(EngineError::Limitation(
-                "a site with more alleles than --max-genotype-count allows".to_string(),
-            ));
+        let mut mapper = create_allele_mapper(&merged, loc, haplotypes, spanning)
+            .map_err(|e| refused(e.exception()))?;
+        // `removeAltAllelesIfTooManyGenotypes`, whose search ends in a binomial of -1 when no
+        // count is allowed.
+        if arguments.max_genotype_count <= 0 && ploidy > 1 {
+            let error = jmath::combinatorics::CombinatoricsError::Negative { n: -1 };
+            return Err(refused(error.exception()));
+        }
+        // A haploid sample has a genotype per allele, so the limit is the count, and none leaves
+        // the reference out too.
+        if arguments.max_genotype_count <= 0 {
+            return Err(refused(NO_REFERENCE_KEPT.to_string()));
+        }
+        let most = max_acceptable_allele_count(ploidy, arguments.max_genotype_count);
+        if mapper.len() > most {
+            keep_best_scored(&mut mapper, haplotypes, most);
+            merged
+                .alleles
+                .retain(|allele| mapper.iter().any(|(kept, _)| kept == allele));
         }
         let new_to_old: Vec<(Allele, Vec<Haplotype>)> = mapper
             .iter()
@@ -361,11 +513,14 @@ pub fn assign_genotype_likelihoods_full(
                 )
             })
             .collect();
+        if arguments.informative_read_overlap_margin < 0 {
+            return Err(refused(NEGATIVE_MARGIN.to_string()));
+        }
         let overlap = SimpleInterval::new(&merged.contig, merged.start, merged.end)
             .and_then(|span| {
                 span.expand_within_contig(arguments.informative_read_overlap_margin, contig_length)
             })
-            .ok_or_else(|| refused("no overlap interval".to_string()))?;
+            .ok_or_else(|| refused(format!("{PORT_FAILURE}: no overlap interval")))?;
         let qualifies = |read: &BamRecord| {
             if dragen_model.is_some() {
                 // `softUnclippedReadOverlapsInterval`.
@@ -382,7 +537,7 @@ pub fn assign_genotype_likelihoods_full(
         };
         let mut marginal = read_likelihoods
             .marginalize_retaining(&new_to_old, qualifies)
-            .map_err(|e| refused(format!("{e:?}")))?;
+            .map_err(|e| refused(e.exception()))?;
         for reads in shared_filtered.iter_mut() {
             reads.retain(qualifies);
         }
@@ -393,7 +548,7 @@ pub fn assign_genotype_likelihoods_full(
                 .expect("the random data generator");
             marginal
                 .contamination_downsampling(|sample| contamination.fraction(sample), &mut random)
-                .map_err(|e| refused(format!("{e:?}")))?;
+                .map_err(|e| refused(e.exception()))?;
         }
         if gatk_engine::genotyper_debug::is_enabled() {
             print_event(
@@ -423,7 +578,7 @@ pub fn assign_genotype_likelihoods_full(
                     .map(|d| d.params.clone())
                     .unwrap_or_else(DragstrParams::default_params);
                 let api = indel_prior(dragstrs.as_ref(), &params, offset)
-                    .map_err(|e| refused(format!("{e:?}")))?;
+                    .map_err(|e| refused(e.exception()))?;
                 Some(DragenEvent {
                     model,
                     filtered: &shared_filtered,
@@ -455,10 +610,12 @@ pub fn assign_genotype_likelihoods_full(
                         f64::from(dragstr.het_hom_ratio),
                     ),
                     Some(strs) => {
-                        let period = strs.period(offset + 1).map_err(|e| refused(e.message))?;
+                        let period = strs
+                            .period(offset + 1)
+                            .map_err(|e| refused(e.exception()))?;
                         let repeats = strs
                             .repeat_length(offset + 1)
-                            .map_err(|e| refused(e.message))?;
+                            .map_err(|e| refused(e.exception()))?;
                         GenotypePriors::given_dragstr_params(
                             &dragstr.params,
                             period,
@@ -466,7 +623,7 @@ pub fn assign_genotype_likelihoods_full(
                             log10_snp,
                             f64::from(dragstr.het_hom_ratio),
                         )
-                        .map_err(|e| refused(format!("{e:?}")))?
+                        .map_err(|e| refused(e.exception()))?
                     }
                 }
             };
@@ -509,7 +666,7 @@ pub fn assign_genotype_likelihoods_full(
                                 read_utils::end(read),
                             )
                         })
-                        .map_err(|e| refused(format!("{e:?}")))?;
+                        .map_err(|e| refused(e.exception()))?;
                     if arguments.emit_reference_confidence {
                         fresh.add_non_reference_allele();
                     }
@@ -524,8 +681,13 @@ pub fn assign_genotype_likelihoods_full(
                 if call.alleles.len() != for_tags.number_of_alleles() {
                     for_tags.update_non_ref_allele_likelihoods(&call.alleles);
                 }
-                tags.add_supported_alleles(&call, &for_tags)
-                    .map_err(|e| refused(format!("{e:?}")))?;
+                tags.add_supported_alleles(
+                    &call,
+                    &for_tags,
+                    std::slice::from_ref,
+                    read_likelihoods,
+                )
+                .map_err(|e| refused(e.exception()))?;
             }
             // `makeAnnotatedCall`: the annotations read the matrix the call was genotyped with,
             // over a reference context whose window is the padded reference.
@@ -551,31 +713,16 @@ pub fn assign_genotype_likelihoods_full(
                             .collect();
                         for_annotation.add_evidence(s, &overlapping, 0.0);
                     }
-                    // `featureContext.getValues(input, start)`: the records that start where the
-                    // call does.
-                    let found = |records: &FeatureRecords| {
-                        records
-                            .starting_at(&call.contig, call.start)
-                            .map_err(|message| EngineError::Runtime {
-                                class: "htsjdk.tribble.TribbleException".to_string(),
-                                message,
-                            })
-                    };
-                    let resources = annotator.resources;
-                    let overlaps: Vec<Vec<VariantContext>> = resources
-                        .overlaps
-                        .iter()
-                        .map(found)
-                        .collect::<Result<_, _>>()?;
-                    let dbsnp = resources.dbsnp.as_ref().map(found).transpose()?;
+                    // `annotateRsID`, then `annotateOverlaps`, over the region's features: the
+                    // records that start where the call does.
+                    let (dbsnp, overlaps) = annotator.resources.over(features)?;
                     let site = Site {
                         likelihoods: &for_annotation,
                         window: (i64::from(ref_loc.start), reference),
-                        overlaps: overlaps
-                            .iter()
-                            .map(|found| found.iter().collect())
+                        overlaps: (overlaps.iter())
+                            .map(|records| starting_at(records, call.start))
                             .collect(),
-                        dbsnp: dbsnp.as_ref().map(|found| found.iter().collect()),
+                        dbsnp: (dbsnp.as_ref()).map(|records| starting_at(records, call.start)),
                         resources: Vec::new(),
                         // `preFilteringAlleleLikelihoods`, which without `--flow-filter-alleles`
                         // is the matrix genotyped here, its haplotypes the ones given event maps.
@@ -621,13 +768,15 @@ pub fn assign_genotype_likelihoods_full(
             // `annotateVariantContextWithDragstrParametersUsed`.
             if let (Some(strs), Some(dragstr)) = (&dragstrs, &arguments.dragstr) {
                 if contains_inline_indel(&call.alleles[0], &call.alleles[1..]) {
-                    let period = strs.period(offset + 1).map_err(|e| refused(e.message))?;
+                    let period = strs
+                        .period(offset + 1)
+                        .map_err(|e| refused(e.exception()))?;
                     let repeats = strs
                         .repeat_length(offset + 1)
-                        .map_err(|e| refused(e.message))?;
+                        .map_err(|e| refused(e.exception()))?;
                     let table = |v: Result<f64, gatk_engine::dragstr::DragstrError>| {
                         v.map(|v| Value::Str(gatk_engine::java_format::format_decimals(v, 1)))
-                            .map_err(|e| refused(format!("{e:?}")))
+                            .map_err(|e| refused(e.exception()))
                     };
                     let values = vec![
                         table(dragstr.params.gop(period, repeats))?,
@@ -659,22 +808,26 @@ pub fn assign_genotype_likelihoods_full(
 }
 
 /// What a bamout needs of genotyping: the haplotypes called, in the order the reference's
-/// `HashSet` was filled, and the `XA` tag each read collects, by read.
+/// `HashSet` was filled, and the text each read's `XA` tag gains.
 #[derive(Debug, Clone, Default)]
 pub struct BamoutTags {
     /// Indices into the genotyped haplotypes.
     pub called: Vec<usize>,
-    /// `XA` by read name and flags.
-    pub supported: Vec<((String, u16), String)>,
+    /// The text by sample and evidence index of the matrix genotyping was given, empty for a read
+    /// that supports nothing. Not by name and flags: two supplementary lines may share both.
+    supported: Vec<Vec<String>>,
 }
 
 impl BamoutTags {
-    /// `annotateReadLikelihoodsWithSupportedAlleles(vc, likelihoods)`: each read informative for
-    /// one of the call's alleles gains `contig:start=index`, after a comma when it has one.
-    pub fn add_supported_alleles(
+    /// `annotateReadLikelihoodsWithSupportedAlleles(vc, likelihoods, reads)`: each read of a piece
+    /// of evidence informative for one of the call's alleles gains `contig:start=index`, after a
+    /// comma when it has one. `genotyped` is the matrix `likelihoods` was marginalized from.
+    pub fn add_supported_alleles<E: Clone + PartialEq>(
         &mut self,
         call: &VariantContext,
-        likelihoods: &AlleleLikelihoods<BamRecord>,
+        likelihoods: &AlleleLikelihoods<E>,
+        reads: impl Fn(&E) -> &[BamRecord],
+        genotyped: &AlleleLikelihoods<BamRecord, Haplotype>,
     ) -> Result<(), gatk_engine::allele_likelihoods::LikelihoodsError> {
         let new_to_old: Vec<(Allele, Vec<Allele>)> =
             gatk_annotation::depth_per_allele::marginalisation_order(&call.alleles)
@@ -684,6 +837,14 @@ impl BamoutTags {
         let marginal = likelihoods.marginalize(&new_to_old)?;
         for sample in 0..marginal.number_of_samples() {
             let evidence = marginal.sample_evidence(sample).unwrap_or(&[]);
+            let all = genotyped.sample_evidence(sample).unwrap_or(&[]);
+            self.supported
+                .resize_with(self.supported.len().max(sample + 1), Vec::new);
+            let texts = &mut self.supported[sample];
+            texts.resize(all.len(), String::new());
+            // The reference tags the read object; the matrices here hold copies, so a read is found
+            // by its whole record, each of two equal records taken once.
+            let mut taken = vec![false; all.len()];
             for best in marginal.best_alleles_breaking_ties_for_sample(sample, None) {
                 if !best.is_informative() {
                     continue;
@@ -694,64 +855,23 @@ impl BamoutTags {
                     .iter()
                     .position(|a| *a == allele)
                     .map_or(-1, |i| i as i64);
-                let read = &evidence[best.evidence_index];
-                let text = format!("{}:{}={index}", call.contig, call.start);
-                self.append((read.read_name.clone(), read.flags), &text);
-            }
-        }
-        Ok(())
-    }
-
-    /// The same over fragments, `annotateReadLikelihoodsWithSupportedAlleles(vc, likelihoods,
-    /// Fragment::getReads)`: every read of an informative fragment gains the tag.
-    pub fn add_supported_alleles_fragments(
-        &mut self,
-        call: &VariantContext,
-        likelihoods: &AlleleLikelihoods<gatk_engine::fragment::Fragment>,
-    ) -> Result<(), gatk_engine::allele_likelihoods::LikelihoodsError> {
-        let new_to_old: Vec<(Allele, Vec<Allele>)> =
-            gatk_annotation::depth_per_allele::marginalisation_order(&call.alleles)
-                .into_iter()
-                .map(|a| (a.clone(), vec![a]))
-                .collect();
-        let marginal = likelihoods.marginalize(&new_to_old)?;
-        for sample in 0..marginal.number_of_samples() {
-            let evidence = marginal.sample_evidence(sample).unwrap_or(&[]);
-            for best in marginal.best_alleles_breaking_ties_for_sample(sample, None) {
-                if !best.is_informative() {
-                    continue;
-                }
-                let Some(allele) = best.allele else { continue };
-                let index = call
-                    .alleles
-                    .iter()
-                    .position(|a| *a == allele)
-                    .map_or(-1, |i| i as i64);
-                let text = format!("{}:{}={index}", call.contig, call.start);
-                for read in &evidence[best.evidence_index].reads {
-                    self.append((read.read_name.clone(), read.flags), &text);
+                for read in reads(&evidence[best.evidence_index]) {
+                    let Some(i) = (0..all.len()).find(|&i| !taken[i] && all[i] == *read) else {
+                        continue;
+                    };
+                    taken[i] = true;
+                    let separator = if texts[i].is_empty() { "" } else { ", " };
+                    texts[i] += &format!("{separator}{}:{}={index}", call.contig, call.start);
                 }
             }
         }
         Ok(())
     }
 
-    fn append(&mut self, key: (String, u16), text: &str) {
-        match self.supported.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, value)) => {
-                value.push_str(", ");
-                value.push_str(text);
-            }
-            None => self.supported.push((key, text.to_string())),
-        }
-    }
-
-    /// The `XA` a read collected.
-    pub fn supported_for(&self, read: &BamRecord) -> Option<&str> {
-        self.supported
-            .iter()
-            .find(|((name, flags), _)| *name == read.read_name && *flags == read.flags)
-            .map(|(_, value)| value.as_str())
+    /// The text a read's `XA` gains, by sample and evidence index.
+    pub fn supported_for(&self, sample: usize, evidence: usize) -> Option<&str> {
+        let text = self.supported.get(sample)?.get(evidence)?;
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -1054,12 +1174,42 @@ fn set_attribute(vc: &mut VariantContext, key: &str, value: Value) {
 
 /// `GenotypeIndexCalculator.computeMaxAcceptableAlleleCount(ploidy, maxGenotypeCount)`: the most
 /// alleles whose genotype count stays within the limit.
-fn max_acceptable_allele_count(ploidy: usize, max_genotype_count: usize) -> usize {
+fn max_acceptable_allele_count(ploidy: usize, max_genotype_count: i32) -> usize {
+    let max_genotype_count = max_genotype_count.max(0) as usize;
     let mut alleles = 1;
     while genotype_count(ploidy, alleles + 1).is_ok_and(|count| count <= max_genotype_count) {
         alleles += 1;
     }
     alleles
+}
+
+/// `whichAllelesToKeepBasedonHapScores`: the reference, then the alleles whose haplotypes have the
+/// best score, the best second score, the lowest bases; those kept stay in the mapper's order.
+fn keep_best_scored(
+    mapper: &mut Vec<(Allele, Vec<usize>)>,
+    haplotypes: &[Haplotype],
+    count: usize,
+) {
+    let mut ranked: Vec<(bool, f64, f64, String, usize)> = mapper
+        .iter()
+        .enumerate()
+        .map(|(at, (allele, members))| {
+            let mut scores: Vec<f64> = members.iter().map(|&h| haplotypes[h].score()).collect();
+            scores.sort_by(|a, b| b.total_cmp(a));
+            let score = |n: usize| scores.get(n).copied().unwrap_or(f64::NEG_INFINITY);
+            let bases = allele.base_string();
+            (allele.is_reference(), score(0), score(1), bases, at)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        (b.0.cmp(&a.0))
+            .then(b.1.total_cmp(&a.1))
+            .then(b.2.total_cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let mut kept: Vec<usize> = ranked[..count].iter().map(|ranked| ranked.4).collect();
+    kept.sort_unstable();
+    *mapper = kept.iter().map(|&at| mapper[at].clone()).collect();
 }
 
 /// The `--debug-genotyper-output` block for one event: the merged context, which haplotypes
@@ -1152,5 +1302,40 @@ fn print_event(
                 println(&line);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_and_the_best_scored_alleles_are_kept_in_order() {
+        let haplotypes: Vec<Haplotype> = [f64::NAN, -9.0, -2.0, -2.0, -7.0, -2.0]
+            .into_iter()
+            .map(|score| {
+                let mut haplotype = Haplotype::new(b"ACGT", false).unwrap();
+                haplotype.set_score(score);
+                haplotype
+            })
+            .collect();
+        let allele = |bases: &str, reference| Allele::from_str(bases, reference).unwrap();
+        // C is tied with G on its best haplotype and wins on its second; T is the worst.
+        let mapper = vec![
+            (allele("A", true), vec![0]),
+            (allele("T", false), vec![1]),
+            (allele("G", false), vec![2]),
+            (allele("C", false), vec![4, 3]),
+            (allele("AA", false), vec![5]),
+        ];
+        let kept = |count| {
+            let mut mapper = mapper.clone();
+            keep_best_scored(&mut mapper, &haplotypes, count);
+            let bases = mapper.iter().map(|(allele, _)| allele.base_string());
+            bases.collect::<Vec<_>>().join(",")
+        };
+        assert_eq!(kept(2), "A,C");
+        assert_eq!(kept(3), "A,C,AA");
+        assert_eq!(kept(4), "A,G,C,AA");
     }
 }

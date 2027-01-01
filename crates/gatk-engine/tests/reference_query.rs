@@ -41,6 +41,15 @@ fn field<'a>(text: &'a str, kind: &str) -> &'a str {
         .unwrap_or_else(|| panic!("the golden carries no {kind} row"))
 }
 
+/// The bases, or `E` where the query throws.
+fn answer(source: &mut ReferenceFileSource, contig: &str, start: i32, stop: i32) -> String {
+    let query = std::panic::AssertUnwindSafe(|| source.query(contig, start, stop));
+    std::panic::catch_unwind(query).map_or_else(
+        |_| "E".to_string(),
+        |bases| String::from_utf8(bases).unwrap(),
+    )
+}
+
 #[test]
 fn every_query_returns_the_bases_the_reference_returns() {
     let text = golden();
@@ -66,9 +75,7 @@ fn every_query_returns_the_bases_the_reference_returns() {
             parts[2].parse().unwrap(),
             parts[3].parse().unwrap(),
         );
-        let ours = source
-            .query(contig, start, stop)
-            .map_or_else(|_| "E".to_string(), |b| String::from_utf8(b).unwrap());
+        let ours = answer(&mut source, contig, start, stop);
         assert_eq!(ours, parts[4], "{contig}:{start}-{stop}");
         compared += 1;
         queries.push((contig.to_string(), start, stop, parts[4].to_string()));
@@ -78,9 +85,7 @@ fn every_query_returns_the_bases_the_reference_returns() {
     // window, from a fresh read and on either side of one.
     let mut windowed = ReferenceFileSource::open(&fasta).expect("the fixture opens");
     for (contig, start, stop, expected) in queries.iter().chain(queries.iter().rev()) {
-        let ours = windowed
-            .query_windowed(contig, *start, *stop)
-            .map_or_else(|_| "E".to_string(), |b| String::from_utf8(b).unwrap());
+        let ours = answer(&mut windowed, contig, *start, *stop);
         assert_eq!(&ours, expected, "windowed {contig}:{start}-{stop}");
     }
 

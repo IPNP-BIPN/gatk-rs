@@ -75,13 +75,12 @@
 //! - `match` is a `switch` the compiler checks covers every case.
 
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
-use gatk_engine::context::ReferenceContext;
 use gatk_engine::fisher_exact;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::{Value, VariantContext};
 
-use crate::info_annotation::{AnnotationValue, InfoFieldAnnotation};
+use crate::info_annotation::AnnotationValue;
 
 /// `GATKVCFConstants.FISHER_STRAND_KEY`.
 pub const FISHER_STRAND_KEY: &str = "FS";
@@ -172,16 +171,45 @@ fn passes_minimum_threshold(data: &[i32; 4], min_count: i32) -> bool {
     data[0] + data[1] + data[2] + data[3] > min_count
 }
 
+/// What `getStrandCounts` throws at an `SB` that is not four counts. Nothing catches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// An attribute of another type is the one GATK words itself, `GATKException` with "Unexpected SB type".
+/// The others come from the JDK while the text or the list is taken apart: `Integer.parseInt` for a
+/// count that is no number, `StringTokenizer.nextToken` for a String of fewer than four counts (an
+/// exception without a message), and the array for a list of more than four.
+pub struct StrandBiasError {
+    class: &'static str,
+    message: String,
+}
+
+impl StrandBiasError {
+    pub fn class(&self) -> &'static str {
+        self.class
+    }
+
+    /// Empty for an exception that has none.
+    pub fn message(&self) -> String {
+        self.message.clone()
+    }
+}
+
 /// `StrandBiasTest.getTableFromSamples`, which reads the per-sample `SB` fields.
 ///
-/// `None` is the reference's null: no genotype carried `SB`. The reference sets `foundData`
-/// before parsing; here `found` is set only once `strand_counts` succeeds, so a genotype whose
-/// `SB` this port cannot parse is skipped where the reference would have thrown or counted it.
-pub fn table_from_samples(vc: &VariantContext, min_count: i32) -> Option<[[i32; 2]; 2]> {
+/// `None` is the reference's null: no genotype carried `SB`.
+/// The samples are added up only where the counts pass `minCount`, but a sample whose counts do not
+/// still makes the table one that was found: it is then a table of zeros and not a `null`, and the
+/// annotation is written.
+///
+/// An `Err` is an exception of the Java's own loop, met in the order of the samples, so the first
+/// sample whose field cannot be read decides what is reported.
+fn table_from_samples(
+    vc: &VariantContext,
+    min_count: i32,
+) -> Result<Option<[[i32; 2]; 2]>, StrandBiasError> {
     let mut totals = [0i32; 4];
     let mut found = false;
     for genotype in &vc.genotypes {
-        let Some(counts) = strand_counts(genotype) else {
+        let Some(counts) = strand_counts(genotype)? else {
             continue;
         };
         found = true;
@@ -191,52 +219,71 @@ pub fn table_from_samples(vc: &VariantContext, min_count: i32) -> Option<[[i32; 
             }
         }
     }
-    if !found {
-        return None;
-    }
-    // `decodeSBBS`: the flat array becomes the 2x2 table in order.
-    Some([[totals[0], totals[1]], [totals[2], totals[3]]])
+    // `decodeSBBS`.
+    Ok(found.then(|| decode_sbbs(totals)))
 }
 
-/// `getStrandCounts`: the `SB` field, which the reference accepts as a String, a list of Integers
-/// or a list of Strings, and refuses as anything else.
+/// `getStrandCounts`: the `SB` field, which the reference accepts as a String or as a list of
+/// Integers (a BCF's), and refuses as anything else.
+/// ```java
+/// if ( g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY).getClass().equals(String.class)) {
+///     final String sbbsString = (String)g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY);
+///     data = encodeSBBS(sbbsString);
+/// } else if (g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY).getClass().equals(ArrayList.class)) {
+///    if (((ArrayList<Object>)g.getAnyAttribute(GATKVCFConstants.STRAND_BIAS_BY_SAMPLE_KEY)).get(0) instanceof Integer) {
+/// ```
 ///
-/// Every shape is flattened to tokens and the first four parsed. On shapes no writer here
-/// produces this answers `None` where the reference does otherwise: a list of fewer than four
-/// Integers is zero-padded by `encodeSBBS(List)`, and a bare Integer is a `GATKException`
-/// ("Unexpected SB type").
-fn strand_counts(genotype: &htsjdk_vcf::variant::Genotype) -> Option<[i32; 4]> {
-    // `g.getAnyAttribute(SB)`; the trailing `?` returns `None` when the genotype has none.
-    let value = genotype
-        .extended
-        .iter()
-        .find(|(key, _)| key == STRAND_BIAS_BY_SAMPLE_KEY)
-        .map(|(_, value)| value)?;
-    // A field read back from a file can also arrive as a list holding the one comma-separated
-    // string the codec kept, which is the reference's String under another shape: every piece is
-    // split on the comma, so the three shapes give the same four tokens.
-    let parts: Vec<String> = match value {
-        Value::Str(text) => text.split(',').map(|part| part.to_string()).collect(),
-        Value::Int(number) => vec![number.to_string()],
-        Value::List(values) => values
-            .iter()
-            .flat_map(|value| {
-                render_value(value)
-                    .split(',')
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
-        other => vec![render_value(other)],
+/// A String goes through a `StringTokenizer`, which has no empty token: `1,,2,3,4` is four counts. What
+/// follows the fourth is not looked at.
+fn strand_counts(
+    genotype: &htsjdk_vcf::variant::Genotype,
+) -> Result<Option<[i32; 4]>, StrandBiasError> {
+    // `g.getAnyAttribute(SB)`.
+    let field = (genotype.extended.iter()).find(|(key, _)| key == STRAND_BIAS_BY_SAMPLE_KEY);
+    let Some((_, value)) = field else {
+        return Ok(None);
     };
+    let thrown = |class, message: String| StrandBiasError { class, message };
     let mut counts = [0i32; 4];
-    for (index, slot) in counts.iter_mut().enumerate() {
-        // `Integer.parseInt(tokenizer.nextToken())`: for the String shape, fewer than four
-        // tokens is a NoSuchElementException, which nothing here can produce from a written
-        // record. `*slot = ..` writes through the mutable reference `iter_mut` handed out.
-        *slot = parts.get(index)?.trim().parse().ok()?;
+    match value {
+        // `encodeSBBS(List)`: a short list leaves zeros after it.
+        Value::List(values) if values.iter().all(|value| matches!(value, Value::Int(_))) => {
+            for (index, value) in values.iter().enumerate() {
+                let slot = counts.get_mut(index).ok_or_else(|| {
+                    thrown(
+                        "java.lang.ArrayIndexOutOfBoundsException",
+                        format!("Index {index} out of bounds for length 4"),
+                    )
+                })?;
+                if let Value::Int(count) = value {
+                    *slot = *count as i32;
+                }
+            }
+        }
+        // A list that holds the one string the codec kept is the reference's String.
+        Value::Str(_) | Value::List(_) => {
+            let text = render_value(value);
+            // `encodeSBBS(String)`, whose `StringTokenizer` passes over an empty token.
+            let mut tokens = text.split(',').filter(|token| !token.is_empty());
+            for slot in &mut counts {
+                let token = (tokens.next())
+                    .ok_or_else(|| thrown("java.util.NoSuchElementException", String::new()))?;
+                *slot = token.parse().map_err(|_| {
+                    thrown(
+                        "java.lang.NumberFormatException",
+                        format!("For input string: \"{token}\""),
+                    )
+                })?;
+            }
+        }
+        _ => {
+            return Err(thrown(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!("Unexpected {STRAND_BIAS_BY_SAMPLE_KEY} type"),
+            ))
+        }
     }
-    Some(counts)
+    Ok(Some(counts))
 }
 
 /// A parsed field value back as text, so that every shape can be split on the comma; the
@@ -343,32 +390,20 @@ fn annotate_table<F>(
     min_count: i32,
     key: &str,
     value_of: F,
-) -> Vec<(String, AnnotationValue)>
+) -> Result<Vec<(String, AnnotationValue)>, StrandBiasError>
 where
     F: Fn([[i32; 2]; 2]) -> String,
 {
     if !vc.is_variant() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // The genotype field wins: if any genotype carries SB, the matrix is never consulted.
-    if vc.genotypes.iter().any(|g| {
-        g.extended
-            .iter()
-            .any(|(k, _)| k == STRAND_BIAS_BY_SAMPLE_KEY)
-    }) {
-        return match table_from_samples(vc, min_count) {
-            Some(table) => vec![(key.to_string(), AnnotationValue::Str(value_of(table)))],
-            // `null` from the template method, which the caller turns into an absent key. Some
-            // genotype carries `SB` here, so the reference never returns null at this point;
-            // this port does when no `SB` could be parsed (see `table_from_samples`).
-            None => Vec::new(),
-        };
-    }
-    let Some(likelihoods) = likelihoods else {
-        return Vec::new();
-    };
-    let table = contingency_table(likelihoods, vc, min_count);
-    vec![(key.to_string(), AnnotationValue::Str(value_of(table)))]
+    let table = table_from_samples(vc, min_count)?
+        .or_else(|| Some(contingency_table(likelihoods?, vc, min_count)));
+    Ok(table
+        .map(|table| (key.to_string(), AnnotationValue::Str(value_of(table))))
+        .into_iter()
+        .collect())
 }
 
 /// `FisherStrand.makeValueObjectForAnnotation(pValueForContingencyTable(table))`: `FS` as written.
@@ -382,57 +417,43 @@ pub fn strand_odds_ratio_value(table: [[i32; 2]; 2]) -> String {
     format_three_decimals(calculate_sor(table))
 }
 
-/// `StrandBiasTest.decodeSBBS`: four counts as the two-by-two table, forward then reverse.
-///
-/// The reference returns null for an array whose length is not four (`StrandBiasTest.java:281`);
-/// this reads a missing count as zero and ignores any past the fourth. `.get(index)` is a bounds
-/// checked read that gives `None` past the end, and `.copied()` turns the borrowed count into a
-/// value.
-pub fn decode_sbbs(counts: &[i32]) -> [[i32; 2]; 2] {
-    let at = |index: usize| counts.get(index).copied().unwrap_or(0);
-    [[at(0), at(1)], [at(2), at(3)]]
+/// `StrandBiasTest.decodeSBBS`: four counts as the two-by-two table, forward then reverse. The
+/// reference returns null for an array of another length (`StrandBiasTest.java:281`).
+pub fn decode_sbbs(counts: [i32; 4]) -> [[i32; 2]; 2] {
+    [[counts[0], counts[1]], [counts[2], counts[3]]]
 }
 
 /// `FisherStrand`: `FS`, the phred-scaled two-sided Fisher p-value.
 pub struct FisherStrand;
 
-impl InfoFieldAnnotation for FisherStrand {
-    fn key_names(&self) -> Vec<&'static str> {
-        vec![FISHER_STRAND_KEY]
-    }
-
-    fn annotate(
+impl FisherStrand {
+    pub fn annotate(
         &self,
-        _reference: Option<&ReferenceContext>,
         vc: &VariantContext,
         likelihoods: Option<&AlleleLikelihoods<BamRecord>>,
-    ) -> Vec<(String, AnnotationValue)> {
+    ) -> Result<Vec<(String, AnnotationValue)>, StrandBiasError> {
         // `MIN_COUNT = ARRAY_DIM`, which is 2.
-        annotate_table(vc, likelihoods, 2, FISHER_STRAND_KEY, |table| {
-            let p_value = p_value_for_contingency_table(table);
-            format_three_decimals(phred_scale_error_rate(p_value.max(MIN_PVALUE)))
-        })
+        annotate_table(vc, likelihoods, 2, FISHER_STRAND_KEY, fisher_strand_value)
     }
 }
 
 /// `StrandOddsRatio`: `SOR`.
 pub struct StrandOddsRatio;
 
-impl InfoFieldAnnotation for StrandOddsRatio {
-    fn key_names(&self) -> Vec<&'static str> {
-        vec![STRAND_ODDS_RATIO_KEY]
-    }
-
-    fn annotate(
+impl StrandOddsRatio {
+    pub fn annotate(
         &self,
-        _reference: Option<&ReferenceContext>,
         vc: &VariantContext,
         likelihoods: Option<&AlleleLikelihoods<BamRecord>>,
-    ) -> Vec<(String, AnnotationValue)> {
+    ) -> Result<Vec<(String, AnnotationValue)>, StrandBiasError> {
         // `MIN_COUNT = 0`, so a sample with a single read still contributes.
-        annotate_table(vc, likelihoods, 0, STRAND_ODDS_RATIO_KEY, |table| {
-            format_three_decimals(calculate_sor(table))
-        })
+        annotate_table(
+            vc,
+            likelihoods,
+            0,
+            STRAND_ODDS_RATIO_KEY,
+            strand_odds_ratio_value,
+        )
     }
 }
 

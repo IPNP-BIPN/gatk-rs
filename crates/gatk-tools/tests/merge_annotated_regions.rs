@@ -17,7 +17,9 @@
 //!  * **and a file of no rows throws**, the annotations being read off the first record.
 
 use gatk_corpus as corpus;
-use gatk_tools::annotated_interval::{merge_regions, read, CollectionError, DEFAULT_SEPARATOR};
+use gatk_tools::annotated_interval::{
+    merge_regions, read, CollectionError, CONTIG_COLUMNS, DEFAULT_SEPARATOR, END_COLUMNS,
+};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -133,7 +135,10 @@ fn the_two_refusals_carry_the_references_messages() {
     let text = golden();
     for (label, expected) in [
         ("no-rows", CollectionError::NoRecords),
-        ("no-locatable-columns", CollectionError::NoLocatableColumns),
+        (
+            "no-locatable-columns",
+            CollectionError::NoLocatableColumns(&CONTIG_COLUMNS),
+        ),
     ] {
         let error = read(input(label)).expect_err("a file the collection refuses");
         assert_eq!(error, expected);
@@ -152,4 +157,93 @@ fn the_two_refusals_carry_the_references_messages() {
         );
         assert_eq!(line, refusal(&text, label), "{label}");
     }
+}
+
+/// What `XsvLocatableTableCodec` and `XsvTableFeature` refuse, and what they read otherwise than a
+/// table of columns would. By their source: no run of the golden has such a file.
+#[test]
+fn a_row_the_codec_refuses_is_refused() {
+    let refused = |text: &str| {
+        let error = read(text).expect_err("a file the codec refuses");
+        format!("{}: {}", error.java_class(), error.message())
+    };
+    let malformed = |value: &str| {
+        format!(
+            "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile: Unknown file is \
+             malformed: Could not convert value (For input string: \"{value}\") from input file \
+             into a number for Data Source: "
+        )
+    };
+    let columns = "CONTIG\tSTART\tEND\tname\n";
+    for (row, value) in [
+        ("chr1\t1x\t2x\tone\n", "1x"),
+        ("chr1\t1\t3000000000\tone\n", "3000000000"),
+        ("chr1\t1\n", ""),
+        ("\n", ""),
+    ] {
+        let text = format!("{columns}chr1\t1\t2\tone\n{row}");
+        assert_eq!(refused(&text), malformed(value), "{row:?}");
+    }
+    for (row, interval) in [
+        ("chr1\t0\t5\tone\n", "Contig:chr1 start:0 end:5"),
+        ("chr1\t5\t4\tone\n", "Contig:chr1 start:5 end:4"),
+    ] {
+        assert_eq!(
+            refused(&format!("{columns}{row}")),
+            format!("java.lang.IllegalArgumentException: Invalid interval. {interval}")
+        );
+    }
+    assert_eq!(
+        refused(&format!("#one\n{columns}\t\t\n")),
+        "org.broadinstitute.hellbender.exceptions.UserException$BadInput: Bad input: XSV file has \
+         a line with no delimiter at line number: 5"
+    );
+    let header = |what: &str| {
+        format!(
+            "htsjdk.tribble.TribbleException$MalformedFeatureFile: Unable to parse header with \
+             error: {what}"
+        )
+    };
+    let no_header = "Bad input: Given file is malformed - does not contain a header!";
+    assert_eq!(refused("#one\n"), header(no_header));
+    assert_eq!(
+        refused("CONTIG\tSTART\tEND\tname\tSTART\n"),
+        header("Duplicate key START (attempted merging values 1 and 4)")
+    );
+    let no_column = "Bad input: Input did not contain any headers from the list: ";
+    assert_eq!(
+        refused("CONTIG\tSTART\nchr1\t1\n"),
+        header(&format!("{no_column}{}", END_COLUMNS.join(",")))
+    );
+    // A SAM header's lines are no comments where the file does not start with `@HD`.
+    assert_eq!(
+        refused(&format!("@SQ\tSN:chr1\tLN:9\n{columns}")),
+        header(&format!("{no_column}{}", CONTIG_COLUMNS.join(",")))
+    );
+
+    // The column line again, before the first record; two contig columns, the list's first one
+    // taken; a short row, a long one and a comment past the header.
+    let read = read(
+        "#one\nchr\tCONTIG\tSTART\tEND\tname\nchr\tCONTIG\tSTART\tEND\tname\n\
+         a\tb\t1\t2\n#two\na\tb\t3\t4\tn\tmore\n",
+    )
+    .expect("a file the codec reads");
+    assert_eq!(read.comments, ["one"]);
+    assert_eq!(read.annotations, ["chr", "name"]);
+    let rows: Vec<_> = read
+        .records
+        .iter()
+        .map(|record| {
+            let values: Vec<&str> = record
+                .annotations
+                .values()
+                .map(|value| &value[..])
+                .collect();
+            (&record.contig[..], record.start, record.end, values)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("b", 1, 2, vec!["a", ""]), ("b", 3, 4, vec!["a", "n"])]
+    );
 }

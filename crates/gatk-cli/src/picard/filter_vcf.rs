@@ -1,16 +1,19 @@
 //! `FilterVcf.doWork`.
 
 use gatk_barclay::Parser;
+use gatk_engine::feature_reader::{read_vcf, ReadError, ReadFailure};
 use gatk_tools::filter_vcf::{
     filter_stream, filter_to, in_insertion_order, FilterError, ScriptFilter, Thresholds,
 };
 use gatk_tools::javascript_variant_filter::{JavascriptVariantFilter, SCRIPT_ERROR};
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::output_file::{variant_format, VariantFormat};
 use htsjdk_vcf::bcf2::writer::Origin;
-use htsjdk_vcf::reader::{read_vcf, ReadError, ReadFailure};
 
-use super::vcf_format_converter::output_type;
-use super::{assert_readable, assert_writable, thrown, vcf_text, write_vcf};
+use super::{
+    assert_readable, assert_writable, header_as_read, line_writer, read_refusal, thrown, vcf_lines,
+    vcf_text, write_vcf,
+};
 use crate::runners::{argument, flag, scalar, StreamedVcf};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -18,6 +21,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let output = argument(parser, "OUTPUT").unwrap_or_default();
     assert_readable(&input)?;
     assert_writable(&output)?;
+    header_as_read(&input, &[&output])?;
     let defaults = Thresholds::default();
     let number = |name: &str, default: f64| {
         scalar(parser, name)
@@ -51,6 +55,13 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
             );
         }
     }
+    if !javascript
+        && (output.ends_with(".vcf") || output.ends_with(".vcf.gz"))
+        && !crate::bcf::is_bcf(&input)
+        && streamed_or_none(parser, &input, &output, &thresholds, vcf_or_bcf).is_some()
+    {
+        return Ok(0);
+    }
     let text = vcf_text(&input)?;
     // The script filter is built once `new VCFFileReader` has read the header, before the first
     // record is read and before the dictionary check: only a header failure comes first.
@@ -67,15 +78,19 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         Some(file) if !header_fails() => Some(script_filter(&file)?),
         _ => None,
     };
-    let filtered = filter_to(&text, &thresholds, vcf_or_bcf, script.as_mut())
-        .map_err(|error| thrown(error.java_class(), error.message()))?;
-    output_type(&output)?;
+    let filtered = filter_to(&text, &thresholds, vcf_or_bcf, script.as_mut()).map_err(|error| {
+        read_refusal(
+            std::slice::from_ref(&input),
+            thrown(error.java_class(), error.message()),
+        )
+    })?;
     // Picard 3.5.0 sets or unsets `INDEX_ON_THE_FLY` from `CREATE_INDEX` (b976447cf); 3.4.0 kept
     // the builder's default and indexed whatever it said.
-    if crate::bcf::is_bcf(&input) && crate::bcf::is_bcf(&output) {
+    let to_bcf = variant_format(&output) == Some(VariantFormat::Bcf);
+    if crate::bcf::is_bcf(&input) && to_bcf {
         write_bcf(&input, &output, &filtered, flag(parser, "CREATE_INDEX"))?;
     } else {
-        if crate::bcf::is_bcf(&output) {
+        if to_bcf {
             // The VCF codec's records, under the filters in the order the iterator adds them.
             if let Ok(file) = read_vcf(&filtered) {
                 for mut record in file.records {
@@ -207,13 +222,51 @@ fn streamed(
     } else if let Some(error) = write_error {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     } else if let Err(error) = result {
-        thrown(error.java_class(), error.message())
+        let refusal = thrown(error.java_class(), error.message());
+        read_refusal(&[input.to_string()], refusal)
     } else {
         sink.finish()?;
         return Ok(0);
     };
-    sink.abandon();
     Err(failure)
+}
+
+/// [`streamed`] for a gzipped input or output: `None` on any refusal, having written nothing, so the
+/// whole-file path refuses in its own words.
+fn streamed_or_none(
+    parser: &Parser,
+    input: &str,
+    output: &str,
+    thresholds: &Thresholds,
+    vcf_or_bcf: bool,
+) -> Option<()> {
+    let mut lines = vcf_lines(input)?;
+    let mut unread = false;
+    let mut writer = None;
+    let stop = || FilterError::Vcf(String::new(), String::new());
+    let lines = std::iter::from_fn(|| {
+        let mut line = String::new();
+        let more = lines.next_line(&mut line);
+        unread |= more.is_err();
+        more.unwrap_or(false).then_some(line)
+    });
+    let index = flag(parser, "CREATE_INDEX");
+    filter_stream(lines, thresholds, vcf_or_bcf, |text| match &mut writer {
+        None => {
+            // The header comes first, and alone unless the file has no column line.
+            if !text.lines().all(|line| line.starts_with('#')) {
+                return Err(stop());
+            }
+            writer = Some(line_writer(parser, output, text, index, None).ok_or_else(stop)?);
+            Ok(())
+        }
+        Some(writer) => writer.write_line(text).map_err(|_| stop()),
+    })
+    .ok()?;
+    if unread {
+        return None;
+    }
+    writer?.finish(parser).ok()
 }
 
 /// The lines of a file that is not gzipped, as `vcf_text(path).lines()` gives them: decoded
@@ -225,7 +278,7 @@ struct PlainLines {
 }
 
 impl PlainLines {
-    /// `None` for a gzipped file, which [`vcf_text`] inflates whole.
+    /// `None` for a gzipped file, which is [`streamed_or_none`]'s.
     fn open(path: &str) -> Result<Option<Self>, Thrown> {
         use std::io::BufRead;
         let failed =

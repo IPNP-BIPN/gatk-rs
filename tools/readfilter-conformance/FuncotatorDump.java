@@ -135,8 +135,8 @@ public class FuncotatorDump {
     }
 
     static Path index(final Path path) throws Exception {
-        htsjdk.tribble.index.IndexFactory.createLinearIndex(path.toFile(),
-                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeatureFile(path.toFile());
+        htsjdk.tribble.index.IndexFactory.createLinearIndex(path,
+                new htsjdk.variant.vcf.VCFCodec()).writeBasedOnFeaturePath(path);
         return path;
     }
 

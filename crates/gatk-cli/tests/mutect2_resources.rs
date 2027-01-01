@@ -30,8 +30,8 @@ fn section(text: &str, kind: &str, name: &str) -> String {
     )
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-mutect2-resources");
+fn scratch(case: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-mutect2-resources-{case}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -75,10 +75,55 @@ fn write_bam(dir: &std::path::Path, sam: &str, name: &str) -> String {
         .to_string()
 }
 
+/// The index the dump gave the file, without which GATK refuses to query it.
+fn index(path: &str) {
+    let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", path].map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+}
+
+/// A run in its own process: the callers draw from one generator per process, and the golden test
+/// beside this one counts its draws.
+fn apart(args: &[&str]) -> (i32, String) {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(args)
+        .output()
+        .expect("the binary");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    (run.status.code().expect("an exit code"), stderr)
+}
+
+/// The loci before 100 read the resource as far as 1001 and one record past that, so the one after
+/// is not refused; nor is it from 820 to 1000, where no locus varies and none asks.
+#[test]
+fn a_record_past_every_query_is_not_refused() {
+    let text = golden();
+    let dir = scratch("past");
+    let reference = write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]);
+    let bam = write_bam(&dir, &section(&text, "sam", "input"), "input");
+    let path = dir.join("germline.vcf").to_string_lossy().to_string();
+    let good = section(&text, "vcf", "germline").replace("TT\tAT\t.\t", "TT\tAT\t51\t");
+    std::fs::write(&path, &good).expect("a resource");
+    index(&path);
+    std::fs::write(&path, good.replace("\t51\t", "\t5x\t")).expect("a resource");
+    let output = dir.join("out.vcf").to_string_lossy().to_string();
+    let run = |interval: &str| {
+        let args = ["Mutect2", "-I", &bam, "-R", &reference, "-O", &output];
+        apart(&[&args[..], &["--germline-resource", &path, "-L", interval]].concat())
+    };
+    for interval in ["chr1:1-100", "chr1:820-1000"] {
+        let (status, stderr) = run(interval);
+        assert_eq!(status, 0, "{interval}: {stderr}");
+    }
+    let (status, stderr) = run("chr1:1100-1250");
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing";
+    assert!(stderr.contains(refusal), "{stderr}");
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
-    let dir = scratch();
+    let dir = scratch("golden");
     let contigs = vec![("chr1", section(&text, "fasta", "chr1"))];
     let reference = write_reference(&dir, &contigs);
     let one = write_bam(&dir, &section(&text, "sam", "input"), "input");
@@ -86,7 +131,9 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let vcf = |name: &str| {
         let path = dir.join(format!("{name}.vcf"));
         std::fs::write(&path, section(&text, "vcf", name)).expect("a resource");
-        path.to_string_lossy().to_string()
+        let path = path.to_string_lossy().to_string();
+        index(&path);
+        path
     };
     let germline = vcf("germline");
     let pon = vcf("pon");
@@ -168,8 +215,7 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         let mut writer = gatk_engine::bgzf::writer(Vec::new(), 5);
         std::io::Write::write_all(&mut writer, &resource).expect("the resource");
         std::fs::write(&path, writer.finish().expect("the resource")).expect("the resource");
-        let outcome = gatk_cli::run(&["IndexFeatureFile", "-I", &path].map(str::to_string));
-        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        index(&path);
         path
     };
     let twice = [false, true].into_iter().flat_map(|near| {

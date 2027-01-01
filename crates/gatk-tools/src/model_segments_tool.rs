@@ -30,12 +30,15 @@
 use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
 
 use gatk_engine::kernel_segmenter::{find_changepoints_of, ChangepointSortOrder};
+use gatk_engine::tsv_table::{self, TableError};
 
+use crate::call_copy_ratio_segments::CopyRatioSegment;
 use crate::main_entry::{Failure, Thrown};
 use crate::model_segments_models::{
     illegal, ChainLengths, Het, ModeledSegment, MultidimensionalModeller, ParameterDeciles,
     SiteIndex, Span, SpanIndex,
 };
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Everything `ModelSegments` reads from its command line.
@@ -207,15 +210,14 @@ pub fn can_read_file(path: &str) -> Result<(), Thrown> {
 }
 
 /// A copy-number table read the way `AbstractRecordCollection` reads one: the SAM header, the
-/// column line, and the rows under it, each with the line it came from.
+/// column line, and the lines under it, decoded one after another.
 struct Table {
     source: String,
     header: SamHeader,
     columns: Vec<String>,
-    rows: Vec<(u64, Vec<String>)>,
-    /// `fetchNextRecord`'s refusal of a line of the wrong width, which only stops the read when
-    /// the decoder has taken every row ahead of it.
-    wrong_width: Option<Thrown>,
+    text: String,
+    /// How many lines the column line ends.
+    above: usize,
 }
 
 /// One row, as `DataLine` answers for it.
@@ -223,7 +225,7 @@ struct Row<'a> {
     source: &'a str,
     number: u64,
     columns: &'a [String],
-    values: &'a [String],
+    values: &'a [Cow<'a, str>],
 }
 
 impl Row<'_> {
@@ -231,11 +233,15 @@ impl Row<'_> {
         &self.values[column]
     }
 
+    /// `DataLine.getInt` and `getDouble`, which call what they refuse an int, the both of them.
     fn refuse(&self, column: usize) -> Thrown {
-        bad_input(format!(
-            "format error in '{}' at line {}: expected int value for column {} but found {}",
-            self.source, self.number, self.columns[column], self.values[column]
-        ))
+        let refusal = TableError::NotAnInteger {
+            source: self.source.to_string(),
+            line: self.number,
+            column: self.columns[column].clone(),
+            value: self.values[column].to_string(),
+        };
+        refusal.into()
     }
 
     /// `DataLine.getInt`: `Integer.parseInt`, which trims nothing.
@@ -243,7 +249,7 @@ impl Row<'_> {
         self.values[column].parse().map_err(|_| self.refuse(column))
     }
 
-    /// `DataLine.getDouble`, whose refusal calls the value an int too.
+    /// `DataLine.getDouble`.
     fn double(&self, column: usize) -> Result<f64, Thrown> {
         crate::variant_recalibrator_model::java_parse_double(&self.values[column])
             .ok_or_else(|| self.refuse(column))
@@ -264,21 +270,25 @@ fn simple_interval(contig: &str, start: i32, end: i32) -> Result<Span, Thrown> {
     })
 }
 
-/// `new RecordCollectionReader(path)`, `findAndProcessHeaderLine` and the reader's lines.
+/// `new RecordCollectionReader(path)` and `findAndProcessHeaderLine`.
 fn read_table(path: &str) -> Result<Table, Thrown> {
+    table_from_text(path, read_text(path)?)
+}
+
+/// The text of a file `IOUtils.canReadFile` lets through.
+pub fn read_text(path: &str) -> Result<String, Thrown> {
     can_read_file(path)?;
-    let text = std::fs::read_to_string(path).map_err(|_| {
+    crate::text_input::read_text(path).map_err(|_| {
         Thrown::user(format!(
             "Couldn't read file {}. Error was: The input file cannot be read.  Check the \
              permissions.",
             absolute_path(path)
         ))
-    })?;
-    table_from_text(path, &text)
+    })
 }
 
 /// [`read_table`] of `path`'s table already read, such as an HDF5 counts file handed back as its TSV.
-fn table_from_text(path: &str, text: &str) -> Result<Table, Thrown> {
+fn table_from_text(path: &str, text: String) -> Result<Table, Thrown> {
     let header = htsjdk_bam::reader::parse_header_text(
         &text
             .lines()
@@ -286,55 +296,22 @@ fn table_from_text(path: &str, text: &str) -> Result<Table, Thrown> {
             .map(|line| format!("{line}\n"))
             .collect::<String>(),
     );
-    let mut columns: Option<Vec<String>> = None;
-    let mut rows = Vec::new();
-    let mut wrong_width = None;
-    let mut last = 0;
-    for (index, line) in text.lines().enumerate() {
-        let number = index as u64 + 1;
-        last = number;
-        let values = gatk_engine::tsv_table::split_line(line);
-        if values[0].starts_with('@') {
-            continue;
-        }
-        let Some(names) = &columns else {
-            // `TableColumnCollection.checkNames`.
-            for (at, name) in values.iter().enumerate() {
-                if values[..at].contains(name) {
-                    return Err(bad_input(format!(
-                        "more than one column have the same name: {name}"
-                    )));
-                }
-            }
-            columns = Some(values);
-            continue;
+    let mut lines = text.lines().map(tsv_table::fields).enumerate();
+    let Some((index, columns)) = lines.find(|(_, values)| !values[0].starts_with('@')) else {
+        let refusal = TableError::NoHeader {
+            source: path.to_string(),
+            line: text.lines().count() as u64,
         };
-        // `isHeaderLine`: the column line again is not a row.
-        if values == *names {
-            continue;
-        }
-        if values.len() != names.len() {
-            wrong_width = Some(bad_input(format!(
-                "format error in '{path}' at line {number}: mismatch between number of values in \
-                 line ({}) and number of columns ({})",
-                values.len(),
-                names.len()
-            )));
-            break;
-        }
-        rows.push((number, values));
-    }
-    let Some(columns) = columns else {
-        return Err(bad_input(format!(
-            "format error in '{path}' at line {last}: premature end of table: header line not found"
-        )));
+        return Err(refusal.into());
     };
+    let columns: Vec<String> = columns.into_iter().map(Cow::into_owned).collect();
+    tsv_table::check_names(&columns)?;
     Ok(Table {
         source: path.to_string(),
         header,
         columns,
-        rows,
-        wrong_width,
+        text,
+        above: index + 1,
     })
 }
 
@@ -358,21 +335,33 @@ impl Table {
         Ok(names.map(|name| position(name).expect("checked above")))
     }
 
-    /// `reader.stream()`: each row through the decoder, as far as the first that fails.
+    /// `reader.stream()`: each line through the decoder, as far as the first that is refused.
     fn decode<T>(&self, decoder: impl Fn(&Row) -> Result<T, Thrown>) -> Result<Vec<T>, Thrown> {
-        let mut records = Vec::with_capacity(self.rows.len());
-        for (number, values) in &self.rows {
+        let mut records = Vec::new();
+        for (index, line) in self.text.lines().enumerate().skip(self.above) {
+            let values = tsv_table::fields(line);
+            // `isCommentLine`, then `isHeaderLine`: the column line again is not a row.
+            if values[0].starts_with('@') || values == self.columns {
+                continue;
+            }
+            let number = index as u64 + 1;
+            if values.len() != self.columns.len() {
+                let refusal = TableError::ColumnCount {
+                    source: self.source.clone(),
+                    line: number,
+                    values: values.len(),
+                    columns: self.columns.len(),
+                };
+                return Err(refusal.into());
+            }
             records.push(decoder(&Row {
                 source: &self.source,
-                number: *number,
+                number,
                 columns: &self.columns,
-                values,
+                values: &values,
             })?);
         }
-        match &self.wrong_width {
-            Some(refusal) => Err(refusal.clone()),
-            None => Ok(records),
-        }
+        Ok(records)
     }
 
     /// `MetadataUtils.fromHeader(header, SAMPLE_LOCATABLE)`.
@@ -408,9 +397,9 @@ impl Table {
 }
 
 /// `CopyNumberArgumentValidationUtils.validateIntervals`, given how a record prints itself.
-fn validate_intervals(
+pub fn validate_intervals(
     dictionary: &[SequenceRecord],
-    spans: &[Span],
+    spans: &[&Span],
     record: impl Fn(usize) -> String,
 ) -> Result<(), Thrown> {
     let index_of = |contig: &str| dictionary.iter().position(|s| s.name == contig);
@@ -424,7 +413,7 @@ fn validate_intervals(
         ));
     }
     let key = |span: &Span| (index_of(&span.contig), span.start, span.end);
-    if spans.windows(2).any(|pair| key(&pair[0]) >= key(&pair[1])) {
+    if spans.windows(2).any(|pair| key(pair[0]) >= key(pair[1])) {
         return Err(illegal(
             "Records were not strictly sorted in dictionary order.",
         ));
@@ -453,7 +442,7 @@ pub fn read_copy_ratios(path: &str) -> Result<CopyRatios, Thrown> {
         let ratio = row.double(value)?;
         Ok((simple_interval(row.get(contig), first, last)?, ratio))
     })?;
-    let spans: Vec<Span> = records.iter().map(|(span, _)| span.clone()).collect();
+    let spans: Vec<&Span> = records.iter().map(|(span, _)| span).collect();
     validate_intervals(&metadata.dictionary, &spans, |at| {
         format!(
             "CopyRatio{{interval={}, log2CopyRatioValue={}}}",
@@ -518,7 +507,8 @@ pub fn read_allelic_counts(path: &str) -> Result<AllelicCounts, Thrown> {
             end: het.position,
         })
         .collect();
-    validate_intervals(&metadata.dictionary, &spans, |at| {
+    let sites: Vec<&Span> = spans.iter().collect();
+    validate_intervals(&metadata.dictionary, &sites, |at| {
         let (het, reference_nucleotide, alternate_nucleotide) = &records[at];
         format!(
             "AllelicCount{{interval={}, refReadCount={}, altReadCount={}, refNucleotide={}, \
@@ -586,13 +576,192 @@ pub fn read_modeled_segments(path: &str) -> Result<ModeledSegments, Thrown> {
             num_points_allele_fraction,
         })
     })?;
-    let spans: Vec<Span> = records.iter().map(|record| record.span.clone()).collect();
+    let spans: Vec<&Span> = records.iter().map(|record| &record.span).collect();
     // `ModeledSegment` has no `toString`: the reference prints `Object`'s, with an identity hash
     // no two of its runs share, so nothing here can match those digits.
     validate_intervals(&metadata.dictionary, &spans, |_| {
         "org.broadinstitute.hellbender.tools.copynumber.formats.records.ModeledSegment".to_string()
     })?;
     Ok(ModeledSegments { metadata, records })
+}
+
+/// `new CopyRatioSegmentCollection(file)`.
+pub fn read_copy_ratio_segments(path: &str) -> Result<(Metadata, Vec<CopyRatioSegment>), Thrown> {
+    let table = read_table(path)?;
+    let metadata = table.metadata()?;
+    let [contig, start, end, points, mean] = table.mandatory([
+        "CONTIG",
+        "START",
+        "END",
+        "NUM_POINTS_COPY_RATIO",
+        "MEAN_LOG2_COPY_RATIO",
+    ])?;
+    let records = table.decode(|row| {
+        let (first, last) = (row.int(start)?, row.int(end)?);
+        let (num_points, mean_log2_copy_ratio) = (row.int(points)?, row.double(mean)?);
+        let span = simple_interval(row.get(contig), first, last)?;
+        if num_points < 0 {
+            return Err(illegal("Number of copy-ratio points must be non-negative."));
+        }
+        Ok((span, num_points, mean_log2_copy_ratio))
+    })?;
+    let spans: Vec<&Span> = records.iter().map(|(span, _, _)| span).collect();
+    validate_intervals(&metadata.dictionary, &spans, |at| {
+        let (span, num_points, mean) = &records[at];
+        format!(
+            "CopyRatioSegment{{interval={}, numPoints={num_points}, meanLog2CopyRatio={}}}",
+            span.render(),
+            tsv_table::java_double_to_string(*mean)
+        )
+    })?;
+    let segments = records
+        .into_iter()
+        .map(
+            |(span, num_points, mean_log2_copy_ratio)| CopyRatioSegment {
+                contig: span.contig,
+                start: span.start,
+                end: span.end,
+                num_points,
+                mean_log2_copy_ratio,
+            },
+        )
+        .collect();
+    Ok((metadata, segments))
+}
+
+/// A counts file: each interval with its count.
+#[derive(Debug, Clone)]
+pub struct SimpleCounts {
+    pub metadata: Metadata,
+    pub records: Vec<(Span, i32)>,
+}
+
+impl SimpleCounts {
+    /// `getIntervals`.
+    pub fn spans(&self) -> Vec<Span> {
+        self.records.iter().map(|(span, _)| span.clone()).collect()
+    }
+
+    /// `getCounts`.
+    pub fn counts(&self) -> Vec<f64> {
+        self.records
+            .iter()
+            .map(|(_, count)| f64::from(*count))
+            .collect()
+    }
+}
+
+/// `SimpleCountCollection.read(file)`, TSV or HDF5, the second read as the TSV it would be written
+/// as.
+pub fn read_simple_counts(path: &str) -> Result<SimpleCounts, Thrown> {
+    can_read_file(path)?;
+    let table = table_from_text(path, crate::collect_read_counts::read_text(path)?)?;
+    let metadata = table.metadata()?;
+    let [contig, start, end, count] = table.mandatory(["CONTIG", "START", "END", "COUNT"])?;
+    let records = table.decode(|row| {
+        let (first, last, count) = (row.int(start)?, row.int(end)?, row.int(count)?);
+        let span = simple_interval(row.get(contig), first, last)?;
+        if count < 0 {
+            return Err(illegal(format!(
+                "Can't construct SimpleCount with negative count at {}.",
+                span.render()
+            )));
+        }
+        Ok((span, count))
+    })?;
+    let spans: Vec<&Span> = records.iter().map(|(span, _)| span).collect();
+    validate_intervals(&metadata.dictionary, &spans, |at| {
+        let (span, count) = &records[at];
+        format!("SimpleCount{{interval={}, count={count}}}", span.render())
+    })?;
+    Ok(SimpleCounts { metadata, records })
+}
+
+/// An annotated-intervals file: its intervals, and the values of each annotation it has, in the
+/// order of `CopyNumberAnnotations.ANNOTATIONS`.
+#[derive(Debug, Clone)]
+pub struct AnnotatedIntervals {
+    pub dictionary: Vec<SequenceRecord>,
+    pub spans: Vec<Span>,
+    pub annotations: Vec<(&'static str, Vec<f64>)>,
+}
+
+/// `new AnnotatedIntervalCollection(file)`, the copy-number tools' own.
+pub fn read_annotated_intervals(path: &str) -> Result<AnnotatedIntervals, Thrown> {
+    let text = read_text(path)?;
+    // `CopyNumberFormatsUtils.readColumnsFromHeader`, then `getAnnotationKeys`.
+    let Some(line) = text.lines().find(|line| !line.starts_with('@')) else {
+        return Err(bad_input(format!(
+            "The input file {} does not have a header (starting with comment character @).",
+            absolute_path(path)
+        )));
+    };
+    let columns: Vec<&str> = line.split('\t').collect();
+    if columns.iter().collect::<HashSet<_>>().len() != columns.len() {
+        return Err(bad_input("Column headers must all be unique.".to_string()));
+    }
+    if ["CONTIG", "START", "END"]
+        .iter()
+        .any(|name| !columns.contains(name))
+    {
+        return Err(illegal(
+            "TableColumnCollection must contain standard columns: [CONTIG, START, END].",
+        ));
+    }
+    let names: Vec<&'static str> = ["GC_CONTENT", "MAPPABILITY", "SEGMENTAL_DUPLICATION_CONTENT"]
+        .into_iter()
+        .filter(|name| columns.contains(name))
+        .collect();
+
+    let table = table_from_text(path, text)?;
+    let [contig, start, end] = table.mandatory(["CONTIG", "START", "END"])?;
+    let at: Vec<usize> = (names.iter())
+        .filter_map(|name| table.columns.iter().position(|column| column == name))
+        .collect();
+    let records = table.decode(|row| {
+        let (first, last) = (row.int(start)?, row.int(end)?);
+        let span = simple_interval(row.get(contig), first, last)?;
+        let values = (at.iter())
+            .map(|&column| row.double(column))
+            .collect::<Result<Vec<f64>, Thrown>>()?;
+        // `new AnnotationMap(annotations)`.
+        if values.is_empty() {
+            return Err(illegal(
+                "The collection is empty: collection must not be null or empty.",
+            ));
+        }
+        Ok((span, values))
+    })?;
+    let spans: Vec<&Span> = records.iter().map(|(span, _)| span).collect();
+    validate_intervals(&table.header.sequences, &spans, |at| {
+        let (span, values) = &records[at];
+        let annotations: Vec<String> = (names.iter().zip(values))
+            .map(|(name, value)| {
+                format!(
+                    "AnnotationKey{{name='{name}', class=class java.lang.Double}}={}",
+                    tsv_table::java_double_to_string(*value)
+                )
+            })
+            .collect();
+        format!(
+            "AnnotatedInterval{{interval={}, annotationMap=AnnotationMap{{annotationMap={{{}}}}}}}",
+            span.render(),
+            annotations.join(", ")
+        )
+    })?;
+    let annotations = (names.iter().enumerate())
+        .map(|(at, name)| {
+            (
+                *name,
+                records.iter().map(|(_, values)| values[at]).collect(),
+            )
+        })
+        .collect();
+    Ok(AnnotatedIntervals {
+        dictionary: table.header.sequences,
+        spans: records.into_iter().map(|(span, _)| span).collect(),
+        annotations,
+    })
 }
 
 /// `new SimpleIntervalCollection(file)`, for the dictionary its header holds.
@@ -602,24 +771,14 @@ pub fn read_interval_collection(path: &str) -> Result<Vec<SequenceRecord>, Throw
 
 /// `new SimpleIntervalCollection(file)`: its dictionary and its intervals.
 pub fn read_interval_spans(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
-    interval_spans(read_table(path)?)
-}
-
-/// [`read_interval_spans`] of `path`'s table already read as `text`.
-pub fn read_interval_spans_text(
-    path: &str,
-    text: &str,
-) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
-    interval_spans(table_from_text(path, text)?)
-}
-
-fn interval_spans(table: Table) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
+    let table = read_table(path)?;
     let [contig, start, end] = table.mandatory(["CONTIG", "START", "END"])?;
     let spans = table.decode(|row| {
         let (first, last) = (row.int(start)?, row.int(end)?);
         simple_interval(row.get(contig), first, last)
     })?;
-    validate_intervals(&table.header.sequences, &spans, |at| spans[at].render())?;
+    let all: Vec<&Span> = spans.iter().collect();
+    validate_intervals(&table.header.sequences, &all, |at| spans[at].render())?;
     Ok((table.header.sequences, spans))
 }
 
@@ -627,23 +786,10 @@ fn interval_spans(table: Table) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thro
 /// column names, and each row's values for the caller to decode.
 #[allow(clippy::type_complexity)]
 pub fn read_sample_rows(path: &str) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
-    sample_rows(read_table(path)?)
-}
-
-/// [`read_sample_rows`] of `path`'s table already read as `text`.
-#[allow(clippy::type_complexity)]
-pub fn read_sample_rows_text(
-    path: &str,
-    text: &str,
-) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
-    sample_rows(table_from_text(path, text)?)
-}
-
-#[allow(clippy::type_complexity)]
-fn sample_rows(table: Table) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
+    let table = read_table(path)?;
     let sample = table.metadata()?.sample;
-    let rows = table.decode(|row| Ok(row.values.to_vec()))?;
-    Ok((sample, table.columns.clone(), rows))
+    let rows = table.decode(|row| Ok(row.values.iter().map(|v| v.to_string()).collect()))?;
+    Ok((sample, table.columns, rows))
 }
 
 fn interval_list_int(text: &str) -> Result<i32, Thrown> {

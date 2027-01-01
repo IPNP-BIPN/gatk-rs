@@ -55,12 +55,13 @@
 //! primary's `if`; a secondary pair that fails on its own drops only itself.
 
 use htsjdk_bam::cigar::Op;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use gatk_engine::read;
 use gatk_engine::reads::{ReadsDataSource, ReadsError};
 
-use crate::sam_output::{header_for_sam_writer, write_records_with, Options, SortCheck};
+use crate::sam_output::{header_for_sam_writer, refused, write_stream, Options, Reads};
 
 /// `GATKTool.getToolName()` for this tool.
 pub const TOOL_NAME: &str = "GATK PostProcessReadsForRSEM";
@@ -142,7 +143,7 @@ pub struct ReadPair {
 }
 
 impl ReadPair {
-    pub fn new(read: &BamRecord) -> Result<ReadPair, RsemError> {
+    pub fn new(read: BamRecord) -> Result<ReadPair, RsemError> {
         let mut pair = ReadPair {
             query_name: read.read_name.clone(),
             ..ReadPair::default()
@@ -152,35 +153,35 @@ impl ReadPair {
     }
 
     /// `ReadPair.add`, including the two `Utils.validate` calls and the final `else`.
-    pub fn add(&mut self, read: &BamRecord) -> Result<(), RsemError> {
+    pub fn add(&mut self, read: BamRecord) -> Result<(), RsemError> {
         if self.query_name != read.read_name {
             return Err(RsemError::NameMismatch {
                 expected: self.query_name.clone(),
-                found: read.read_name.clone(),
+                found: read.read_name,
             });
         }
         let primary =
-            !read::is_secondary_alignment(read) && !read::is_supplementary_alignment(read);
-        if primary && read::is_first_of_pair(read) {
+            !read::is_secondary_alignment(&read) && !read::is_supplementary_alignment(&read);
+        if primary && read::is_first_of_pair(&read) {
             if self.first_of_pair.is_some() {
                 return Err(RsemError::PrimaryAlreadySet {
-                    name: read.read_name.clone(),
+                    name: read.read_name,
                     first: true,
                 });
             }
-            self.first_of_pair = Some(read.clone());
-        } else if primary && read::is_second_of_pair(read) {
+            self.first_of_pair = Some(read);
+        } else if primary && read::is_second_of_pair(&read) {
             if self.second_of_pair.is_some() {
                 return Err(RsemError::PrimaryAlreadySet {
-                    name: read.read_name.clone(),
+                    name: read.read_name,
                     first: false,
                 });
             }
-            self.second_of_pair = Some(read.clone());
-        } else if read::is_secondary_alignment(read) {
-            self.secondary_alignments.push(read.clone());
-        } else if read::is_supplementary_alignment(read) {
-            self.supplementary_alignments.push(read.clone());
+            self.second_of_pair = Some(read);
+        } else if read::is_secondary_alignment(&read) {
+            self.secondary_alignments.push(read);
+        } else if read::is_supplementary_alignment(&read) {
+            self.supplementary_alignments.push(read);
         } else {
             // A primary read that is neither first nor second of pair. The message reports the
             // contig rather than the name, which is the reference's choice and not a useful one.
@@ -272,14 +273,14 @@ pub fn group_secondary_reads(
 }
 
 /// `writeReads`: the records one query-name group contributes, in the order it contributes them.
-pub fn write_reads(pair: &ReadPair) -> Result<Vec<BamRecord>, RsemError> {
+pub fn write_reads(pair: ReadPair) -> Result<Vec<BamRecord>, RsemError> {
     let mut out = Vec::new();
     if !passes_rsem_filter(pair.first_of_pair.as_ref(), pair.second_of_pair.as_ref())? {
         // The secondary loop is inside this `if`, so a failing primary takes them with it.
         return Ok(out);
     }
-    out.push(pair.first_of_pair.clone().expect("checked by the filter"));
-    out.push(pair.second_of_pair.clone().expect("checked by the filter"));
+    out.push(pair.first_of_pair.expect("checked by the filter"));
+    out.push(pair.second_of_pair.expect("checked by the filter"));
 
     for (read1, read2) in group_secondary_reads(&pair.secondary_alignments)? {
         if passes_rsem_filter(Some(&read1), Some(&read2))? {
@@ -295,86 +296,100 @@ pub type RunResult = Result<Result<(Vec<u8>, Option<Vec<u8>>), RsemError>, Reads
 
 /// `PostProcessReadsForRSEM`: the query-name groups that survive, reordered for RSEM.
 pub fn post_process_reads_for_rsem(source: &ReadsDataSource, options: &Options) -> RunResult {
-    post_process_reads_for_rsem_with(
-        std::path::Path::new("out.bam"),
-        source,
-        options,
-        &default_read_filter,
-        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
-        htsjdk_bgzf::Deflater::Jdk,
-    )
+    let filter = &default_read_filter;
+    let run = post_process_reads_for_rsem_to(source, options, filter, |header, records| {
+        let level = gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL;
+        let jdk = htsjdk_bgzf::Deflater::Jdk;
+        write_stream(Vec::new(), header, records, false, level, jdk)
+    })?;
+    run.map_or_else(|refusal| Ok(Err(refusal)), |written| written.map(Ok))
 }
 
-/// The same run, with the filter chain the command line resolved and the block compression it
-/// chose.
+/// The same run, with the filter chain the command line resolved and its reads handed to `write`
+/// one at a time.
 ///
 /// The filter is a parameter and not this module's own, because `traverse()` calls
 /// `makeReadFilter()`: the single default filter is what a command line ADDS to, inverts or
-/// disables, and a run whose chain kept no read writes a header and nothing else. `output` is only
-/// named, by the writer's refusal of reads that are not in the header's order.
-pub fn post_process_reads_for_rsem_with(
-    output: &std::path::Path,
+/// disables, and a run whose chain kept no read writes a header and nothing else.
+///
+/// `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out, and a
+/// queryname file has nothing to index. `write` is what refuses a read out of the header's order.
+pub fn post_process_reads_for_rsem_to<R>(
     source: &ReadsDataSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
-    level: u32,
-    deflater: htsjdk_bgzf::Deflater,
-) -> RunResult {
+    write: impl FnOnce(&SamHeader, &mut Reads) -> R,
+) -> Result<Result<R, RsemError>, ReadsError> {
     if source.header().attributes.get("SO") != Some("queryname") {
         return Ok(Err(RsemError::NotQueryNameSorted));
     }
 
-    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
-    // `createSAMWriter(outSam, true)`: presorted, so nothing is re-ordered on the way out, and a
-    // queryname header has no index.
-    let mut order = SortCheck::new(&header, output);
-    let mut records = Vec::new();
+    let mut reads = source
+        .records_all()?
+        .filter(|read| read.as_ref().map_or(true, filter))
+        .fuse();
     let mut current: Option<ReadPair> = None;
-    for read in source.records_all()? {
-        let read = &read?;
-        if !filter(read) {
-            continue;
-        }
-        match &mut current {
-            None => {
-                current = match ReadPair::new(read) {
-                    Ok(pair) => Some(pair),
-                    Err(error) => return Ok(Err(error)),
-                }
-            }
-            Some(pair) if pair.query_name != read.read_name => {
-                match write_reads(pair) {
-                    Ok(written) => {
-                        written.iter().try_for_each(|read| order.check(read))?;
-                        records.extend(written);
+    let mut opens_next = None;
+    // The records of the next query-name group that has any, `None` once the reads have run out.
+    let mut group = || -> Option<Result<Vec<BamRecord>, Refused>> {
+        loop {
+            let written = match opens_next.take().map(Ok).or_else(|| reads.next()) {
+                Some(Err(error)) => return Some(Err(Refused::Reads(error))),
+                Some(Ok(read)) => match &mut current {
+                    None => ReadPair::new(read).map(|pair| {
+                        current = Some(pair);
+                        Vec::new()
+                    }),
+                    Some(pair) if pair.query_name == read.read_name => {
+                        pair.add(read).map(|()| Vec::new())
                     }
-                    Err(error) => return Ok(Err(error)),
-                }
-                current = match ReadPair::new(read) {
-                    Ok(pair) => Some(pair),
-                    Err(error) => return Ok(Err(error)),
-                };
-            }
-            Some(pair) => {
-                if let Err(error) = pair.add(read) {
-                    return Ok(Err(error));
-                }
+                    // The group that closes is written before the read that opens the next is
+                    // looked at, either of which may be refused.
+                    Some(_) => {
+                        opens_next = Some(read);
+                        current.take().map_or(Ok(Vec::new()), write_reads)
+                    }
+                },
+                None => write_reads(current.take()?),
+            };
+            match written {
+                Ok(written) if written.is_empty() => {}
+                Ok(written) => return Some(Ok(written)),
+                Err(error) => return Some(Err(Refused::Tool(error))),
             }
         }
-    }
-    if let Some(pair) = &current {
-        match write_reads(pair) {
-            Ok(written) => {
-                written.iter().try_for_each(|read| order.check(read))?;
-                records.extend(written);
-            }
-            Err(error) => return Ok(Err(error)),
-        }
-    }
+    };
 
-    Ok(Ok(write_records_with(
-        &header, &records, false, level, deflater,
-    )?))
+    let mut refusal = None;
+    let mut ready: std::vec::IntoIter<BamRecord> = Vec::new().into_iter();
+    let mut records = std::iter::from_fn(|| {
+        if let Some(read) = ready.next() {
+            return Some(Ok(read));
+        }
+        match group()? {
+            Ok(written) => {
+                ready = written.into_iter();
+                ready.next().map(Ok)
+            }
+            Err(Refused::Reads(error)) => Some(Err(error)),
+            Err(Refused::Tool(error)) => {
+                refusal = Some(error);
+                Some(Err(refused()))
+            }
+        }
+    });
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    let written = write(&header, &mut records);
+    Ok(match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(written),
+    })
+}
+
+/// Who ended the traversal: the file, or the tool.
+enum Refused {
+    Reads(ReadsError),
+    Tool(RsemError),
 }
 
 #[cfg(test)]
@@ -473,21 +488,14 @@ mod tests {
 
     #[test]
     fn the_output_order_is_primary_then_each_secondary() {
-        let mut pair = ReadPair::new(&read("p1", PAIRED | FIRST, 0, 100, "100M", 300)).unwrap();
-        pair.add(&read("p1", PAIRED | SECOND, 0, 300, "100M", 100))
+        let mut pair = ReadPair::new(read("p1", PAIRED | FIRST, 0, 100, "100M", 300)).unwrap();
+        pair.add(read("p1", PAIRED | SECOND, 0, 300, "100M", 100))
             .unwrap();
-        pair.add(&read("p1", PAIRED | FIRST | SECONDARY, 0, 500, "100M", 700))
+        pair.add(read("p1", PAIRED | FIRST | SECONDARY, 0, 500, "100M", 700))
             .unwrap();
-        pair.add(&read(
-            "p1",
-            PAIRED | SECOND | SECONDARY,
-            0,
-            700,
-            "100M",
-            500,
-        ))
-        .unwrap();
-        let written = write_reads(&pair).expect("no null dereference");
+        pair.add(read("p1", PAIRED | SECOND | SECONDARY, 0, 700, "100M", 500))
+            .unwrap();
+        let written = write_reads(pair).expect("no null dereference");
         assert_eq!(
             written
                 .iter()
@@ -500,21 +508,14 @@ mod tests {
     #[test]
     fn a_failing_primary_takes_its_secondary_alignments_with_it() {
         // The primary is chimeric, so nothing at all is written.
-        let mut pair = ReadPair::new(&read("p3", PAIRED | FIRST, 0, 1100, "100M", 100)).unwrap();
-        pair.add(&read("p3", PAIRED | SECOND, 1, 100, "100M", 1100))
+        let mut pair = ReadPair::new(read("p3", PAIRED | FIRST, 0, 1100, "100M", 100)).unwrap();
+        pair.add(read("p3", PAIRED | SECOND, 1, 100, "100M", 1100))
             .unwrap();
-        pair.add(&read("p3", PAIRED | FIRST | SECONDARY, 0, 500, "100M", 700))
+        pair.add(read("p3", PAIRED | FIRST | SECONDARY, 0, 500, "100M", 700))
             .unwrap();
-        pair.add(&read(
-            "p3",
-            PAIRED | SECOND | SECONDARY,
-            0,
-            700,
-            "100M",
-            500,
-        ))
-        .unwrap();
-        assert!(write_reads(&pair).unwrap().is_empty());
+        pair.add(read("p3", PAIRED | SECOND | SECONDARY, 0, 700, "100M", 500))
+            .unwrap();
+        assert!(write_reads(pair).unwrap().is_empty());
     }
 
     #[test]

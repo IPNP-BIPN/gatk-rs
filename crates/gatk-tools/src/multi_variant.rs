@@ -177,7 +177,7 @@ pub fn dictionary_of(lines: &[HeaderLine]) -> Vec<Contig> {
         .collect()
 }
 
-fn as_records(dictionary: &[Contig]) -> Vec<htsjdk_bam::header::SequenceRecord> {
+pub fn as_records(dictionary: &[Contig]) -> Vec<htsjdk_bam::header::SequenceRecord> {
     dictionary
         .iter()
         .map(|contig| htsjdk_bam::header::SequenceRecord::new(&contig.name, contig.length as i32))
@@ -620,6 +620,34 @@ pub trait Located {
     fn contig(&self) -> &str;
     fn start(&self) -> i64;
     fn end(&self) -> i64;
+}
+
+impl Located for htsjdk_vcf::variant::VariantContext {
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+
+    fn start(&self) -> i64 {
+        self.start
+    }
+
+    fn end(&self) -> i64 {
+        self.stop
+    }
+}
+
+impl<T: Located> Located for std::sync::Arc<T> {
+    fn contig(&self) -> &str {
+        (**self).contig()
+    }
+
+    fn start(&self) -> i64 {
+        (**self).start()
+    }
+
+    fn end(&self) -> i64 {
+        (**self).end()
+    }
 }
 
 /// `isWithinInterval` over a one-base interval at the start: true with no intervals at all.

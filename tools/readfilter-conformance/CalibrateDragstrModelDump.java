@@ -144,7 +144,7 @@ public class CalibrateDragstrModelDump {
         final SAMFileHeader header = readHeader(bases.length());
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, false, bam.toFile())) {
+                .makeBAMWriter(header, false, bam)) {
             for (int block = 0; block < BLOCKS; block++) {
                 final int start = Math.max(1, block * SPACING - 20);
                 if (start + READ_LENGTH > bases.length()) {

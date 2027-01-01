@@ -304,7 +304,7 @@ public class PrintFileDiagnosticsDump {
         header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
         try (SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, true, file.toFile())) {
+                .makeBAMWriter(header, true, file)) {
             // Reads far apart, so the linear index has holes and the bins differ.
             for (final int start : new int[] {100, 20000, 60000}) {
                 writer.addAlignment(read(header, "chr1", start));

@@ -110,7 +110,7 @@ public class CollectReadCountsDump {
         records.add(read(header, "r006", 70, 10, 20));
 
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toPath())) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }

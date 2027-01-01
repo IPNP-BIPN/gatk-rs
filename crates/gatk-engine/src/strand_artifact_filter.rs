@@ -98,9 +98,9 @@ pub const LONGEST_STRAND_ARTIFACT_INDEL_SIZE: i32 = 4;
 pub enum StrandArtifactError {
     /// `Integer.parseInt` on a field of `AS_SB_TABLE` that is not one.
     NumberFormat { input: String },
-    /// A table entry without both a forward and a reverse count, which the reference reaches by
-    /// `get(0)`/`get(1)` and nothing measured produces.
-    TableEntryTooShort { index: usize, length: usize },
+    /// `get(index)` past the end: a table entry without a reverse count, or a table with more
+    /// entries than the record has alleles.
+    IndexOutOfBounds { index: usize, length: usize },
     /// The beta binomial refused.
     BetaBinomial(BetaBinomialError),
     /// A binomial coefficient the reference could compute and `jmath` has not measured.
@@ -111,15 +111,21 @@ impl StrandArtifactError {
     pub fn class(&self) -> Option<&'static str> {
         match self {
             StrandArtifactError::NumberFormat { .. } => Some("java.lang.NumberFormatException"),
+            StrandArtifactError::IndexOutOfBounds { .. } => {
+                Some("java.lang.IndexOutOfBoundsException")
+            }
             _ => None,
         }
     }
 
-    /// `NumberFormatException`'s message, which quotes the input.
+    /// `NumberFormatException`'s message, which quotes the input, or the list's.
     pub fn message(&self) -> Option<String> {
         match self {
             StrandArtifactError::NumberFormat { input } => {
                 Some(format!("For input string: \"{input}\""))
+            }
+            StrandArtifactError::IndexOutOfBounds { index, length } => {
+                Some(format!("Index {index} out of bounds for length {length}"))
             }
             _ => None,
         }
@@ -207,16 +213,18 @@ pub fn calculate_artifact_probabilities(
     }
     let mut total_forward = 0;
     let mut total_reverse = 0;
-    for (index, entry) in strand_bias_table.iter().enumerate() {
-        total_forward += *at(entry, 0, index)?;
-        total_reverse += *at(entry, 1, index)?;
+    for entry in strand_bias_table {
+        total_forward += at(entry, 0)?;
+    }
+    for entry in strand_bias_table {
+        total_reverse += at(entry, 1)?;
     }
 
     let mut steps = Vec::with_capacity(strand_bias_table.len() - 1);
     for (index, entry) in strand_bias_table[1..].iter().enumerate() {
-        let forward_alt = *at(entry, 0, index + 1)?;
-        let reverse_alt = *at(entry, 1, index + 1)?;
-        let size = indel_sizes[index];
+        let forward_alt = at(entry, 0)?;
+        let reverse_alt = at(entry, 1)?;
+        let size = at(indel_sizes, index)?;
         if forward_alt + reverse_alt == 0 || size > LONGEST_STRAND_ARTIFACT_INDEL_SIZE {
             steps.push(EStep {
                 forward_artifact_responsibility: 0.0,
@@ -227,19 +235,60 @@ pub fn calculate_artifact_probabilities(
                 reverse_alt_count: reverse_alt,
             });
         } else {
-            steps.push(strand_artifact_probability(
+            steps.push(remembered_strand_artifact_probability(
                 strand_artifact_prior,
-                total_forward,
-                total_reverse,
-                forward_alt,
-                reverse_alt,
-                size,
+                [total_forward, total_reverse, forward_alt, reverse_alt, size],
                 alpha_strand,
                 beta_strand,
             )?);
         }
     }
     Ok(steps)
+}
+
+/// The E steps already computed under the current parameters, keyed by the counts and indel size.
+type EStepCache = std::cell::RefCell<([u64; 3], std::collections::HashMap<[i32; 5], EStep>)>;
+
+thread_local! {
+    static E_STEPS: EStepCache = Default::default();
+}
+
+/// [`strand_artifact_probability`], computed once per counts under one set of parameters: a filter
+/// pass asks it for every record and the accumulation asks again for the same record, and it is a
+/// pure function of its arguments, so a remembered step is the same doubles.
+fn remembered_strand_artifact_probability(
+    strand_artifact_prior: f64,
+    counts: [i32; 5],
+    alpha_strand: f64,
+    beta_strand: f64,
+) -> Result<EStep, StrandArtifactError> {
+    let parameters = [
+        strand_artifact_prior.to_bits(),
+        alpha_strand.to_bits(),
+        beta_strand.to_bits(),
+    ];
+    E_STEPS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != parameters {
+            *cache = (parameters, std::collections::HashMap::new());
+        }
+        if let Some(step) = cache.1.get(&counts) {
+            return Ok(*step);
+        }
+        let [forward, reverse, forward_alt, reverse_alt, size] = counts;
+        let step = strand_artifact_probability(
+            strand_artifact_prior,
+            forward,
+            reverse,
+            forward_alt,
+            reverse_alt,
+            size,
+            alpha_strand,
+            beta_strand,
+        )?;
+        cache.1.insert(counts, step);
+        Ok(step)
+    })
 }
 
 /// `ARTIFACT_PSEUDOCOUNT`.
@@ -493,14 +542,12 @@ fn non_artifact_strand_log_likelihood(
     )
 }
 
-/// One count of a table entry, refusing where the reference would be out of bounds.
-fn at(entry: &[i32], position: usize, index: usize) -> Result<&i32, StrandArtifactError> {
-    entry
-        .get(position)
-        .ok_or(StrandArtifactError::TableEntryTooShort {
-            index,
-            length: entry.len(),
-        })
+/// `values.get(index)`.
+fn at(values: &[i32], index: usize) -> Result<i32, StrandArtifactError> {
+    (values.get(index).copied()).ok_or(StrandArtifactError::IndexOutOfBounds {
+        index,
+        length: values.len(),
+    })
 }
 
 #[cfg(test)]

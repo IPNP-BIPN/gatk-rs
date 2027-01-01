@@ -33,6 +33,7 @@
 
 use crate::allele_fraction_cluster::Datum;
 use crate::error_probabilities::ErrorType;
+use crate::filtering_engine::EngineError;
 use crate::mutect_engine::round_finite_precision_errors;
 use crate::somatic_clustering_model::{indel_length, AlternateAllele, SomaticClusteringModel};
 
@@ -102,12 +103,19 @@ pub struct AlleleDepthTooShort {
 }
 
 impl AlleleDepthTooShort {
-    /// `ArrayIndexOutOfBoundsException`'s message, which names both numbers.
+    /// The length 0 is a genotype without an `AD`, a null array: no `AD` that parses is empty.
+    pub fn class(&self) -> &'static str {
+        match self.length {
+            0 => "java.lang.NullPointerException",
+            _ => "java.lang.ArrayIndexOutOfBoundsException",
+        }
+    }
+
     pub fn message(&self) -> String {
-        format!(
-            "Index {} out of bounds for length {}",
-            self.index, self.length
-        )
+        match self.length {
+            0 => "Cannot load from int array because \"ad\" is null".to_string(),
+            length => format!("Index {} out of bounds for length {length}", self.index),
+        }
     }
 }
 
@@ -176,38 +184,38 @@ pub const TUMOR_EVIDENCE_ANNOTATION: &str = "SEQQ";
 ///
 /// The `Datum` is built with **both** probabilities zero, so the filter reads the clustering model
 /// without contributing to it; and the list is as long as the log-odds, not as long as the alternate
-/// alleles, so a `TLOD` shorter than the record answers for the alleles it covers and no more.
+/// alleles, so a `TLOD` shorter than the record answers for the alleles it covers and no more, and a
+/// longer one runs out of depths.
 pub fn tumor_evidence_error_probabilities<T>(
     model: &mut SomaticClusteringModel,
     tumor_log_odds: Option<&[f64]>,
     genotypes: &[GenotypeData<T>],
     alleles: &[AlternateAllele],
     reference_length: i32,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, EngineError> {
     let Some(log_odds) = tumor_log_odds else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let allele_depths = match sum_ads_over_samples(alleles.len() + 1, genotypes, true, false) {
-        Ok(depths) => depths,
-        Err(_) => return Vec::new(),
-    };
+    let allele_depths = sum_ads_over_samples(alleles.len() + 1, genotypes, true, false)?;
     let total_count: i32 = allele_depths.iter().sum();
     log_odds
         .iter()
         .enumerate()
         .map(|(index, odds)| {
+            let depth = allele_depths.get(index + 1).ok_or(AlleleDepthTooShort {
+                index: index + 1,
+                length: allele_depths.len(),
+            })?;
             let datum = Datum::new(
                 *odds,
                 0.0,
                 0.0,
-                allele_depths[index + 1],
+                *depth,
                 total_count,
                 indel_length(reference_length, alleles[index]),
             );
-            let probability = model
-                .probability_of_sequencing_error(&datum)
-                .unwrap_or(f64::NAN);
-            round_finite_precision_errors(probability)
+            let probability = model.probability_of_sequencing_error(&datum)?;
+            Ok(round_finite_precision_errors(probability))
         })
         .collect()
 }

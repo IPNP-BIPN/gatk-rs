@@ -1,8 +1,7 @@
 //! `khash.h` 0.2.8: quadratic probing, two flag bits per bucket, kick-out rehash.
 //!
-//! Nothing in fermi-lite iterates a table where order could show: `bfc_ch_hist` only adds up, and
-//! every other table is looked up by key. The hash and probing are ported regardless, so the keys
-//! alias exactly when they do in C (`_cnt_eq` compares only the top 50 bits).
+//! Nothing in fermi-lite iterates a table where order could show: every one is looked up by key. The
+//! table of `bfc_ch_t`, whose keys alias, is [`crate::htab`]'s own.
 
 /// `__hash_func` and `__hash_equal` of one `KHASH_INIT`.
 pub(crate) trait KhOps {
@@ -81,11 +80,6 @@ impl<O: KhOps, V: Copy + Default> Khash<O, V> {
     /// `kh_size`.
     pub(crate) fn size(&self) -> u32 {
         self.size
-    }
-
-    /// `kh_exist`.
-    pub(crate) fn exist(&self, x: u32) -> bool {
-        !iseither(&self.flags, x)
     }
 
     /// `kh_get_##name`.

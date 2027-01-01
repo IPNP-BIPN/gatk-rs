@@ -12,3 +12,4 @@ htsjdk-bam.workspace = true
 [dev-dependencies]
 # One corpus parser for the whole workspace: two parsers would be two corpora.
 gatk-corpus = { path = "../gatk-corpus" }
+jmath.workspace = true

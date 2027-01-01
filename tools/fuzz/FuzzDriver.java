@@ -149,10 +149,22 @@ public class FuzzDriver {
             if (writable.contains(name) && value.startsWith("/work/fixtures/")) {
                 // run_array.writable_copies: the corpus is mounted read-only, and a tool that edits
                 // its input in place (AddCommentsToBam) must get a fresh copy every case.
-                Path copy = Path.of("/work/tmp/inputs").resolve(Path.of(value).getFileName());
+                Path from = Path.of(value);
+                Path copy = Path.of("/work/tmp/inputs").resolve(from.getFileName());
                 Files.createDirectories(copy.getParent());
-                Files.copy(Path.of(value), copy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                copy.toFile().setWritable(true);
+                // A GenomicsDB workspace is a folder, which the case before may have added to.
+                if (Files.exists(copy)) {
+                    try (var old = Files.walk(copy)) {
+                        old.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+                    }
+                }
+                try (var files = Files.walk(from)) {
+                    for (Path file : files.toList()) {
+                        Path there = copy.resolve(from.relativize(file).toString());
+                        Files.copy(file, there);
+                        there.toFile().setWritable(true);
+                    }
+                }
                 value = copy.toString();
             }
             if (tagged.contains(name)) {

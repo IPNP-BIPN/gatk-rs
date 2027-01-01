@@ -61,12 +61,15 @@ impl Allele {
         self.bases.is_empty()
     }
 
-    /// `Allele.isSymbolic()`, as far as the trimmer needs it: `<DEL>` and its kind.
-    ///
-    /// htsjdk also calls a breakend symbolic; nothing measured here reaches one, and the trimmer
-    /// treats both the same way, which is to leave them alone.
+    /// `Allele.isSymbolic()`: `<DEL>` and its kind, and the breakends.
     pub fn is_symbolic(&self) -> bool {
-        self.bases.first() == Some(&b'<') && self.bases.last() == Some(&b'>')
+        htsjdk_vcf::allele::would_be_symbolic(&self.bases)
+    }
+
+    /// What `getIndelLengths` says of this alternate: a symbolic one has no bases, whatever its name.
+    pub fn indel_length(&self, reference: &Allele) -> i32 {
+        let bases = if self.is_symbolic() { 0 } else { self.len() };
+        bases as i32 - reference.len() as i32
     }
 
     /// `Allele.SPAN_DEL`, the `*` a record carries for a deletion that started earlier.
@@ -91,28 +94,48 @@ pub struct Variant {
 }
 
 impl Variant {
-    /// `isIndel()`: the type is INDEL only when every alternate differs from the reference in
-    /// length in the same way. Two alternates of different types are MIXED, which is not an indel.
+    /// `isIndel()`: the type is INDEL only when every alternate has bases and another number of
+    /// them than the reference. A symbolic alternate is SYMBOLIC, and alternates of different
+    /// types are MIXED.
     ///
-    /// The same rule as [`crate::pileup_summary`]'s neighbours; it lives here because this is what
-    /// decides whether the alignment runs at all.
+    /// It lives here because this is what decides whether the alignment runs at all.
     pub fn is_indel(&self) -> bool {
-        if self.alleles.len() < 2 {
-            return false;
-        }
-        let reference = &self.alleles[0];
-        let mut kind: Option<bool> = None;
-        for allele in &self.alleles[1..] {
-            // An alternate is "indel-shaped" when its length differs from the reference's.
-            let this = allele.len() != reference.len();
-            match kind {
-                None => kind = Some(this),
-                Some(seen) if seen != this => return false,
-                Some(_) => {}
-            }
-        }
-        kind.unwrap_or(false)
+        self.alleles.len() > 1
+            && self.alleles[1..]
+                .iter()
+                .all(|allele| !allele.is_symbolic() && allele.len() != self.alleles[0].len())
     }
+}
+
+/// The bases from `ref_start` to the one before the variant: what `leftAlignAndTrim` reads of
+/// `ref.getBases(refStart, vc.getEnd())`, a window that ends with the contig at the latest.
+fn bases_before<'a>(
+    variant: &Variant,
+    reference_bases: &'a [u8],
+    ref_start: i32,
+) -> Result<&'a [u8], AlignmentError> {
+    let (start, stop) = (ref_start as usize - 1, variant.start as usize - 1);
+    reference_bases.get(start..stop).ok_or_else(|| {
+        let contig = reference_bases.len();
+        if start < contig {
+            AlignmentError::Java(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                format!(
+                    "arraycopy: last source index {} out of bounds for byte[{}]",
+                    stop - start,
+                    contig - start
+                ),
+            )
+        } else {
+            AlignmentError::Java(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "Invalid interval. Contig:{} start:{ref_start} end:{contig}",
+                    variant.contig
+                ),
+            )
+        }
+    })
 }
 
 /// Whether the record that came back is as far left as the reference would allow.
@@ -168,8 +191,7 @@ pub fn left_align_and_trim_reporting(
     let mut leading_bases = max_leading_bases.min(10);
     loop {
         let ref_start = (variant.start - leading_bases).max(1);
-        // The slice the reference context would return: from `ref_start` to the variant's end.
-        let slice = &reference_bases[(ref_start - 1) as usize..variant.stop as usize];
+        let leading = bases_before(variant, reference_bases, ref_start)?;
         let variant_offset = variant.start - ref_start;
 
         // Each allele preceded by the reference bases before it, which is what gives the shift its
@@ -177,11 +199,7 @@ pub fn left_align_and_trim_reporting(
         let sequences: Vec<Vec<u8>> = variant
             .alleles
             .iter()
-            .map(|allele| {
-                let mut sequence = slice[..variant_offset as usize].to_vec();
-                sequence.extend_from_slice(&allele.bases);
-                sequence
-            })
+            .map(|allele| [leading, &allele.bases].concat())
             .collect();
         // `+1` to ignore the base shared by every allele.
         let mut ranges: Vec<IndexRange> = variant
@@ -219,31 +237,70 @@ pub fn left_align_and_trim_reporting(
             Alignment::Complete
         };
 
-        let alleles: Vec<Allele> = variant
-            .alleles
+        let stop = variant.stop - right;
+        validate_stop(variant, variant.start - left, stop)?;
+
+        // `alleles(alleleMap.values())`: a `HashMap` keyed by the record's own alleles, so the
+        // order is the map's over their `hashCode`, with `makeAlleles` moving the reference first.
+        let order = java_allele_order(&variant.alleles);
+        let alleles: Vec<Allele> = order
             .iter()
-            .enumerate()
-            .map(|(index, allele)| {
+            .map(|&index| {
+                let allele = &variant.alleles[index];
                 let from = (variant_offset - left) as usize;
                 let to = (variant_offset - right) as usize + allele.len();
-                Allele::new(&sequences[index][from..to], index == 0)
+                Allele::new(&sequences[index][from..to], allele.is_reference)
             })
             .collect();
+        // The calls keep their alleles, so each index follows its allele to its new place. The
+        // likelihoods and depths are carried as they were, which is what `GenotypeBuilder` does.
+        let mut moved = vec![0; order.len()];
+        for (to, &from) in order.iter().enumerate() {
+            moved[from] = to;
+        }
+        let mut genotypes = variant.genotypes.clone();
+        for genotype in &mut genotypes {
+            for allele in genotype.alleles.iter_mut().flatten() {
+                *allele = moved.get(*allele).copied().unwrap_or(*allele);
+            }
+        }
 
         return Ok((
             Variant {
                 contig: variant.contig.clone(),
                 start: variant.start - left,
-                stop: variant.stop - right,
-                // The reference builds this list from a HashMap's values, so the order is the
-                // map's. Rebuilding it in record order is what the golden shows, and all it shows.
+                stop,
                 alleles,
-                genotypes: variant.genotypes.clone(),
+                genotypes,
                 attributes: variant.attributes.clone(),
             },
             alignment,
         ));
     }
+}
+
+/// The order `HashMap.values()` gives the record's alleles as keys, the reference first.
+///
+/// `Allele.hashCode` is `Arrays.hashCode(bases) * 31 + Boolean.hashCode(isRef)`. A bucket deep
+/// enough to treeify, which distinct alleles of one record do not reach, keeps the record's order.
+fn java_allele_order(alleles: &[Allele]) -> Vec<usize> {
+    let keyed: Vec<(usize, i32)> = alleles
+        .iter()
+        .enumerate()
+        .map(|(index, allele)| {
+            let hash = crate::java_hash::byte_array_hash_code(&allele.bases)
+                .wrapping_mul(31)
+                .wrapping_add(if allele.is_reference { 1231 } else { 1237 });
+            (index, hash)
+        })
+        .collect();
+    let mut order =
+        crate::java_hash::hash_map_order(&keyed).unwrap_or_else(|_| (0..alleles.len()).collect());
+    if let Some(at) = order.iter().position(|&index| alleles[index].is_reference) {
+        let reference = order.remove(at);
+        order.insert(0, reference);
+    }
+    order
 }
 
 /// Whether one more base of window would move the record further left.
@@ -261,17 +318,13 @@ fn would_shift_further(
         return Ok(false);
     }
     let wider_start = ref_start - 1;
-    let slice = &reference_bases[(wider_start - 1) as usize..variant.stop as usize];
+    let leading = bases_before(variant, reference_bases, wider_start)?;
     let variant_offset = variant.start - wider_start;
 
     let sequences: Vec<Vec<u8>> = variant
         .alleles
         .iter()
-        .map(|allele| {
-            let mut sequence = slice[..variant_offset as usize].to_vec();
-            sequence.extend_from_slice(&allele.bases);
-            sequence
-        })
+        .map(|allele| [leading, &allele.bases].concat())
         .collect();
     let mut ranges: Vec<IndexRange> = variant
         .alleles
@@ -284,6 +337,31 @@ fn would_shift_further(
         .collect();
     let (left, _) = normalize_alleles(&borrowed, &mut ranges, variant_offset, trim)?;
     Ok(left > leading_bases)
+}
+
+/// Whether [`trim_alleles`] hands a record with these alleles back as it is.
+pub fn never_trimmed(alleles: &[Allele]) -> bool {
+    alleles.len() <= 1
+        || alleles
+            .iter()
+            .any(|allele| allele.len() == 1 && !allele.is_span_del())
+}
+
+/// What `make()` asks of `variant` moved to `start` and `stop`: a record that carries an `END`
+/// cannot end elsewhere.
+fn validate_stop(variant: &Variant, start: i32, stop: i32) -> Result<(), AlignmentError> {
+    let end = variant.attributes.iter().find(|(key, _)| key == "END");
+    let Some((_, end)) = end.filter(|(_, end)| end.parse() != Ok(stop)) else {
+        return Ok(());
+    };
+    Err(AlignmentError::Java(
+        "htsjdk.tribble.TribbleException",
+        format!(
+            "Badly formed variant context at location {}:{start}; getEnd() was {stop} but this \
+             VariantContext contains an END key with value {end}",
+            variant.contig
+        ),
+    ))
 }
 
 /// `trimAlleles(inputVC, trimForward, trimReverse)`: cut the bases every allele shares.
@@ -303,12 +381,7 @@ pub fn trim_alleles(
     trim_forward: bool,
     trim_reverse: bool,
 ) -> Result<Variant, AlignmentError> {
-    if variant.alleles.len() <= 1
-        || variant
-            .alleles
-            .iter()
-            .any(|allele| allele.len() == 1 && !allele.is_span_del())
-    {
+    if never_trimmed(&variant.alleles) {
         return Ok(variant.clone());
     }
 
@@ -387,12 +460,14 @@ pub fn trim_alleles_at(
     // any allele the map does not hold as it is. Genotypes are allele INDICES here and the list
     // keeps its order and length, so the remapping is the identity and the indices stand.
     let start = variant.start + (forward_trim_end + 1);
+    // The end is recomputed from the reference allele's new length, not by subtracting the
+    // reverse trim, which is the same number by a different route.
+    let stop = start + alleles[0].len() as i32 - 1;
+    validate_stop(variant, start, stop)?;
     Ok(Variant {
         contig: variant.contig.clone(),
         start,
-        // The end is recomputed from the reference allele's new length, not by subtracting the
-        // reverse trim, which is the same number by a different route.
-        stop: start + alleles[0].len() as i32 - 1,
+        stop,
         alleles,
         genotypes: variant.genotypes.clone(),
         attributes: variant.attributes.clone(),
@@ -472,7 +547,7 @@ pub fn split_variant_context_to_biallelics_keeping_counts(
         } else {
             AssignmentMethod::BestMatchToOriginal
         };
-        let genotypes = subset_alleles(
+        let mut genotypes = subset_alleles(
             &variant.genotypes,
             2,
             variant.alleles.len(),
@@ -480,12 +555,20 @@ pub fn split_variant_context_to_biallelics_keeping_counts(
             method,
         )
         .map_err(SplitError::GenotypeIndex)?;
+        // `getNewAlleleBasedReadCountAnnotation` drops the reads of `<NON_REF>`.
+        if variant.alleles[alternate].bases == b"<NON_REF>" {
+            for ad in genotypes.iter_mut().filter_map(|call| call.ad.as_mut()) {
+                ad[1] = 0;
+            }
+        }
         // And then they are recomputed from the genotypes, which is why a record with none loses
-        // all three however well they survived the filter.
+        // all three however well they survived the filter. The genotypes are the ORIGINAL ones: the
+        // builder is given the subset after `addInfoFieldAnnotations`, so a call the subset turns
+        // into a no-call is still counted.
         let mut attributes = if no_annotations {
             attributes
         } else {
-            chromosome_counts(&genotypes, variant.genotypes.len())
+            chromosome_counts(&variant.genotypes, alternate)
         };
         if keep_original_chr_counts && !no_annotations {
             attributes.extend(original_chr_counts(variant, alternate)?);
@@ -569,16 +652,13 @@ fn has_het_non_ref(variant: &Variant) -> bool {
 /// AN is every called allele, AC is the alternate's, and AF is the one over the other. A record
 /// with no genotypes gets none of the three, which is why they vanish however well they survived
 /// the attribute filter.
-fn chromosome_counts(genotypes: &[Genotype], original_samples: usize) -> Vec<(String, String)> {
-    if original_samples == 0 {
-        return Vec::new();
-    }
+fn chromosome_counts(genotypes: &[Genotype], alternate: usize) -> Vec<(String, String)> {
     let mut allele_number = 0;
     let mut allele_count = 0;
     for genotype in genotypes {
         for allele in genotype.alleles.iter().flatten() {
             allele_number += 1;
-            if *allele == 1 {
+            if *allele == alternate {
                 allele_count += 1;
             }
         }
@@ -872,6 +952,18 @@ pub fn choose_allele_for_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HashMap.values()` keyed by dbSNP's `GGG G,GCATAAACTAATGG` at chr20:159499: GATK writes
+    /// the aligned record as `TGG TGCATAAACTAATG,T`, the alternates swapped.
+    #[test]
+    fn alleles_come_out_in_the_maps_order() {
+        let alleles = [
+            Allele::new(b"GGG", true),
+            Allele::new(b"G", false),
+            Allele::new(b"GCATAAACTAATGG", false),
+        ];
+        assert_eq!(java_allele_order(&alleles), vec![0, 2, 1]);
+    }
 
     /// Ten G, eight A, twelve G, thirty T, ten G, a CA repeat, ten G: the dump's reference.
     fn reference() -> Vec<u8> {

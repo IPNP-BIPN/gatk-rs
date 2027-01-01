@@ -209,9 +209,17 @@ fn approximate_diploid_likelihoods(gq: i32, allele_count: usize) -> Vec<f64> {
 }
 
 /// `Dirichlet.log10MeanWeights`.
-fn log10_mean_weights(alpha: &[f64]) -> Vec<f64> {
+fn log10_mean_weights(alpha: &[f64]) -> Result<Vec<f64>, AfCalcError> {
+    let refused = |message: &str| Err(AfCalcError::IllegalArgument(message.to_string()));
+    // `new Dirichlet(alpha)`, for which a NaN is negative too.
+    if !alpha.iter().all(|x| *x >= 0.0) {
+        return refused("Dirichlet parameters may not be negative");
+    }
+    if !alpha.iter().all(|x| x.is_finite()) {
+        return refused("Dirichlet parameters must be finite");
+    }
     let sum: f64 = alpha.iter().sum();
-    alpha.iter().map(|x| jmath::math::log10(x / sum)).collect()
+    Ok(alpha.iter().map(|x| jmath::math::log10(x / sum)).collect())
 }
 
 fn is_span_del(allele: &Allele) -> bool {
@@ -466,7 +474,7 @@ impl AlleleFrequencyCalculator {
                 .zip(&allele_counts)
                 .map(|(p, c)| p + c)
                 .collect();
-            log10_allele_frequencies = log10_mean_weights(&posterior_pseudocounts);
+            log10_allele_frequencies = log10_mean_weights(&posterior_pseudocounts)?;
         }
 
         let span_del_index = alleles.iter().position(is_span_del);

@@ -1,0 +1,7 @@
+##fileformat=VCFv4.2
+##FORMAT=<ID=AA,Number=1,Type=Integer,Description="Another value">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=SN,Number=1,Type=String,Description="the name of the sample this genotype came from">
+##contig=<ID=chr20,length=64444167>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	s3
+chr20	17960187	.	A	C	.	.	.	GT:AA:SN	0/1:10:s3

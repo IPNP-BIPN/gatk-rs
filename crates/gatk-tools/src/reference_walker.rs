@@ -24,9 +24,10 @@
 //! argument, so a tool that wants flanking bases overrides it and still sees one locus at a time.
 //! The window it returns is what decides which bases, reads and features `apply` sees.
 
+use gatk_engine::context::{self, ContextError};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::interval_args::{self, IntervalArgumentError, IntervalArguments};
-use gatk_engine::reference::{ReferenceError, ReferenceFileSource};
+use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
 
 /// One `apply` call: the window it was given, and the bases under it.
@@ -43,8 +44,6 @@ pub struct Applied {
 pub enum TraversalError {
     /// The interval arguments did not resolve.
     Intervals(IntervalArgumentError),
-    /// The reference could not answer.
-    Reference(ReferenceError),
 }
 
 /// `getReferenceDictionary()` for a tool whose only data source is the reference.
@@ -113,122 +112,69 @@ pub fn traverse_intervals(
     window: impl Fn(&SimpleInterval) -> SimpleInterval,
 ) -> Result<Vec<Applied>, TraversalError> {
     let mut applied = Vec::new();
-    for_each_applied(
-        reference,
-        intervals,
-        window,
-        |error| error,
-        |call| {
-            applied.push(call);
-            Ok(())
-        },
-    )?;
-    Ok(applied)
-}
-
-/// The same traversal, one `apply` at a time: a walker over a whole chromosome holds one locus,
-/// not one `Applied` per base (64 M of them on chr20). `lift` turns a reference failure into the
-/// caller's error, so `each` can fail with its own.
-pub fn for_each_applied<E>(
-    reference: &mut ReferenceFileSource,
-    intervals: &[SimpleInterval],
-    window: impl Fn(&SimpleInterval) -> SimpleInterval,
-    lift: impl Fn(TraversalError) -> E,
-    each: impl FnMut(Applied) -> Result<(), E>,
-) -> Result<(), E> {
-    for_each_applied_in(reference, intervals, window, lift, each, CHUNK)
-}
-
-fn for_each_applied_in<E>(
-    reference: &mut ReferenceFileSource,
-    intervals: &[SimpleInterval],
-    window: impl Fn(&SimpleInterval) -> SimpleInterval,
-    lift: impl Fn(TraversalError) -> E,
-    mut each: impl FnMut(Applied) -> Result<(), E>,
-    chunk_size: i32,
-) -> Result<(), E> {
-    // `interval_loci`, one locus at a time: that function builds every single-base interval first.
-    let mut chunk = Chunk::default();
     for interval in intervals {
+        contig_length(reference, interval);
         for position in interval.start..=interval.end {
             let locus = SimpleInterval::new(&interval.contig, position, position)
                 .expect("a base of a valid interval is a valid interval");
-            if !chunk.covers(&interval.contig, position, position) {
-                chunk.fill(reference, interval, position, chunk_size);
-            }
-            let reference_window = window(&locus);
-            let bases = match chunk.slice(&reference_window) {
-                Some(bases) => bases.to_vec(),
-                None => reference
-                    .query(
-                        &reference_window.contig,
-                        reference_window.start,
-                        reference_window.end,
-                    )
-                    .map_err(|error| lift(TraversalError::Reference(error)))?,
-            };
-            each(Applied {
-                window: reference_window,
-                bases,
-            })?;
+            let window = window(&locus);
+            let bases = reference.query(&window.contig, window.start, window.end);
+            applied.push(Applied { window, bases });
+        }
+    }
+    Ok(applied)
+}
+
+/// The same traversal at the default window, a run of loci at a time: `each` is given the contig,
+/// the first position and `getBase()` from there on.
+pub fn for_each_run<E>(
+    reference: &mut ReferenceFileSource,
+    intervals: &[SimpleInterval],
+    each: impl FnMut(&str, i32, &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    for_each_run_of(RUN, reference, intervals, each)
+}
+
+/// The length each locus' `ReferenceContext` is trimmed to, which throws for an absent contig.
+fn contig_length(reference: &ReferenceFileSource, interval: &SimpleInterval) -> i32 {
+    context::contig_length(reference, &interval.contig)
+        .unwrap_or_else(|error: ContextError| error.thrown().throw()) as i32
+}
+
+/// The most bases read in one query.
+const RUN: i32 = 1 << 16;
+
+fn for_each_run_of<E>(
+    longest: i32,
+    reference: &mut ReferenceFileSource,
+    intervals: &[SimpleInterval],
+    mut each: impl FnMut(&str, i32, &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    for interval in intervals {
+        let mut start = interval.start;
+        let length = contig_length(reference, interval);
+        while start <= interval.end {
+            let end = interval.end.min(start.saturating_add(longest - 1));
+            // The loci before one past the contig's end are walked.
+            let end = end.min(length).max(start);
+            let bases = reference.query(&interval.contig, start, end);
+            each(&interval.contig, start, &bases)?;
+            start += bases.len() as i32;
         }
     }
     Ok(())
 }
 
-/// Up to [`CHUNK`] bases of the interval being walked, read in one query. A query upper-cases and
-/// flattens each base on its own, so a window inside the chunk is the slice of it; any other
-/// window, or a chunk the reference refused, is queried on its own and refused there.
-#[derive(Default)]
-struct Chunk {
-    contig: String,
-    start: i32,
-    bases: Vec<u8>,
-}
-
-const CHUNK: i32 = 1 << 16;
-
-impl Chunk {
-    fn covers(&self, contig: &str, start: i32, end: i32) -> bool {
-        !self.bases.is_empty()
-            && self.contig == contig
-            && start >= self.start
-            && end < self.start + self.bases.len() as i32
-    }
-
-    fn fill(
-        &mut self,
-        reference: &mut ReferenceFileSource,
-        interval: &SimpleInterval,
-        from: i32,
-        size: i32,
-    ) {
-        let to = interval.end.min(from.saturating_add(size - 1));
-        self.contig.clone_from(&interval.contig);
-        self.start = from;
-        self.bases = reference
-            .query(&interval.contig, from, to)
-            .unwrap_or_default();
-    }
-
-    fn slice(&self, window: &SimpleInterval) -> Option<&[u8]> {
-        self.covers(&window.contig, window.start, window.end)
-            .then(|| {
-                &self.bases
-                    [(window.start - self.start) as usize..=(window.end - self.start) as usize]
-            })
-    }
-}
-
 #[cfg(test)]
-mod chunk_tests {
+mod tests {
     use super::*;
+    use crate::main_entry::Thrown;
 
-    /// A walk through chunks of any size answers what one query per window answered, windows that
-    /// cross a chunk's edge or the contig's end (refused) included.
+    /// Runs of any length hold the bases one query a locus answers, up to a locus past the
+    /// contig's end, which is refused.
     #[test]
-    fn chunked_walk_is_one_query_per_window() {
-        let dir = std::env::temp_dir().join(format!("walker-chunks-{}", std::process::id()));
+    fn runs_are_one_query_a_locus() {
+        let dir = std::env::temp_dir().join(format!("walker-runs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fasta = dir.join("ref.fasta");
         let one: String = (0..97)
@@ -239,49 +185,56 @@ mod chunk_tests {
         let fai = format!("c1\t97\t4\t97\t98\nc2\t17\t{}\t17\t18\n", 4 + 98 + 4);
         std::fs::write(dir.join("ref.fasta.fai"), fai).unwrap();
         let mut reference = ReferenceFileSource::open(&fasta).unwrap();
-        let intervals = [
-            SimpleInterval::new("c1", 1, 97).unwrap(),
-            SimpleInterval::new("c2", 3, 17).unwrap(),
-        ];
-        let windows: [fn(&SimpleInterval) -> SimpleInterval; 3] = [
-            |locus| locus.clone(),
-            |locus| {
-                SimpleInterval::new(&locus.contig, (locus.start - 2).max(1), locus.end + 2).unwrap()
-            },
-            |locus| SimpleInterval::new(&locus.contig, locus.start, locus.end + 5).unwrap(),
-        ];
-        for window in windows {
-            let mut expected = Vec::new();
-            let mut wanted_error = None;
-            'walk: for interval in &intervals {
-                for position in interval.start..=interval.end {
-                    let w =
-                        window(&SimpleInterval::new(&interval.contig, position, position).unwrap());
-                    match reference.query(&w.contig, w.start, w.end) {
-                        Ok(bases) => expected.push((w, bases)),
-                        Err(error) => {
-                            wanted_error = Some(format!("{:?}", TraversalError::Reference(error)));
-                            break 'walk;
-                        }
-                    }
-                }
-            }
-            for size in [1, 3, 7, 16, 1000] {
+        for last in [17, 20] {
+            let intervals = [
+                SimpleInterval::new("c1", 1, 97).unwrap(),
+                SimpleInterval::new("c2", 3, last).unwrap(),
+            ];
+            let refused = Thrown::catch(|| {
+                Ok(traverse_intervals(&mut reference, &intervals, |locus| {
+                    locus.clone()
+                }))
+            });
+            let loci = [
+                SimpleInterval::new("c1", 1, 97).unwrap(),
+                SimpleInterval::new("c2", 3, 17).unwrap(),
+            ];
+            let loci = traverse_intervals(&mut reference, &loci, |locus| locus.clone()).unwrap();
+            let expected: Vec<(String, i32, u8)> = loci
+                .into_iter()
+                .map(|locus| (locus.window.contig, locus.window.start, locus.bases[0]))
+                .collect();
+            for longest in [1, 3, 7, 16, 1000] {
                 let mut got = Vec::new();
-                let answer = for_each_applied_in(
-                    &mut reference,
-                    &intervals,
-                    window,
-                    |error| format!("{error:?}"),
-                    |call| {
-                        got.push((call.window, call.bases));
-                        Ok(())
-                    },
-                    size,
-                );
-                assert_eq!(got, expected, "chunk {size}");
-                assert_eq!(answer.err(), wanted_error, "chunk {size}");
+                let answer = Thrown::catch(|| {
+                    for_each_run_of(
+                        longest,
+                        &mut reference,
+                        &intervals,
+                        |contig, start, bases| {
+                            let at = (start..).zip(bases);
+                            got.extend(at.map(|(at, base)| (contig.to_string(), at, *base)));
+                            Ok(())
+                        },
+                    )
+                });
+                assert_eq!(got, expected, "{longest}");
+                assert_eq!(answer.is_err(), last > 17);
+                assert_eq!(answer.err(), refused.as_ref().err().cloned(), "{longest}");
             }
         }
+        let absent = [SimpleInterval::new("c3", 1, 2).unwrap()];
+        let whole = Thrown::catch(|| {
+            Ok(traverse_intervals(&mut reference, &absent, |locus| {
+                locus.clone()
+            }))
+        });
+        let run = Thrown::catch(|| for_each_run(&mut reference, &absent, |_, _, _| Ok(())));
+        let refused = run.unwrap_err();
+        assert_eq!(whole.err(), Some(refused.clone()));
+        assert_eq!(
+            refused.message.unwrap(),
+            "Given reference file does not have data at the requested contig(c3)!"
+        );
     }
 }

@@ -14,9 +14,11 @@
 //!  * **and the merge into `AS_FilterStatus` throwing** when there is nothing to merge into.
 
 use gatk_corpus as corpus;
+use gatk_engine::variant_getters::attribute_value_to_double_array;
 use gatk_tools::mt_low_heteroplasmy::{
     alleles_are_artifacts, is_not_filtered, run, Arguments, LowHetError, Record, LOW_HET_THRESHOLD,
 };
+use htsjdk_vcf::variant::Value;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -60,21 +62,12 @@ fn parse(line: &str) -> Record {
         .iter()
         .map(|genotype| {
             let values: Vec<&str> = genotype.split(':').collect();
-            af_index
+            let value = af_index
                 .and_then(|index| values.get(index))
                 // A bare `.` is an ABSENT attribute, which htsjdk reports as no attribute at all.
                 .filter(|text| **text != ".")
-                .map(|text| {
-                    text.split(',')
-                        .map(|entry| {
-                            if entry == "." {
-                                None
-                            } else {
-                                Some(entry.parse().expect("a fraction"))
-                            }
-                        })
-                        .collect()
-                })
+                .map(|text| Value::Str(text.to_string()));
+            attribute_value_to_double_array(value.as_ref(), "AF", f64::MAX)
         })
         .collect();
     Record {
@@ -233,11 +226,11 @@ fn the_threshold_is_strict() {
     assert_eq!(
         alleles_are_artifacts(&Record {
             alternates: vec!["C".to_string()],
-            allele_fractions: vec![Some(vec![Some(0.1)])],
+            allele_fractions: vec![Ok(Some(vec![0.1]))],
             filters: Vec::new(),
             as_filter_status: None,
         }),
-        vec![false]
+        Ok(vec![false])
     );
 }
 

@@ -36,6 +36,7 @@
 //! `variant.getAttribute(infoKey)` — the **input's** value, not the resource's — and `return`s, so a
 //! record overlapping two resources contributes one score rather than two.
 
+use gatk_engine::java_format::format_decimals;
 use gatk_engine::tsv_table::java_double_to_string;
 
 /// `GATKTool.getToolName()` for this tool.
@@ -176,14 +177,14 @@ pub fn is_tranche_filtered(score: f64, cutoffs: &[f64]) -> bool {
 
 /// `filterKeyFromTranches`, whose two numbers are `%.2f`.
 pub fn filter_key(info_key: &str, class: &str, from: f64, to: f64) -> String {
-    format!("{info_key}_{class}_Tranche_{from:.2}_{to:.2}")
+    let [from, to] = [from, to].map(|tranche| format_decimals(tranche, 2));
+    format!("{info_key}_{class}_Tranche_{from}_{to}")
 }
 
 /// `filterDescriptionFromTranches`.
 pub fn filter_description(info_key: &str, class: &str, from: f64, to: f64) -> String {
-    format!(
-        "{class} truth resource sensitivity between {from:.2} and {to:.2} for info key {info_key}"
-    )
+    let [from, to] = [from, to].map(|tranche| format_decimals(tranche, 2));
+    format!("{class} truth resource sensitivity between {from} and {to} for info key {info_key}")
 }
 
 /// `filterStringFromScore`: which band a filtered score falls in.
@@ -413,6 +414,10 @@ mod tests {
             lines[0].1,
             "SNP truth resource sensitivity between 50.00 and 99.00 for info key SCORE"
         );
+        // `%.2f` rounds the digits half up, as GATK 4.7.0.0 answers these two.
+        let key = |tranche| filter_key("SCORE", INDEL_STRING, tranche, 100.0);
+        assert_eq!(key(99.625), "SCORE_INDEL_Tranche_99.63_100.00");
+        assert_eq!(key(99.895), "SCORE_INDEL_Tranche_99.90_100.00");
         // One tranche is one line.
         assert_eq!(
             tranche_header_lines("SCORE", INDEL_STRING, &[50.0]).len(),

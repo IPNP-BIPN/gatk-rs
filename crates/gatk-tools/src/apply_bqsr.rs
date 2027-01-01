@@ -56,7 +56,7 @@ impl ApplyBqsrError {
         match self {
             ApplyBqsrError::Report(error) => error.message(),
             ApplyBqsrError::Transform(error) => error.message(),
-            ApplyBqsrError::Reads(error) => format!("{error:?}"),
+            ApplyBqsrError::Reads(error) => format!("{error}"),
         }
     }
 
@@ -72,15 +72,15 @@ impl ApplyBqsrError {
     pub fn java_class(&self) -> &'static str {
         match self {
             ApplyBqsrError::Transform(error) => error.java_class(),
-            ApplyBqsrError::Report(_) | ApplyBqsrError::Reads(_) => {
-                "org.broadinstitute.hellbender.exceptions.UserException"
-            }
+            ApplyBqsrError::Report(error) => error.java_class(),
+            ApplyBqsrError::Reads(_) => "org.broadinstitute.hellbender.exceptions.UserException",
         }
     }
 
     /// Whether `Main` prints it as a user error, which is what decides the exit code.
     pub fn is_user(&self) -> bool {
-        self.java_class() == "org.broadinstitute.hellbender.exceptions.UserException"
+        self.java_class()
+            .starts_with("org.broadinstitute.hellbender.exceptions.UserException")
     }
 }
 

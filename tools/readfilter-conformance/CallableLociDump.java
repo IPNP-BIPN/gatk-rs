@@ -217,7 +217,7 @@ public class CallableLociDump {
     static void write(final File bam, final SAMFileHeader header, final List<SAMRecord> records) {
         records.sort((left, right) -> Integer.compare(left.getAlignmentStart(), right.getAlignmentStart()));
         final SAMFileWriterFactory factory = new SAMFileWriterFactory().setCreateIndex(true);
-        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam)) {
+        try (final SAMFileWriter writer = factory.makeBAMWriter(header, true, bam.toPath())) {
             for (final SAMRecord record : records) {
                 writer.addAlignment(record);
             }

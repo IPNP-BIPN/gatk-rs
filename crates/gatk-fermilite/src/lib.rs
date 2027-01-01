@@ -101,6 +101,7 @@ macro_rules! c_assert {
 
 mod bfc;
 mod bubble;
+mod bwt;
 mod htab;
 mod khash;
 mod ksort;
@@ -108,7 +109,6 @@ mod ksw;
 mod mag;
 mod misc;
 mod rld;
-mod rope;
 mod unitig;
 
 use std::io::{self, Write};

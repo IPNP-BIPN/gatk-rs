@@ -212,7 +212,7 @@ The figures above are newer and come from CI, not from a local run.
 
 **The 195 exclusions.** 42 are tests that ask for `-pairHMM AVX_LOGLESS_CACHING`, which the
 pinned oracle refuses on the CI runner, so the reference gives no answer to compare. 6 need MUMmer,
-which the oracle image lacks. 147 are documented port refusals. The largest groups: a CRAM input to
+whose `libgomp.so.1` the oracle image lacks. 147 are documented port refusals. The largest groups: a CRAM input to
 a Spark tool (36), CalibrateDragstrModel's parallel collection (12), R plots (14), and
 `-L unmapped` (12).
 

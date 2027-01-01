@@ -226,7 +226,7 @@ public class GeneExpressionEvaluationDump {
         header.addReadGroup(group);
         try (final SAMFileWriter writer = new SAMFileWriterFactory()
                 .setCreateIndex(true)
-                .makeBAMWriter(header, true, file.toFile())) {
+                .makeBAMWriter(header, true, file)) {
             for (final Read read : reads) {
                 writer.addAlignment(record(header, read));
             }

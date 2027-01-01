@@ -85,6 +85,8 @@ pub enum NormalArtifactError {
     IndexOutOfRange { index: usize, length: usize },
     /// `normalizeFromLogToLinearSpace` over a sum that is not finite.
     NonFiniteSum(NonFiniteSum),
+    /// `qualToErrorProb` of an `MBQ` below zero.
+    NegativeBaseQuality(i32),
     /// The binomial p-value, or the beta underneath it.
     Binomial(BinomialError),
     /// `maxElementIndex` over an empty array, which the reference refuses and nothing has measured.
@@ -210,6 +212,11 @@ fn calculate_error_probability<T>(
     let median_ref_base_quality = *median_base_qualities
         .first()
         .ok_or(NormalArtifactError::MedianBaseQualityMissing)?;
+    if median_ref_base_quality < 0 {
+        return Err(NormalArtifactError::NegativeBaseQuality(
+            median_ref_base_quality,
+        ));
+    }
     let normal_p_value = 1.0
         - cumulative_probability(
             normal_depth,

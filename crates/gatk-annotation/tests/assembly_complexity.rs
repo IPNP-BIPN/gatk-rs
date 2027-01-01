@@ -5,7 +5,7 @@
 //! likelihood matrix; this test runs the annotation and renders the `hec`, `hapcomp`, `hapdom` and
 //! `error` rows, which must be the golden's in order.
 
-use gatk_annotation::assembly_complexity::{annotate, ComplexityError};
+use gatk_annotation::assembly_complexity::annotate;
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::allele_list::{AlleleList, SampleList};
 use gatk_engine::event_map::EventMap;
@@ -47,8 +47,10 @@ fn run(case: &Case) -> Vec<String> {
             h.set_cigar(&htsjdk_bam::text_parse::parse_cigar(f[5]).unwrap())
                 .unwrap();
             h.set_alignment_start_hap_wrt_ref(0);
-            let map = EventMap::from_haplotype(&h, REF.as_bytes(), &ref_loc, 0).unwrap();
-            h.set_event_map(map);
+            if label != "no-event-map" {
+                let map = EventMap::from_haplotype(&h, REF.as_bytes(), &ref_loc, 0).unwrap();
+                h.set_event_map(map);
+            }
             h
         })
         .collect();
@@ -102,12 +104,11 @@ fn run(case: &Case) -> Vec<String> {
                 ),
             ]
         }
-        Err(ComplexityError::NoCarrier) => {
-            vec![format!(
-                "error\t{label}\tNoSuchElementException: No value present"
-            )]
+        Err(e) => {
+            let (class, message) = e.thrown();
+            let class = class.rsplit('.').next().unwrap();
+            vec![format!("error\t{label}\t{class}: {message}")]
         }
-        Err(e) => vec![format!("error\t{label}\t{e:?}")],
     }
 }
 

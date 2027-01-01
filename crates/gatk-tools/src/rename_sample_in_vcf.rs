@@ -40,10 +40,12 @@
 //! A name with a space, a name that is a number, and the name the file already had are all
 //! accepted, and go into the column header as they are.
 
-use htsjdk_vcf::encoder::EncodeError;
+use gatk_engine::feature_reader::read_vcf;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
-use htsjdk_vcf::reader::read_vcf;
+use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::vcf_file::write_vcf;
+use htsjdk_vcf::VcfHeader;
+use std::sync::Arc;
 
 /// What the tool refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,62 +79,61 @@ impl RenameError {
     }
 }
 
-/// `doWork()`: the whole run, text in and text out.
+/// The header the output takes, or the refusal of the input's samples.
 ///
 /// `old_name` is the optional `OLD_SAMPLE_NAME`, checked against the first sample only.
-pub fn rename(input: &str, new_name: &str, old_name: Option<&str>) -> Result<String, RenameError> {
-    let file = read_vcf(input).map_err(|failure| {
-        RenameError::Vcf(failure.error.class().to_string(), failure.error.message())
-    })?;
-    if file.header.samples.len() > 1 {
+pub fn renamed_header(
+    header: &VcfHeader,
+    new_name: &str,
+    old_name: Option<&str>,
+) -> Result<VcfHeader, RenameError> {
+    if header.samples.len() > 1 {
         return Err(RenameError::NotSingleSample);
     }
     if let Some(old) = old_name {
         // `getGenotypeSamples().get(0)` on a sites-only file would throw; no measured run reaches
         // that, and the check is written as the reference's comparison against the first sample.
-        let first = file.header.samples.first().cloned().unwrap_or_default();
+        let first = header.samples.first().cloned().unwrap_or_default();
         if old != first {
             return Err(RenameError::UnexpectedSample { contained: first });
         }
     }
-    let mut header = file.header.clone();
+    let mut header = header.clone();
     header.samples = vec![new_name.to_string()];
-    // The reference does this by not decoding at all; see the note above. A record whose genotypes
-    // are still the file's text stays lazy under the new name, so the writer copies the text
-    // (FORMAT key order included) rather than re-encoding it.
-    let mut records = file.records.clone();
-    let renamed: std::sync::Arc<[String]> = std::sync::Arc::from(vec![new_name.to_string()]);
-    for record in &mut records {
-        let context = std::mem::replace(&mut record.genotypes, GenotypesContext::new(Vec::new()));
-        let unparsed = context.unparsed().map(str::to_string);
-        let mut genotypes = context.into_vec();
-        for genotype in &mut genotypes {
-            genotype.sample_name = new_name.to_string();
-        }
-        record.genotypes = match unparsed {
-            Some(text) => GenotypesContext::lazy(genotypes, text, renamed.clone()),
-            None => genotypes.into(),
-        };
+    Ok(header)
+}
+
+/// A record's one genotype under the new name, which is `renamed`'s only sample.
+///
+/// The reference does this by not decoding at all; see the note above. A record whose genotypes
+/// are still the file's text stays lazy under the new name, so the writer copies the text
+/// (FORMAT key order included) rather than re-encoding it.
+pub fn rename_record(record: &mut VariantContext, renamed: &Arc<[String]>) {
+    let context = std::mem::replace(&mut record.genotypes, GenotypesContext::new(Vec::new()));
+    let unparsed = context.unparsed().map(str::to_string);
+    let mut genotypes = context.into_vec();
+    for genotype in &mut genotypes {
+        genotype.sample_name = renamed[0].clone();
     }
-    write_vcf(&header, &records).map_err(|error| match error {
-        // The writer's own refusal, which a record using an undeclared INFO key reaches. The
-        // reference's message names the key, the field, and the record it was on.
-        EncodeError::MissingFromHeader {
-            key,
-            field,
-            contig,
-            start,
-        } => RenameError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!(
-                "Key {key} found in VariantContext field {field} at {contig}:{start} but this key \
-                 isn't defined in the VCFHeader.  We require all VCFs to have complete VCF headers \
-                 by default."
-            ),
-        ),
-        other => RenameError::Vcf(
-            "java.lang.IllegalStateException".to_string(),
-            format!("{other:?}"),
-        ),
+    record.genotypes = match unparsed {
+        Some(text) => GenotypesContext::lazy(genotypes, text, renamed.clone()),
+        None => genotypes.into(),
+    };
+}
+
+/// `doWork()`: the whole run, text in and text out.
+pub fn rename(input: &str, new_name: &str, old_name: Option<&str>) -> Result<String, RenameError> {
+    let file = read_vcf(input).map_err(|failure| {
+        RenameError::Vcf(failure.error.class().to_string(), failure.error.message())
+    })?;
+    let header = renamed_header(&file.header, new_name, old_name)?;
+    let mut records = file.records;
+    let renamed: Arc<[String]> = Arc::from(header.samples.clone());
+    for record in &mut records {
+        rename_record(record, &renamed);
+    }
+    write_vcf(&header, &records).map_err(|error| {
+        let (class, message) = crate::main_entry::encode_refusal(error);
+        RenameError::Vcf(class.to_string(), message)
     })
 }

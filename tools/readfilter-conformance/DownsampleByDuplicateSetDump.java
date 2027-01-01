@@ -51,7 +51,6 @@ import htsjdk.samtools.util.BlockCompressedOutputStream;
 import htsjdk.samtools.util.zip.DeflaterFactory;
 import org.broadinstitute.hellbender.tools.walkers.consensus.DownsampleByDuplicateSet;
 
-import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -166,7 +165,7 @@ public class DownsampleByDuplicateSetDump {
         header.addReadGroup(group);
 
         try (SAMFileWriter writer =
-                     new SAMFileWriterFactory().makeBAMWriter(header, true, file.toFile())) {
+                     new SAMFileWriterFactory().makeBAMWriter(header, true, file)) {
             int index = 0;
             for (final Read read : reads) {
                 final SAMRecord record = new SAMRecord(header);
@@ -195,7 +194,7 @@ public class DownsampleByDuplicateSetDump {
         final StringBuilder text = new StringBuilder();
         try (SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(new File(bam.toString()))) {
+                .open(bam)) {
             text.append(reader.getFileHeader().getSAMString());
             for (final SAMRecord record : reader) {
                 text.append(PrintReadsDump.samLine(record));

@@ -309,12 +309,23 @@ fn the_config_keys_depend_on_the_type() {
     odd.insert("type".to_string(), "spreadsheet".to_string());
     assert!(matches!(
         check_config(path, &odd),
-        Err(ConfigError::UnknownType { .. })
+        Err(ConfigError::BadValue { .. })
     ));
     // The name is matched without regard to case, which the directory names are not.
     let mut upper = regions("hg38", "ds-good").properties;
     upper.insert("type".to_string(), "LOCATABLEXSV".to_string());
     assert_eq!(check_config(path, &upper), Ok(SourceType::LocatableXsv));
+    // Its columns are numbers, `-1` included, and never names.
+    upper.insert("start_column".to_string(), "-1".to_string());
+    assert_eq!(check_config(path, &upper), Ok(SourceType::LocatableXsv));
+    upper.insert("start_column".to_string(), "Start".to_string());
+    assert_eq!(
+        check_config(path, &upper).map_err(|error| error.message()),
+        Err(format!(
+            "Bad input: ERROR in config file: {path} - Invalid value in \"start_column\" field: \
+             Start"
+        ))
+    );
 }
 
 /// Whatever else the folder holds, and its columns are prefixed with its `name` key.

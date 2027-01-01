@@ -26,8 +26,11 @@
 //! mitochondrial mode.
 
 use crate::accumulate_data::AccumulationAllele;
-use crate::allele_filter::{alt_data_by_allele, sum_ads_over_samples, GenotypeData};
+use crate::allele_filter::{
+    alt_data_by_allele, sum_ads_over_samples, AlleleDepthTooShort, GenotypeData,
+};
 use crate::apply_filters::{FilterAnswer as AppliedAnswer, FilterKind};
+use crate::caller_errors::parts;
 use crate::contamination_filter::contamination_error_probabilities;
 use crate::error_probabilities::{ErrorType, FilterAnswer};
 use crate::germline_filter::germline_error_probabilities;
@@ -37,7 +40,8 @@ use crate::mutect_filter_list::{
     build_filters_list, FilterArguments, FILTERS, READ_ORIENTATION_FILTER,
 };
 use crate::mutect_hard_filters as hard;
-use crate::normal_artifact_filter::normal_artifact_error_probabilities;
+use crate::natural_log_utils::NonFiniteSum;
+use crate::normal_artifact_filter::{normal_artifact_error_probabilities, NormalArtifactError};
 use crate::slippage_filter::slippage_error_probabilities;
 use crate::somatic_clustering_model::{AlternateAllele, SomaticClusteringModel};
 use crate::strand_artifact_filter as strand;
@@ -100,13 +104,15 @@ pub struct Record {
     pub reference_length: i32,
     pub alternates: Vec<AccumulationAllele>,
     pub genotypes: Vec<GenotypeData<i32>>,
-    /// `AF` per genotype, empty where the genotype has none.
+    /// `AF` per genotype, empty where the genotype has none. A missing one among others is NaN,
+    /// which MinAlleleFractionFilter reads as 1 and the others as 0.
     pub allele_fractions: Vec<Vec<f64>>,
     /// `PGT`/`PID` per genotype.
     pub phasing: Vec<(Option<String>, Option<String>)>,
     pub tumor_log_10_odds: Option<Vec<f64>>,
     pub normal_artifact_log_10_odds: Option<Vec<f64>>,
     pub normal_log_10_odds: Option<Vec<f64>>,
+    /// A missing one is infinite, as ContaminationFilter reads it; GermlineFilter reads -1.
     pub population_af: Option<Vec<f64>>,
     pub median_base_quality: Option<Vec<i32>>,
     pub median_mapping_quality: Option<Vec<i32>>,
@@ -131,6 +137,16 @@ pub struct Record {
     /// `ReadOrientationFilter.artifactProbability` per genotype, `None` for a record that is
     /// neither a SNP nor an MNP, which the filter answers with zero.
     pub read_orientation_posteriors: Option<Vec<f64>>,
+    /// What reading an annotation throws, beside the filter that reads it first. It is thrown when
+    /// that filter is asked, and the annotation is left empty here.
+    pub refusals: Vec<(&'static str, EngineError)>,
+}
+
+/// `AF` as every filter but MinAlleleFractionFilter reads it.
+fn missing_as_zero(fractions: &[f64]) -> Vec<f64> {
+    (fractions.iter())
+        .map(|one| if one.is_nan() { 0.0 } else { *one })
+        .collect()
 }
 
 impl Record {
@@ -159,13 +175,48 @@ impl Record {
         })
     }
 
+    /// `StrandArtifactFilter.calculateArtifactProbabilities`, empty without an `AS_SB_TABLE`.
+    ///
+    /// It removes the symbolic alleles from the TABLE itself, before anything is computed, so the
+    /// totals it sums exclude them. The indel sizes are NOT filtered with it, which is the pairing
+    /// hazard that module records.
+    pub fn strand_artifact_steps(
+        &self,
+        learned: &strand::LearnedParameters,
+    ) -> Result<Vec<strand::EStep>, EngineError> {
+        let Some(table) = &self.strand_bias_table else {
+            return Ok(Vec::new());
+        };
+        let symbolic = |index: usize| {
+            (index
+                .checked_sub(1)
+                .and_then(|index| self.alternates.get(index)))
+            .is_some_and(|alternate| alternate.allele.symbolic)
+        };
+        let entries: Vec<Vec<i32>> = (strand::parse_strand_bias_table(table)?.into_iter())
+            .enumerate()
+            .filter(|(index, _)| !symbolic(*index))
+            .map(|(_, entry)| entry)
+            .collect();
+        let sizes: Vec<i32> = (self.alternates.iter())
+            .map(|alternate| strand::indel_size(self.reference_length, alternate.allele))
+            .collect();
+        Ok(strand::calculate_artifact_probabilities(
+            &entries,
+            &sizes,
+            learned.strand_artifact_prior,
+            learned.alpha_strand,
+            learned.beta_strand,
+        )?)
+    }
+
     pub fn phased_genotypes(&self) -> Vec<PhasedGenotype> {
         self.genotypes
             .iter()
             .enumerate()
             .map(|(index, genotype)| PhasedGenotype {
                 tumor: genotype.tumor,
-                allele_fractions: self.allele_fractions[index].clone(),
+                allele_fractions: missing_as_zero(&self.allele_fractions[index]),
                 phasing_gt: self.phasing[index].0.clone(),
                 phasing_id: self.phasing[index].1.clone(),
             })
@@ -226,10 +277,67 @@ pub enum EngineError {
     },
 }
 
-fn refuse<E: std::fmt::Debug>(class: &'static str, error: E) -> EngineError {
+fn thrown(class: &'static str, message: impl Into<String>) -> EngineError {
     EngineError::Filter {
         class,
-        message: format!("{error:?}"),
+        message: message.into(),
+    }
+}
+
+impl From<AlleleDepthTooShort> for EngineError {
+    fn from(error: AlleleDepthTooShort) -> Self {
+        thrown(error.class(), error.message())
+    }
+}
+
+impl From<NonFiniteSum> for EngineError {
+    fn from(error: NonFiniteSum) -> Self {
+        thrown(error.class(), error.message())
+    }
+}
+
+impl From<hard::HardFilterError> for EngineError {
+    fn from(error: hard::HardFilterError) -> Self {
+        thrown(error.class(), error.message())
+    }
+}
+
+impl From<strand::StrandArtifactError> for EngineError {
+    fn from(error: strand::StrandArtifactError) -> Self {
+        let (class, message) = parts(&error);
+        thrown(class, message)
+    }
+}
+
+impl From<NormalArtifactError> for EngineError {
+    fn from(error: NormalArtifactError) -> Self {
+        match error {
+            NormalArtifactError::AlleleDepth(error) => error.into(),
+            NormalArtifactError::NonFiniteSum(error) => error.into(),
+            NormalArtifactError::MedianBaseQualityMissing => thrown(
+                "java.lang.IndexOutOfBoundsException",
+                "Index 0 out of bounds for length 0",
+            ),
+            NormalArtifactError::IndexOutOfRange { index, length } => thrown(
+                "java.lang.ArrayIndexOutOfBoundsException",
+                format!("Index {index} out of bounds for length {length}"),
+            ),
+            NormalArtifactError::NoTumorLogOdds => thrown(
+                "java.lang.IllegalArgumentException",
+                "array may not be empty",
+            ),
+            NormalArtifactError::NegativeBaseQuality(quality) => thrown(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "qual must be >= 0.0 but got {}",
+                    crate::tsv_table::java_double_to_string(f64::from(quality))
+                ),
+            ),
+            NormalArtifactError::Binomial(error) => {
+                let (class, message) = parts(&error);
+                thrown(class, message)
+            }
+        }
     }
 }
 
@@ -253,7 +361,16 @@ pub fn error_probabilities_by_filter(
             .chain([&READ_ORIENTATION_FILTER])
             .find(|filter| filter.class == class)
             .unwrap_or_else(|| panic!("no identity for {class}"));
-        let outcome = answer_for(model, haplotype, strand_learned, arguments, record, class)?;
+        let refusal = record.refusals.iter().find(|(filter, _)| *filter == class);
+        let outcome = match refusal {
+            // `NALOD` is read only for a normal that holds enough of the allele.
+            Some((_, refusal)) if class == "NormalArtifactFilter" => {
+                answer_for(model, haplotype, strand_learned, arguments, record, class)
+                    .map_err(|_| refusal.clone())?
+            }
+            Some((_, refusal)) => return Err(refusal.clone()),
+            None => answer_for(model, haplotype, strand_learned, arguments, record, class)?,
+        };
         let (kind, probabilities) = match outcome {
             FilterOutcome::Nothing => (FilterKind::PerAllele, Vec::new()),
             FilterOutcome::PerAllele(values) => (
@@ -324,7 +441,7 @@ fn answer_for(
                 &record.genotypes,
                 &alternates,
                 record.reference_length,
-            );
+            )?;
             if probabilities.is_empty() {
                 FilterOutcome::Nothing
             } else {
@@ -351,8 +468,7 @@ fn answer_for(
                     record.indel_lengths.as_deref(),
                     f64::from(arguments.min_median_mapping_quality),
                     arguments.long_indel_length,
-                )
-                .map_err(|error| refuse("java.lang.IndexOutOfBoundsException", error))?
+                )?
                 .into_iter()
                 .map(hard::error_probability)
                 .collect(),
@@ -367,47 +483,15 @@ fn answer_for(
                     .collect(),
             ),
         },
-        "StrandArtifactFilter" => match &record.strand_bias_table {
-            None => FilterOutcome::Nothing,
-            Some(table) => {
-                let parsed = strand::parse_strand_bias_table(table)
-                    .map_err(|error| refuse("java.lang.NumberFormatException", error))?;
-                // `StrandArtifactFilter` removes the symbolic alleles from the TABLE itself, before
-                // anything is computed, so the totals it sums exclude them. The indel sizes are NOT
-                // filtered with it, which is the pairing hazard that module records.
-                let table_entries: Vec<Vec<i32>> = parsed
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| {
-                        *index == 0
-                            || !record
-                                .alternates
-                                .get(index - 1)
-                                .map(|alternate| alternate.allele.symbolic)
-                                .unwrap_or(false)
-                    })
-                    .map(|(_, entry)| entry.clone())
-                    .collect();
-                let sizes: Vec<i32> = alternates
-                    .iter()
-                    .map(|alternate| strand::indel_size(record.reference_length, *alternate))
-                    .collect();
-                let steps = strand::calculate_artifact_probabilities(
-                    &table_entries,
-                    &sizes,
-                    strand_learned.strand_artifact_prior,
-                    strand_learned.alpha_strand,
-                    strand_learned.beta_strand,
-                )
-                .map_err(|error| refuse("java.lang.IllegalArgumentException", error))?;
-                let probabilities = strand::error_probabilities(&steps);
-                if probabilities.is_empty() {
-                    FilterOutcome::Nothing
-                } else {
-                    FilterOutcome::PerAllele(probabilities)
-                }
+        "StrandArtifactFilter" => {
+            let steps = record.strand_artifact_steps(strand_learned)?;
+            let probabilities = strand::error_probabilities(&steps);
+            if probabilities.is_empty() {
+                FilterOutcome::Nothing
+            } else {
+                FilterOutcome::PerAllele(probabilities)
             }
-        },
+        }
         "ContaminationFilter" => match &record.population_af {
             None => FilterOutcome::Nothing,
             Some(frequencies) => {
@@ -424,12 +508,7 @@ fn answer_for(
                     &alternates,
                     record.reference_length,
                 )
-                .map_err(|error| EngineError::Filter {
-                    class: error
-                        .class()
-                        .unwrap_or("java.lang.ArrayIndexOutOfBoundsException"),
-                    message: error.message().unwrap_or_else(|| format!("{error:?}")),
-                })?;
+                .map_err(|error| thrown(error.class(), error.message()))?;
                 if probabilities.is_empty() {
                     FilterOutcome::Nothing
                 } else {
@@ -440,8 +519,7 @@ fn answer_for(
         "StrictStrandBiasFilter" => match &record.strand_bias_table {
             None => FilterOutcome::Nothing,
             Some(table) => {
-                let parsed = strand::parse_strand_bias_table(table)
-                    .map_err(|error| refuse("java.lang.NumberFormatException", error))?;
+                let parsed = strand::parse_strand_bias_table(table)?;
                 let artifacts =
                     hard::strict_strand_artifacts(&parsed, arguments.min_reads_on_each_strand);
                 if artifacts.is_empty() {
@@ -475,7 +553,9 @@ fn answer_for(
                 .map(|(index, genotype)| GenotypeData {
                     tumor: genotype.tumor,
                     allele_depths: genotype.allele_depths.clone(),
-                    values: record.allele_fractions[index].clone(),
+                    values: (record.allele_fractions[index].iter())
+                        .map(|one| if one.is_nan() { 1.0 } else { *one })
+                        .collect(),
                 })
                 .collect();
             let gathered: Vec<Vec<f64>> =
@@ -499,18 +579,14 @@ fn answer_for(
                 &record.genotypes,
                 alternate_count + 1,
                 arguments.normal_pileup_p_value_threshold,
-            )
-            .map_err(|error| refuse("java.lang.IndexOutOfBoundsException", error))?;
+            )?;
             FilterOutcome::PerSite(*probabilities.first().unwrap_or(&0.0))
         }
         "NRatioFilter" => match record.n_count {
             None => FilterOutcome::PerSite(0.0),
             Some(count) => {
                 let depths =
-                    sum_ads_over_samples(alternate_count + 1, &record.genotypes, true, true)
-                        .map_err(|error| {
-                            refuse("java.lang.ArrayIndexOutOfBoundsException", error)
-                        })?;
+                    sum_ads_over_samples(alternate_count + 1, &record.genotypes, true, true)?;
                 FilterOutcome::PerSite(hard::error_probability(hard::n_ratio_is_artifact(
                     &depths,
                     count,
@@ -526,36 +602,31 @@ fn answer_for(
                 record.event_count_in_haplotype,
                 record.event_count_in_region,
             ) {
-                (Some(haplotype_count), Some(region_count)) => {
-                    FilterOutcome::PerSite(hard::error_probability(
-                        hard::clustered_events_is_artifact(
-                            &[haplotype_count],
-                            region_count,
-                            arguments.max_events_in_region,
-                            arguments.max_events_in_haplotype,
-                        )
-                        .map_err(|error| refuse("java.util.NoSuchElementException", error))?,
-                    ))
-                }
+                (Some(haplotype_count), Some(region_count)) => FilterOutcome::PerSite(
+                    hard::error_probability(hard::clustered_events_is_artifact(
+                        &[haplotype_count],
+                        region_count,
+                        arguments.max_events_in_region,
+                        arguments.max_events_in_haplotype,
+                    )?),
+                ),
                 _ => FilterOutcome::PerSite(0.0),
             }
         }
         "MultiallelicFilter" => match &record.tumor_log_10_odds {
             None => FilterOutcome::PerSite(0.0),
             Some(odds) => FilterOutcome::PerSite(hard::error_probability(
-                hard::multiallelic_is_artifact(Some(odds), arguments.num_alt_alleles_threshold)
-                    .map_err(|error| refuse("java.lang.NullPointerException", error))?,
+                hard::multiallelic_is_artifact(Some(odds), arguments.num_alt_alleles_threshold)?,
             )),
         },
         "FragmentLengthFilter" => match &record.median_fragment_length {
             None => FilterOutcome::PerSite(0.0),
-            Some(lengths) => FilterOutcome::PerSite(hard::error_probability(
-                hard::fragment_length_is_artifact(
+            Some(lengths) => {
+                FilterOutcome::PerSite(hard::error_probability(hard::fragment_length_is_artifact(
                     lengths,
                     f64::from(arguments.max_median_fragment_length_difference),
-                )
-                .map_err(|error| refuse("java.lang.IndexOutOfBoundsException", error))?,
-            )),
+                )?))
+            }
         },
         "PolymeraseSlippageFilter" => {
             let probabilities = slippage_error_probabilities(
@@ -568,9 +639,9 @@ fn answer_for(
                 arguments.min_slippage_length,
                 arguments.slippage_rate,
             )
-            .map_err(|error| EngineError::Filter {
-                class: error.class().unwrap_or("java.lang.NumberFormatException"),
-                message: error.message().unwrap_or_else(|| format!("{error:?}")),
+            .map_err(|error| {
+                let (class, message) = parts(&error);
+                thrown(class, message)
             })?;
             FilterOutcome::PerSite(*probabilities.first().unwrap_or(&0.0))
         }
@@ -600,7 +671,7 @@ fn answer_for(
         "FilteredHaplotypeFilter" => {
             let probabilities = haplotype
                 .error_probabilities(&record.phased_genotypes(), record.start, alternate_count)
-                .map_err(|error| refuse("java.util.NoSuchElementException", error))?;
+                .map_err(|error| thrown(error.class(), error.message()))?;
             FilterOutcome::PerSite(*probabilities.first().unwrap_or(&0.0))
         }
         "GermlineFilter" => {
@@ -609,18 +680,26 @@ fn answer_for(
             } else {
                 record.minor_allele_fractions.clone()
             };
+            let fractions: Vec<_> = (record.allele_fractions.iter())
+                .map(|fractions| missing_as_zero(fractions))
+                .collect();
+            let population_af: Option<Vec<f64>> = (record.population_af.as_ref()).map(|values| {
+                (values.iter())
+                    .map(|one| if *one == f64::INFINITY { -1.0 } else { *one })
+                    .collect()
+            });
             let probabilities = germline_error_probabilities(
                 model,
                 record.tumor_log_10_odds.as_deref(),
-                record.population_af.as_deref(),
+                population_af.as_deref(),
                 record.normal_log_10_odds.as_deref(),
                 &record.genotypes,
-                &record.allele_fractions,
+                &fractions,
                 &minor,
                 &alternates,
                 record.reference_length,
             )
-            .map_err(|error| refuse("java.lang.IllegalArgumentException", error))?;
+            .map_err(|error| thrown(error.class(), error.message()))?;
             FilterOutcome::PerSite(*probabilities.first().unwrap_or(&0.0))
         }
         other => panic!("no filter named {other}"),

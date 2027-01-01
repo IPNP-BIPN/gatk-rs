@@ -107,8 +107,12 @@ pub fn unclipped_start(record: &BamRecord) -> i32 {
     unclipped
 }
 
-/// `getUnclippedEnd`: the alignment end plus the soft and hard clips after it.
+/// `GATKRead.getUnclippedEnd`: the alignment end plus the soft and hard clips after it. As for
+/// [`unclipped_start`], the adapter answers the sentinel for an unmapped read, CIGAR or not.
 pub fn unclipped_end(record: &BamRecord) -> i32 {
+    if read::is_unmapped(record) {
+        return UNSET_POSITION;
+    }
     let trailing: i32 = record
         .cigar
         .elements
@@ -357,12 +361,11 @@ pub fn original_base_qualities(
 /// Returns `None` where the reference returns null, which is what makes the caller fall back to
 /// the flat default rather than to an empty array.
 fn indel_qualities(record: &BamRecord, tag: [u8; 2]) -> Option<Vec<u8>> {
-    match record.tags.get(htsjdk_bam::tag::Tag::new(&tag)) {
-        Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-            Some(text.bytes().map(|b| b.wrapping_sub(33)).collect())
-        }
-        _ => None,
-    }
+    // Read where the tags lie: the list a lookup decodes would be copied with the read from then on.
+    let tag = htsjdk_bam::tag::Tag::new(&tag);
+    (record.tags).with_str(tag, |text| {
+        text.map(|text| text.bytes().map(|b| b.wrapping_sub(33)).collect())
+    })
 }
 
 /// `ReadUtils.getBaseInsertionQualities`.
@@ -524,5 +527,79 @@ pub fn mate_start(read: &BamRecord) -> i32 {
         UNSET_POSITION
     } else {
         read.mate_alignment_start
+    }
+}
+
+/// What `ReadUtils.assertAttributeNameIsLegal` says of a name that is no tag's.
+pub fn illegal_attribute(name: &str) -> String {
+    format!(
+        "Read attribute {name} invalid: attribute names must be non-null two-character Strings \
+         matching the pattern /[A-Za-z][A-Za-z0-9]/"
+    )
+}
+
+/// The tag a name is, `ReadUtils.assertAttributeNameIsLegal` throwing at another.
+pub fn legal_tag(name: &str) -> htsjdk_bam::tag::Tag {
+    match name.as_bytes() {
+        &[first, second] if first.is_ascii_alphabetic() && second.is_ascii_alphanumeric() => {
+            htsjdk_bam::tag::Tag::new(&[first, second])
+        }
+        _ => crate::java_exception::throw(
+            "java.lang.IllegalArgumentException",
+            illegal_attribute(name),
+        ),
+    }
+}
+
+/// `GATKRead.getAttributeAsString` of a tag that is there: the value's `toString`, except a
+/// `byte[]`, which is decoded as UTF-8. `None` for the other arrays, whose `toString` is their
+/// address, `[S@1b6d3586`, which no run repeats.
+pub fn tag_text(value: &htsjdk_bam::tag::TagValue) -> Option<String> {
+    use htsjdk_bam::tag::TagValue;
+    match value {
+        TagValue::Str(text) => Some(text.clone()),
+        TagValue::Char(letter) => Some(char::from(*letter).to_string()),
+        TagValue::Int(number) => Some(number.to_string()),
+        TagValue::Float(number) => Some(htsjdk_bam::text::java_float_to_string(*number)),
+        TagValue::ByteArray { values, .. } => {
+            let bytes: Vec<u8> = values.iter().map(|value| *value as u8).collect();
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// [`tag_text`], refusing an array where GATK goes on with its address.
+pub fn tag_text_or_refuse(name: &str, value: &htsjdk_bam::tag::TagValue) -> String {
+    tag_text(value).unwrap_or_else(|| {
+        crate::java_exception::throw(
+            crate::java_exception::PORT_LIMITATION,
+            format!(
+                "tag {name} is an array, of which GATK writes the address, which no run repeats. \
+                 This message is the port's own and not GATK's."
+            ),
+        )
+    })
+}
+
+#[cfg(test)]
+mod unclipped_tests {
+    use super::*;
+
+    /// An unmapped read placed at its mate keeps its CIGAR in a BAM (`35M66S` at flag 181 in
+    /// GATK's CompareDuplicatesSpark resources); the adapter still answers `UNSET_POSITION`.
+    #[test]
+    fn an_unmapped_read_has_no_unclipped_end_whatever_its_cigar() {
+        let mut record = BamRecord {
+            flags: read::flags::READ_UNMAPPED | read::flags::READ_REVERSE_STRAND,
+            reference_index: 0,
+            alignment_start: 1000158,
+            cigar: htsjdk_bam::text_parse::parse_cigar("35M66S").expect("a cigar"),
+            ..BamRecord::default()
+        };
+        assert_eq!(unclipped_end(&record), UNSET_POSITION);
+        assert_eq!(unclipped_start(&record), UNSET_POSITION);
+        record.flags = read::flags::READ_REVERSE_STRAND;
+        assert_eq!(unclipped_end(&record), 1000158 + 35 - 1 + 66);
     }
 }

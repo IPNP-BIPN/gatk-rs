@@ -147,7 +147,7 @@ public class PrintDistantMatesDump {
             return;
         }
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(output.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(output)) {
             for (final SAMRecord record : reader) {
                 System.out.printf("reads\t%s\t%s\t%s\t%d\t%s\t%d\t%s\t%d\t%s\t%s\t%s%n",
                         tool, label, record.getReadName(), record.getFlags(),
@@ -170,7 +170,7 @@ public class PrintDistantMatesDump {
      */
     static void roundTrip(final Path bam) throws Exception {
         try (final SamReader reader = SamReaderFactory.makeDefault()
-                .validationStringency(ValidationStringency.SILENT).open(bam.toFile())) {
+                .validationStringency(ValidationStringency.SILENT).open(bam)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMRecord record : reader) {
                 final GATKRead read = new SAMRecordToGATKReadAdapter(record.deepCopy());
@@ -268,7 +268,7 @@ public class PrintDistantMatesDump {
     static void buildFixture(final File file) {
         final SAMFileHeader header = fixtureHeader();
         try (final SAMFileWriter writer =
-                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file)) {
+                new SAMFileWriterFactory().setCreateIndex(true).makeBAMWriter(header, true, file.toPath())) {
             // r0: passes everything, mate on the other contig, and carries an NM.
             writer.addAlignment(read(header, "r0", "chr1", 100, "chr2", 600, 3, 0));
             // r1: mate ten bases away, so MATE_DISTANT rejects it at the default threshold and
@@ -362,7 +362,7 @@ public class PrintDistantMatesDump {
         String commandLine = "";
         try (final SamReader reader = SamReaderFactory.makeDefault()
                 .validationStringency(ValidationStringency.SILENT)
-                .open(output.toFile())) {
+                .open(output)) {
             final SAMFileHeader header = reader.getFileHeader();
             for (final SAMProgramRecord record : header.getProgramRecords()) {
                 if (record.getCommandLine() != null) {

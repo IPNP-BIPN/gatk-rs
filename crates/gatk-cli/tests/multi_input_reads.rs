@@ -14,7 +14,12 @@
 //!    its tags in tag order, a renamed id followed, and an id its input's header lacks dropped (so
 //!    the wellformed filter drops the read);
 //!  * **the order of the inputs**, which decides who keeps an id;
-//!  * **and the refusal** of a program whose `PP` names no program.
+//!  * **the refusal** of a program whose `PP` names no program;
+//!  * **inputs whose dictionaries differ**: the merged dictionary, the order by its places, a tie
+//!    decided by the mate's index in each input's own dictionary, a read placed on its mate's contig,
+//!    an interval asked of the inputs whose contig it ends within, and the refusal of contigs in two
+//!    orders;
+//!  * **and inputs in no common order**, which are counted all the same, `SO:unknown` excepted.
 
 use gatk_corpus as corpus;
 
@@ -60,9 +65,14 @@ fn several_inputs_merge_as_the_reference_merges_them() {
     let dir = std::env::temp_dir().join("gatk-cli-multi-input-reads");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
-    let a = write_bam(&dir, &section(&text, "sam", "a"), "a");
-    let b = write_bam(&dir, &section(&text, "sam", "b"), "b");
-    let orphan = write_bam(&dir, &section(&text, "sam", "orphan"), "orphan");
+    let bam = |name| write_bam(&dir, &section(&text, "sam", name), name);
+    let (a, b, orphan) = (bam("a"), bam("b"), bam("orphan"));
+    let (c12, d23, c123, d31) = (bam("c12"), bam("d23"), bam("c123"), bam("d31"));
+    let (short, stray) = (bam("short"), bam("stray"));
+    let (unsorted, unknown) = (bam("unsorted"), bam("unknown"));
+    // As SAM text: the writer of the BAMs would put a known order in place of the word.
+    let word = dir.join("word.sam").to_string_lossy().to_string();
+    std::fs::write(&word, section(&text, "sam", "word")).expect("the SAM file");
     let shown = dir.to_string_lossy().to_string();
     let interval = ["-L", "chr1:150-420"];
     let cases: Vec<(&str, Vec<&str>, &[&str])> = vec![
@@ -70,6 +80,27 @@ fn several_inputs_merge_as_the_reference_merges_them() {
         ("ba", vec![&b, &a], &[]),
         ("ab-interval", vec![&a, &b], &interval),
         ("orphan", vec![&a, &orphan], &[]),
+        ("contigs", vec![&c12, &d23], &[]),
+        ("contigs-swapped", vec![&d23, &c12], &[]),
+        ("contigs-three", vec![&d23, &c123, &c12], &[]),
+        (
+            "contigs-interval",
+            vec![&c12, &d23],
+            &["-L", "chr2:190-260", "-L", "chr3:1-45"],
+        ),
+        (
+            "contigs-unmapped",
+            vec![&c12, &d23],
+            &["-L", "chr3", "-L", "unmapped"],
+        ),
+        ("contigs-order", vec![&c123, &d31], &[]),
+        ("lengths", vec![&c12, &short], &[]),
+        (
+            "lengths-interval",
+            vec![&c12, &short],
+            &["-L", "chr1:290-460"],
+        ),
+        ("stray", vec![&c12, &stray], &[]),
     ];
     for (case, inputs, extra) in &cases {
         let output = dir.join(format!("out-{case}.bam"));
@@ -107,13 +138,32 @@ fn several_inputs_merge_as_the_reference_merges_them() {
             .replace(&shown, "<dir>");
         assert_eq!(sam, section(&text, "out", case), "{case}");
     }
-    for (case, extra) in [("ab", &[][..]), ("ab-interval", &interval[..])] {
+    let counts = [
+        ("ab", [&a, &b], &[][..]),
+        ("ab-interval", [&a, &b], &interval[..]),
+        ("stray", [&c12, &stray], &[]),
+        ("unsorted", [&c123, &unsorted], &[]),
+        ("unsorted-unknown", [&unsorted, &unknown], &[]),
+        ("unknown", [&unknown, &unknown], &[]),
+        ("unknown-word", [&unknown, &word], &[]),
+    ];
+    for (case, inputs, extra) in counts {
         let mut args = vec!["CountReads".to_string()];
-        for input in [&a, &b] {
+        for input in inputs {
             args.extend(["--input".to_string(), input.to_string()]);
         }
         args.extend(extra.iter().map(|arg| arg.to_string()));
         let outcome = gatk_cli::run(&args);
+        if case.starts_with("unknown") {
+            let refusal = (text.lines())
+                .find_map(|line| line.strip_prefix(&format!("error\t{case}\t")))
+                .and_then(|refusal| refusal.split_once(':'));
+            let (class, message) = refusal.expect("a class and a message");
+            assert_eq!(outcome.status, 3, "count {case}");
+            let answered = outcome.stderr.contains(class) && outcome.stderr.contains(message);
+            assert!(answered, "{}", outcome.stderr);
+            continue;
+        }
         assert_eq!(outcome.status, 0, "count {case}: {}", outcome.stderr);
         let expected = text
             .lines()

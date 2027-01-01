@@ -12,11 +12,11 @@
 //! position it does not contain. For a BED it is the interval's own end, and the START is
 //! one-based where the file's is zero-based.
 //!
-//! # A line that cannot be read is skipped, not refused
+//! # A line that cannot be read is skipped here, where htsjdk refuses it
 //!
-//! A header, a blank line, a `track` line, a row with too few columns and a position that is not a
-//! number all produce no feature and no error. The codec's own `decodeLoc` returns null for them
-//! and Tribble asks for the next line.
+//! A header, a blank line and a `track` line hold no feature. A row with too few columns or a
+//! position that is not a number holds none either here, which is for records the port wrote
+//! itself; [`crate::index_feature_file`] reads a file as the codecs do, refusals included.
 //!
 //! # Where this belongs
 //!
@@ -39,6 +39,11 @@ pub enum Codec {
 
 /// `VCFCodec.VCF4_MAGIC_HEADER`, which `canDecode` compares the file's first bytes with.
 pub const VCF4_MAGIC_HEADER: &str = "##fileformat=VCFv4";
+
+/// Whether `VCF3Codec` is the codec of the file at `path`.
+pub fn is_vcf3(path: &str) -> bool {
+    file_head(path).is_some_and(|head| gatk_engine::vcf3::can_decode(&head))
+}
 
 /// `FeatureManager.getCodecForFile`, for the two formats this port reads.
 ///
@@ -66,7 +71,7 @@ pub fn codec_for(path: &str) -> Option<Codec> {
 // shortcut: a VCF named `.bed` takes the VCF codec where GATK refuses it as claimed by two
 // codecs, upgrade if that refusal is ever needed.
 pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
-    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) {
+    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) || gatk_engine::vcf3::can_decode(head) {
         Some(Codec::Vcf)
     } else if codec_by_name(file_name) == Some(Codec::Bed) {
         Some(Codec::Bed)
@@ -84,7 +89,7 @@ fn codec_by_name(file_name: &str) -> Option<Codec> {
     // its features are the VCF codec's; only an index of the file needs its own offsets.
     if stripped.ends_with(".vcf") || file_name.ends_with(".bcf") {
         Some(Codec::Vcf)
-    } else if stripped.ends_with(".bed") {
+    } else if htsjdk_tribble::bed::can_decode(file_name) {
         Some(Codec::Bed)
     } else {
         None
@@ -133,7 +138,7 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
     // The first eight columns are all either codec reads, so the rest are never split.
     let mut columns: [&str; 8] = [""; 8];
     let mut count = 0;
-    for column in trimmed.split('\t').take(8) {
+    for column in gatk_engine::vcf_text::columns(trimmed).take(8) {
         columns[count] = column;
         count += 1;
     }
@@ -151,30 +156,62 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
                 end,
             })
         }
+        // Its fields part at a tab or at a run of spaces, which the shared codec knows.
         Codec::Bed => {
-            if count < 3 {
-                return None;
-            }
-            let start: i32 = columns[1].parse().ok()?;
-            let end: i32 = columns[2].parse().ok()?;
-            // BEDCodec turns a half-open zero-based interval into a closed one-based one.
+            use htsjdk_tribble::bed::{decode, StartOffset};
+            let feature = decode(trimmed, StartOffset::One).ok()??;
             Some(Feature {
-                contig: columns[0].to_string(),
-                start: start + 1,
-                end,
+                contig: feature.contig,
+                start: feature.start,
+                end: feature.end,
             })
         }
     }
 }
 
 fn end_attribute(info: &str) -> Option<i32> {
-    info.split(';')
-        .find_map(|field| field.strip_prefix("END="))
-        .and_then(|value| value.parse().ok())
+    gatk_engine::vcf_text::end_value(info).and_then(|value| value.parse().ok())
+}
+
+/// `VCFHeader.checkForDeprecatedGenotypeLikelihoodsKey`: a header that declares `GL` and no `PL`
+/// declares `PL` last, the key htsjdk holds a genotype's likelihoods under.
+///
+/// Here and not in htsjdk-rs's reader, where decision 0056 stops new work.
+///
+/// shortcut: a malformed record of a text read whole is then said to be one line further; count the
+/// added line out of the message if a refusal is ever compared to the line number.
+pub fn declare_pl(mut text: String) -> String {
+    let (mut end, mut gl, mut pl) = (0, false, false);
+    for line in text
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("##"))
+    {
+        end += line.len();
+        gl |= line.starts_with("##FORMAT=<ID=GL,");
+        pl |= line.starts_with("##FORMAT=<ID=PL,");
+    }
+    if gl && !pl {
+        text.insert_str(
+            end,
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized, Phred-scaled \
+             likelihoods for genotypes as defined in the VCF specification\">\n",
+        );
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bed_line_parts_at_a_run_of_spaces_too() {
+        let feature = super::feature_of_line("20  10022000    10026000    2", super::Codec::Bed);
+        let feature = feature.expect("a feature");
+        assert_eq!(
+            (feature.contig.as_str(), feature.start, feature.end),
+            ("20", 10_022_001, 10_026_000)
+        );
+    }
+
     /// `BCF2Codec.canDecode` reads the raw magic: an uncompressed BCF 2.x is claimed whatever its
     /// name, and a BCF 1 is not.
     #[test]

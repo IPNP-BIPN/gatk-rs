@@ -179,8 +179,9 @@ def overlay(fat, layers, out):
     for layer in layers:
         with zipfile.ZipFile(layer) as z:
             for info in z.infolist():
-                # Root-level resources (Picard's log4j2.xml) are the fat jar's to keep.
-                if info.filename.startswith("META-INF/") or info.is_dir() or "/" not in info.filename:
+                # Root-level resources (Picard's log4j2.xml) are the fat jar's to keep. The folders'
+                # own entries come along: without them Barclay finds no codec and no tool in a package.
+                if info.filename.startswith("META-INF/") or "/" not in info.filename:
                     continue
                 replaced.add(info.filename.split("/", 1)[0] + "/")
                 entries.append((info, z.read(info)))

@@ -343,6 +343,12 @@ fn a_period_with_no_data_is_one_group() {
     );
 }
 
+#[test]
+fn a_table_rounds_the_digits_half_up() {
+    // What GATK 4.7.0.0 writes with `--gop-values 10:.125:50`.
+    assert_eq!(row(&[17.875, 15.125, 5.0]), "17.88  15.13   5.00");
+}
+
 /// The search settles on a group, and the estimation is monotone across the row.
 #[test]
 fn the_estimation_is_monotone_across_the_row() {

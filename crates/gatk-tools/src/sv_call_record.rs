@@ -617,7 +617,7 @@ fn type_name(sv_type: SvType) -> &'static str {
 }
 
 /// `new SimpleInterval(String)`, for the one shape a complex interval takes.
-fn simple_interval(text: &str) -> Result<(String, i32, i32), SvRecordError> {
+pub(crate) fn simple_interval(text: &str) -> Result<(String, i32, i32), SvRecordError> {
     let unparseable = |message: String| SvRecordError::ComplexIntervalUnparseable { message };
     if text.is_empty() {
         return Err(unparseable("str should not be empty".to_string()));

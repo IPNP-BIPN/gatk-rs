@@ -287,16 +287,15 @@ pub fn reverse_complement(bases: &[u8]) -> Vec<u8> {
     bases
         .iter()
         .rev()
-        .map(|base| match *base {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'a' => b't',
-            b't' => b'a',
-            b'c' => b'g',
-            b'g' => b'c',
-            other => other,
+        .map(|base| {
+            // In either case A and T differ by 0x15, C and G by 0x04. Without a choice the
+            // compiler turns sixteen bases round at once.
+            let upper = base & !0x20;
+            let (at, cg) = (
+                upper == b'A' || upper == b'T',
+                upper == b'C' || upper == b'G',
+            );
+            base ^ (u8::from(at) * 0x15) ^ (u8::from(cg) * 0x04)
         })
         .collect()
 }
@@ -374,27 +373,18 @@ pub fn detect_false_snp(haplotype: &[u8], read: &[u8]) -> Result<usize, Thrown> 
     Ok(0)
 }
 
-/// `buildHaplotypeKey`: the sequence's key in the flow order the read was synthesised in, its
-/// leading zero flows dropped, and zeros prepended for the flows between the order's first `T` and
-/// the sequence's first base, unless that base is a `T` or an `N`.
-pub fn haplotype_key(
-    sequence: &[u8],
-    flow_order: &str,
-    reversed: bool,
-) -> Result<Vec<i32>, Thrown> {
-    let seq = oriented(sequence, reversed);
-    check_haplotype(&seq)?;
-    let order = if reversed {
-        String::from_utf8_lossy(&reverse_complement(flow_order.as_bytes())).into_owned()
-    } else {
-        flow_order.to_string()
-    };
-    let haplotype = crate::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype::new(&seq, &order)
+/// `buildHaplotypeKey`: the sequence's key in the flow order the read was synthesised in, both
+/// [`oriented`] as the read was, its leading zero flows dropped, and zeros prepended for the flows
+/// between the order's first `T` and the sequence's first base, unless that base is a `T` or an
+/// `N`.
+pub fn haplotype_key(seq: &[u8], order: &str) -> Result<Vec<i32>, Thrown> {
+    check_haplotype(seq)?;
+    let haplotype = crate::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype::new(seq, order)
         .ok_or_else(|| Thrown {
             class: "org.broadinstitute.hellbender.exceptions.GATKException",
             message: format!(
                 "baseArrayToKey periodGuard tripped, on {}, flowOrder: {order} This probably indicates the presence of a base (value) in the sequence that is not included in the provided flow order",
-                String::from_utf8_lossy(&seq)
+                String::from_utf8_lossy(seq)
             ),
         })?;
     let mut key: &[i32] = &haplotype.key;
@@ -436,20 +426,14 @@ pub fn consensus_key(a: &[i32], b: &[i32]) -> Vec<i32> {
         .collect()
 }
 
-/// `flowKeyAsCsvString(key)`: the values comma-joined inside quotes.
-pub fn key_csv(key: &[i32]) -> String {
-    let joined: Vec<String> = key.iter().map(|v| v.to_string()).collect();
-    format!("\"{}\"", joined.join(","))
-}
-
-/// `flowKeyAsCsvString(key, seq, flowOrder)`: the read's key with its leading zero flows dropped
-/// and zeros written for the flows from the order's first `T` to the read's first base.
-pub fn read_key_csv(key: &[i32], sequence: &[u8], flow_order: &[u8]) -> Result<String, Thrown> {
+/// What `flowKeyAsCsvString(key, seq, flowOrder)` prints: the read's key with its leading zero
+/// flows dropped and zeros for the flows from the order's first `T` to the read's first base.
+pub fn read_key(key: &[i32], sequence: &[u8], flow_order: &[u8]) -> Result<Vec<i32>, Thrown> {
     let mut key: &[i32] = key;
     while *key.first().ok_or_else(|| out_of_bounds(0, 0))? == 0 {
         key = &key[1..];
     }
-    let mut out = String::from("\"");
+    let mut out = Vec::with_capacity(key.len() + flow_order.len());
     let first = *sequence.first().ok_or_else(|| Thrown {
         class: "java.lang.StringIndexOutOfBoundsException",
         message: "index 0, length 0".to_string(),
@@ -464,12 +448,10 @@ pub fn read_key_csv(key: &[i32], sequence: &[u8], flow_order: &[u8]) -> Result<S
             offset += 1;
         }
         while flow_order[offset] != first {
-            out.push_str("0,");
+            out.push(0);
             offset = (offset + 1) % flow_order.len();
         }
     }
-    let joined: Vec<String> = key.iter().map(|v| v.to_string()).collect();
-    out.push_str(&joined.join(","));
-    out.push('"');
+    out.extend_from_slice(key);
     Ok(out)
 }

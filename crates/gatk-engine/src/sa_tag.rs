@@ -31,6 +31,7 @@
 //! that already claimed a piece keeps that claim ahead of its new siblings. And the primary is
 //! never un-marked: a read that arrives already carrying 0x800 keeps it.
 
+use crate::read_utils::tag_text_or_refuse;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -101,7 +102,7 @@ impl SaRead {
             cigar: record.cigar.to_text(),
             mapq: record.mapping_quality.to_string(),
             nm: match record.tags.get(Tag::new(b"NM")) {
-                Some(value) => attribute_as_string(value),
+                Some(value) => tag_text_or_refuse("NM", value),
                 None => "*".to_string(),
             },
         }
@@ -165,7 +166,7 @@ impl SaTagBuilder {
     /// The builder for a read, with its existing SA tag already parsed.
     pub fn new(record: &BamRecord, header: &SamHeader) -> Result<SaTagBuilder, SaTagError> {
         let units = match record.tags.get(SA_TAG) {
-            Some(value) => parse_tag(&attribute_as_string(value))?,
+            Some(value) => parse_tag(&tag_text_or_refuse("SA", value))?,
             None => Vec::new(),
         };
         Ok(SaTagBuilder {
@@ -238,6 +239,10 @@ pub fn parse_tag(tag: &str) -> Result<Vec<SaRead>, SaTagError> {
     // Java's `split(";")` drops trailing empty strings, so the `;` every unit ends with does not
     // produce a seventh, empty unit.
     let mut units = Vec::new();
+    // `"".split(";")` is one empty string, which is no unit.
+    if tag.is_empty() {
+        return Err(SaTagError::Unit(String::new()));
+    }
     for piece in split_dropping_trailing(tag, ';') {
         units.push(SaRead::parse(piece)?);
     }
@@ -254,48 +259,79 @@ pub fn set_reads_as_supplemental(
     supplemental: &mut [BamRecord],
     header: &SamHeader,
 ) -> Result<(), SaTagError> {
-    let mut builders = Vec::with_capacity(supplemental.len() + 1);
-    builders.push(SaTagBuilder::new(primary, header)?);
-
     for record in supplemental.iter_mut() {
         record.flags |= flags::SUPPLEMENTARY_ALIGNMENT;
-        builders.push(SaTagBuilder::new(record, header)?);
     }
-
-    let snapshot = builders.clone();
-    for (i, builder) in builders.iter_mut().enumerate() {
-        for (j, other) in snapshot.iter().enumerate() {
-            if i != j {
-                builder.add_tag(other);
+    // A [`SaTagBuilder`] for each read, as text: the units it claims already, and where its own unit
+    // is among everyone's, the first read's in front.
+    let mut units = String::new();
+    let mut builders = Vec::with_capacity(supplemental.len() + 1);
+    for record in std::iter::once(&*primary).chain(&*supplemental) {
+        let claims: String = match record.tags.find(SA_TAG) {
+            Some(value) => {
+                let claimed = parse_tag(&tag_text_or_refuse("SA", &value))?;
+                claimed.iter().map(SaRead::to_text).collect()
             }
-        }
+            None => String::new(),
+        };
+        let start = units.len();
+        push_unit(&mut units, record, header);
+        builders.push((claims, start..units.len()));
     }
 
-    let mut iter = builders.iter();
-    if let Some(builder) = iter.next() {
-        builder.set_sa_tag(primary);
-    }
-    for (builder, record) in iter.zip(supplemental.iter_mut()) {
-        builder.set_sa_tag(record);
+    let others = builders[0].1.end;
+    // No other read can be a primary one here.
+    let leads = primary.flags & flags::SUPPLEMENTARY_ALIGNMENT == 0;
+    let records = std::iter::once(primary).chain(supplemental);
+    for (record, (claims, own)) in records.zip(builders) {
+        let first = if own.start == 0 { "" } else { &units[..others] };
+        let (before, after) = if leads { (first, "") } else { ("", first) };
+        let mut tag = String::with_capacity(claims.len() + units.len());
+        tag.extend([before, &claims, after]);
+        tag.extend([&units[others..own.start.max(others)], &units[own.end..]]);
+        if !tag.is_empty() {
+            record.tags.insert(SA_TAG, TagValue::Str(tag));
+        }
     }
     Ok(())
 }
 
-/// `GATKRead.getAttributeAsString`, for the two value kinds an SA or NM tag can hold.
-fn attribute_as_string(value: &TagValue) -> String {
-    match value {
-        TagValue::Str(text) => text.clone(),
-        TagValue::Int(number) => number.to_string(),
-        TagValue::Char(byte) => (*byte as char).to_string(),
-        TagValue::Float(number) => number.to_string(),
-        // A byte array is decoded as text rather than printed as an object, which is the one case
-        // the adapter special-cases.
-        TagValue::ByteArray { values, .. } => {
-            String::from_utf8_lossy(&values.iter().map(|&v| v as u8).collect::<Vec<_>>())
-                .into_owned()
-        }
-        other => format!("{other:?}"),
+/// The text of [`SaRead::from_record`], added to `text`.
+fn push_unit(text: &mut String, record: &BamRecord, header: &SamHeader) {
+    text.push_str(contig_of(record, header).unwrap_or("*"));
+    text.push(',');
+    push_number(text, record.alignment_start.into());
+    text.push_str(match record.flags & flags::READ_REVERSE_STRAND {
+        0 => ",+,",
+        _ => ",-,",
+    });
+    if record.cigar.elements.is_empty() {
+        text.push('*');
     }
+    for element in &record.cigar.elements {
+        push_number(text, element.length.into());
+        text.push(char::from(element.op.to_char()));
+    }
+    text.push(',');
+    push_number(text, record.mapping_quality.into());
+    text.push(',');
+    match record.tags.find(Tag::new(b"NM")) {
+        Some(value) => text.push_str(&tag_text_or_refuse("NM", &value)),
+        None => text.push('*'),
+    }
+    text.push(';');
+}
+
+/// A number's digits, without the formatter: a family of pieces has a dozen of them or more.
+fn push_number(text: &mut String, number: i64) {
+    if number < 0 {
+        text.push('-');
+        return push_number(text, -number);
+    }
+    if number > 9 {
+        push_number(text, number / 10);
+    }
+    text.push(char::from(b'0' + (number % 10) as u8));
 }
 
 /// The contig `read.getContig()` resolves to, or none.
@@ -364,6 +400,77 @@ fn matches_cigar_pattern(cigar: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tags of a family against those its builders make, claims and a first read that is
+    /// supplementary itself among them.
+    #[test]
+    fn a_family_is_tagged_as_its_builders_would_tag_it() {
+        use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
+        let mut header = SamHeader::default();
+        for name in ["chr1", "chr2"] {
+            let sequence = htsjdk_bam::header::SequenceRecord::new(name, 1000);
+            header.sequences.push(sequence);
+        }
+        let read = |i: i32| {
+            let element = |length, op| CigarElement { length, op };
+            let mut record = BamRecord {
+                reference_index: i % 3 - 1,
+                alignment_start: 10 * i - 5,
+                mapping_quality: 60 - i as u8,
+                flags: if i % 2 == 0 {
+                    flags::READ_REVERSE_STRAND
+                } else {
+                    0
+                },
+                ..BamRecord::default()
+            };
+            if i != 3 {
+                let elements = vec![element(5 + i as u32, Op::M), element(120, Op::S)];
+                record.cigar = Cigar::new(elements);
+            }
+            if i > 1 {
+                let edits = TagValue::Int(i64::from(i));
+                record.tags.insert(Tag::new(b"NM"), edits);
+            }
+            record
+        };
+        let claim = |record: &mut BamRecord, text: &str| {
+            record.tags.insert(SA_TAG, TagValue::Str(text.to_string()));
+        };
+        for case in 0..16 {
+            let mut family: Vec<BamRecord> = (0..1 + case % 5).map(read).collect();
+            if case % 2 == 1 {
+                family[0].flags |= flags::SUPPLEMENTARY_ALIGNMENT;
+            }
+            if case % 3 == 1 {
+                claim(&mut family[0], "chr2,7,x,4M,9,;chr1,8,-,*,*,2;");
+            }
+            if case % 4 == 2 {
+                let last = family.len() - 1;
+                claim(&mut family[last], "chr1,1,+,1M,1,1");
+            }
+
+            let mut expected = family.clone();
+            for record in &mut expected[1..] {
+                record.flags |= flags::SUPPLEMENTARY_ALIGNMENT;
+            }
+            let builder = |record| SaTagBuilder::new(record, &header).expect("a tag that parses");
+            let builders: Vec<SaTagBuilder> = expected.iter().map(builder).collect();
+            for (i, record) in expected.iter_mut().enumerate() {
+                let mut own = builders[i].clone();
+                for (j, other) in builders.iter().enumerate() {
+                    if i != j {
+                        own.add_tag(other);
+                    }
+                }
+                own.set_sa_tag(record);
+            }
+
+            let (first, others) = family.split_first_mut().expect("a read");
+            set_reads_as_supplemental(first, others, &header).expect("tags that parse");
+            assert_eq!(family, expected, "case {case}");
+        }
+    }
 
     #[test]
     fn the_split_keeps_a_trailing_empty_field() {
