@@ -6,10 +6,10 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::Thrown;
+use gatk_tools::sam_output::in_batches;
 use gatk_tools::set_nm_md_and_uq_tags::{check_sort_order, fix_record, Arguments};
 use htsjdk_bam::fasta::ReferenceSequence;
 use htsjdk_bam::fasta_index::{IndexedFasta, PositionalFile};
-use htsjdk_bam::record::BamRecord;
 
 use super::gather_bam_files::{read_reads, write_reads};
 use super::{assert_readable, assert_writable, thrown};
@@ -28,11 +28,38 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let source = read_reads(parser, &input)?;
     check_sort_order(source.header().attributes.get("SO"))
         .map_err(|error| thrown(error.java_class(), error.message()))?;
-    let mut contigs = Contigs::open(&reference)?;
-    let records = source.records_all().map_err(reads_traversal_error)?;
-    write_reads(parser, &output, source.header(), records, |record| {
-        contigs.fix(record, &arguments)
-    })?;
+    let (mut indexed, whole) = open(&reference)?;
+    let is_indexed = indexed.is_some();
+    let reads = source.records_all().map_err(reads_traversal_error)?;
+    in_batches(
+        reads.undecoded(true),
+        None,
+        |read, held: &Held| {
+            let index = held.as_ref().map(|(index, _)| *index);
+            is_indexed && read.flags & READ_UNMAPPED == 0 && index != Some(read.reference_index)
+        },
+        |read| {
+            let fasta = indexed.as_mut().expect("asked for only then");
+            contig(fasta, read.reference_index).map(Some)
+        },
+        |read, held| {
+            if read.flags & READ_UNMAPPED == 0 {
+                let bases = match held {
+                    Some((_, bases)) => bases,
+                    None => {
+                        &usize::try_from(read.reference_index)
+                            .ok()
+                            .and_then(|index| whole.get(index))
+                            .ok_or_else(|| missing(read.reference_index))?
+                            .bases
+                    }
+                };
+                fix_record(read, bases, &arguments);
+            }
+            Ok(true)
+        },
+        |records, refusal| write_reads(parser, &output, source.header(), records, |_| refusal()),
+    )?;
     Ok(0)
 }
 
@@ -57,52 +84,38 @@ fn fasta_refused(reference: &str, error: htsjdk_bam::fasta::FastaError) -> Throw
     thrown("htsjdk.samtools.SAMException", message)
 }
 
-/// `ReferenceSequenceFileWalker`, which hands contigs over by INDEX and holds the last one.
-enum Contigs {
-    /// A FASTA with its `.fai`, and the contig held.
-    Indexed(IndexedFasta<PositionalFile>, Option<(usize, Vec<u8>)>),
-    Whole(Vec<ReferenceSequence>),
+const READ_UNMAPPED: u16 = 0x4;
+
+/// What `ReferenceSequenceFileWalker` holds of a FASTA with its `.fai`: the last contig it was asked
+/// for, by INDEX.
+type Held = Option<(i32, Vec<u8>)>;
+
+/// The reference, by its `.fai`, or else all of its contigs.
+#[allow(clippy::type_complexity)]
+fn open(
+    reference: &str,
+) -> Result<(Option<IndexedFasta<PositionalFile>>, Vec<ReferenceSequence>), Thrown> {
+    if let Ok(fasta) = IndexedFasta::open(std::path::Path::new(reference)) {
+        return Ok((Some(fasta), Vec::new()));
+    }
+    htsjdk_bam::fasta::read_fasta_file(reference)
+        .map(|contigs| (None, contigs))
+        .map_err(|error| fasta_refused(reference, error))
 }
 
-impl Contigs {
-    fn open(reference: &str) -> Result<Contigs, Thrown> {
-        if let Ok(fasta) = IndexedFasta::open(std::path::Path::new(reference)) {
-            return Ok(Contigs::Indexed(fasta, None));
-        }
-        htsjdk_bam::fasta::read_fasta_file(reference)
-            .map(Contigs::Whole)
-            .map_err(|error| fasta_refused(reference, error))
-    }
+fn refused(message: String) -> Thrown {
+    thrown("htsjdk.samtools.SAMException", message)
+}
 
-    fn fix(&mut self, record: &mut BamRecord, arguments: &Arguments) -> Result<(), Thrown> {
-        if record.flags & 0x4 != 0 {
-            return Ok(());
-        }
-        let refused = |message| thrown("htsjdk.samtools.SAMException", message);
-        let missing = || {
-            refused(format!(
-                "No reference sequence for index {}",
-                record.reference_index
-            ))
-        };
-        let index = usize::try_from(record.reference_index).map_err(|_| missing())?;
-        let bases = match self {
-            Contigs::Whole(contigs) => &contigs.get(index).ok_or_else(missing)?.bases,
-            Contigs::Indexed(fasta, held) => {
-                if held.as_ref().is_none_or(|(at, _)| *at != index) {
-                    let entry = fasta.index().entries.get(index).ok_or_else(missing)?;
-                    let (name, size) = (entry.name.clone(), entry.size as i64);
-                    // The one held goes before the next is read.
-                    *held = None;
-                    let bases = fasta
-                        .query(&name, 1, size)
-                        .map_err(|error| refused(error.message()))?;
-                    *held = Some((index, bases));
-                }
-                &held.as_ref().expect("the contig just read").1
-            }
-        };
-        fix_record(record, bases, arguments);
-        Ok(())
-    }
+fn missing(index: i32) -> Thrown {
+    refused(format!("No reference sequence for index {index}"))
+}
+
+fn contig(fasta: &mut IndexedFasta<PositionalFile>, index: i32) -> Result<(i32, Vec<u8>), Thrown> {
+    let entry = usize::try_from(index).ok();
+    let entry = entry.and_then(|index| fasta.index().entries.get(index));
+    let entry = entry.ok_or_else(|| missing(index))?;
+    let (name, size) = (entry.name.clone(), entry.size as i64);
+    let bases = fasta.query(&name, 1, size);
+    Ok((index, bases.map_err(|error| refused(error.message()))?))
 }

@@ -15000,7 +15000,14 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
         };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_to(
-            path, &source, &options, &filter, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
         .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, refused))
     })
@@ -15126,7 +15133,14 @@ pub fn add_original_alignment_tags(parser: &Parser) -> Outcome {
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::add_original_alignment_tags::add_original_alignment_tags_to(
-            path, &source, &options, &filter, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
         .map_err(|error| {
             rewrite_failure(&output, error, reads_traversal_error, |refusal| {
@@ -15169,7 +15183,15 @@ pub fn add_flow_base_quality(parser: &Parser) -> Outcome {
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::add_flow_base_quality::add_flow_base_quality_to(
-            path, &source, &options, &filter, &settings, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            &settings,
+            level,
+            deflater,
+            md5,
         )
         .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, flow_refusal))
     })
@@ -15216,7 +15238,15 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::add_flow_snv_quality::add_flow_snv_quality_to(
-            path, &source, &options, &filter, &settings, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            &settings,
+            level,
+            deflater,
+            md5,
         )
         .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, flow_refusal))
     })

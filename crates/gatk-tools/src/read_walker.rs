@@ -148,6 +148,19 @@ pub fn traverse_as_read<'a>(
     traverse_as(source, intervals, false, as_read, filter)
 }
 
+/// [`traverse_iter`], the reads as [`Records::undecoded`] gives them. `lean` is as in
+/// [`crate::sam_output::copy_to`].
+pub fn traverse_undecoded<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    lean: Option<&'static [[u8; 2]]>,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<AsRead, ReadsError>> + 'a, ReadsError> {
+    // The one tag that `lean` may name is there.
+    let undecoded = move |records: Records<'a>| records.undecoded(lean.is_some());
+    traverse_as(source, intervals, false, undecoded, filter)
+}
+
 /// [`traverse_iter`], the reads as [`Records::with_ordered_tags`] gives them.
 pub fn traverse_with_ordered_tags<'a>(
     source: &'a ReadsDataSource,

@@ -2210,6 +2210,54 @@ impl<'a> Records<'a> {
         std::iter::from_fn(move || self.next_as(&mut decode))
     }
 
+    /// The records as their bytes, for a caller that decodes them on other threads, refused here
+    /// where [`Iterator::next`] refuses them. They are looked at without their bases and with no tag
+    /// but `RG`. Unless they may be `lean`, or where the source makes them itself, they are decoded
+    /// here.
+    pub fn undecoded(
+        mut self,
+        lean: bool,
+    ) -> impl Iterator<Item = Result<AsRead, ReadsError>> + 'a {
+        let lean = lean && self.source.is_bam();
+        let held = self.held();
+        // One for each read not handed out, and for the one that the caller has: none is made anew.
+        let mut leans: Vec<Lean> = (0..held + 2).map(|_| Lean::new(VALIDATED)).collect();
+        let mut ahead = std::collections::VecDeque::new();
+        std::iter::from_fn(move || {
+            if !lean {
+                return Some(self.next()?.map(AsRead::from));
+            }
+            let (source, validator) = (self.source, &mut self.validator);
+            let mut decode = |bytes: &[u8]| {
+                leans.rotate_left(1);
+                let read = match AsRead::new(bytes, &mut leans[0], |bytes, _| Some(bytes.into())) {
+                    Some(read) => Some(read),
+                    None => source.resolved(decoded(bytes))?.map(AsRead::from),
+                };
+                if let (Some(read), Some(validator)) = (&read, validator.as_mut()) {
+                    validator.check_read(read.borrow(), source.asks_for_cigars)?;
+                }
+                Ok(read)
+            };
+            while ahead.len() <= held && !matches!(self.kind, Kind::Done) {
+                match self.kind.advance(source, &mut decode) {
+                    Ok(Some(read)) => ahead.push_back(read),
+                    Ok(None) => self.kind = Kind::Done,
+                    Err(error) => {
+                        self.kind = Kind::Done;
+                        ahead.clear();
+                        return Some(Err(error));
+                    }
+                }
+            }
+            let read: AsRead = ahead.pop_front()?;
+            if source.asks_for_cigars {
+                ask_for_cigar(read.borrow());
+            }
+            Some(Ok(read))
+        })
+    }
+
     /// The next record as [`AsRead`], by a `lean` that holds what the caller looks at and with what
     /// `rewrite` makes of its bytes.
     pub fn next_as_read(
@@ -2275,6 +2323,12 @@ impl<'a> Records<'a> {
     }
 }
 
+/// What [`Validator`] looks at.
+const VALIDATED: lean_record::Fields = lean_record::Fields {
+    bases: false,
+    tags: &[*b"RG"],
+};
+
 /// Validates the records of one traversal, as `BAMFileIterator.advance` does each it reads.
 struct Validator<'a> {
     validation: &'a Validation,
@@ -2286,24 +2340,22 @@ impl<'a> Validator<'a> {
     fn new(validation: &'a Validation) -> Self {
         Validator {
             validation,
-            lean: Lean::new(lean_record::Fields {
-                bases: false,
-                tags: const { &[*b"RG"] },
-            }),
+            lean: Lean::new(VALIDATED),
             read: 0,
         }
     }
 
     fn check(&mut self, bytes: &[u8], asks_for_cigars: bool) -> Result<(), ReadsError> {
-        self.read += 1;
-        let whole;
         let read = match self.lean.decode(bytes) {
-            Some(read) => read,
-            None => {
-                whole = Rc::new(decoded(bytes)?.unwrap_or_default());
-                &whole
-            }
+            Some(read) => read.clone(),
+            None => Rc::new(decoded(bytes)?.unwrap_or_default()),
         };
+        self.check_read(&read, asks_for_cigars)
+    }
+
+    /// [`Self::check`] of a record already decoded, with at least what is [`VALIDATED`].
+    fn check_read(&mut self, read: &BamRecord, asks_for_cigars: bool) -> Result<(), ReadsError> {
+        self.read += 1;
         let refused = |message| ReadsError::Thrown {
             class: SAM_FORMAT,
             message,

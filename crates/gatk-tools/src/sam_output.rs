@@ -26,11 +26,14 @@
 //! `getHeaderForSAMWriter` mutates the reads header in place rather than copying it. That is not
 //! observable in a single run's output, and is reproduced anyway.
 
+use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gatk_engine::lean_record::{place, Fields, Lean};
+use gatk_engine::lean_record::{place, AsRead, Fields, Lean};
 use gatk_engine::reads::{ask_for_contigs, decoded, ReadsDataSource, ReadsError};
 use htsjdk_bam::bin;
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -1034,6 +1037,169 @@ pub fn rewrite_some_to<E>(
     rewritten(written, refusal)
 }
 
+/// [`rewrite_some_to`] with the reads decoded and rewritten by [`in_batches`].
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_batches_to<E: Send>(
+    path: &std::path::Path,
+    header: &SamHeader,
+    reads: impl Iterator<Item = Result<AsRead, ReadsError>>,
+    rewrite: impl Fn(&mut BamRecord) -> Result<bool, E> + Sync,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<Written, RewriteError<E>> {
+    in_batches(
+        reads,
+        (),
+        |_, ()| false,
+        |_| Ok(()),
+        |read, ()| rewrite(read),
+        |records, refusal| {
+            rewrite_to(
+                path,
+                header,
+                records,
+                |_| refusal(),
+                create_index,
+                level,
+                deflater,
+                md5,
+            )
+        },
+    )
+}
+
+/// Why no read comes after those of a batch.
+enum Stop<E> {
+    Traversal(ReadsError),
+    Refusal(E),
+    /// Unwinding, as `java_exception::throw` does.
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+/// The reads a batch became, and what stopped it after them.
+struct Rewritten<E> {
+    reads: Vec<BamRecord>,
+    stop: Option<Stop<E>>,
+}
+
+/// Gives `write` what `rewrite` makes of `reads`, without those it answers `false` for, a batch to a
+/// thread: both the decoding, where the read is still bytes, and the rewriting. They come in the
+/// order of `reads`, and whatever stops a traversal of one read at a time stops this one at the same
+/// read, those before it given first.
+///
+/// `rewrite` is given the `context` too, which starts as `first`. A read for which `changes` is true
+/// has another made by `context`, once the reads before it are all rewritten and the one they used
+/// is dropped: there is never more than one.
+///
+/// A read that `rewrite` or `context` refuses is given to `write` as an empty one, and its `refusal`
+/// then answers why: `write` calls it for each read, before anything else.
+pub fn in_batches<C: Send + Sync, E: Send, W>(
+    reads: impl Iterator<Item = Result<AsRead, ReadsError>>,
+    first: C,
+    changes: impl Fn(&BamRecord, &C) -> bool,
+    mut context: impl FnMut(&BamRecord) -> Result<C, E>,
+    rewrite: impl Fn(&mut BamRecord, &C) -> Result<bool, E> + Sync,
+    write: impl FnOnce(
+        &mut dyn Iterator<Item = Result<BamRecord, ReadsError>>,
+        &dyn Fn() -> Result<(), E>,
+    ) -> W,
+) -> W {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    type Taken = Result<Box<[u8]>, Box<BamRecord>>;
+    let work = |(batch, context): (Vec<Taken>, Arc<C>)| {
+        let mut reads = Vec::with_capacity(batch.len());
+        let worked = catch_unwind(AssertUnwindSafe(|| {
+            for read in batch {
+                let mut read = match read {
+                    Ok(bytes) => (decoded(&bytes).map_err(Stop::Traversal)?)
+                        .expect("a read looked at before"),
+                    Err(read) => *read,
+                };
+                if rewrite(&mut read, &context).map_err(Stop::Refusal)? {
+                    reads.push(read);
+                }
+            }
+            Ok(())
+        }));
+        let stop = worked.unwrap_or_else(|panic| Err(Stop::Panic(panic))).err();
+        Rewritten { reads, stop }
+    };
+    let threads = crate::in_order::threads();
+    let most = if threads <= 1 { 1 } else { 2 * threads };
+    crate::in_order::with_pool(threads, work, |pool| {
+        let mut reads = reads;
+        let mut held = Some(Arc::new(first));
+        // The read that waits for its own context, and what ended the reading.
+        let mut waiting = None;
+        let (mut ended, mut end) = (false, None);
+        let mut asked = VecDeque::new();
+        let mut rewritten: VecDeque<Rewritten<E>> = VecDeque::new();
+        let mut given = Vec::new().into_iter();
+        let mut stop = None;
+        let refused = RefCell::new(None);
+        let mut records = std::iter::from_fn(|| loop {
+            if let Some(read) = given.next() {
+                return Some(Ok(read));
+            }
+            match stop.take() {
+                Some(Stop::Traversal(error)) => return Some(Err(error)),
+                Some(Stop::Refusal(error)) => {
+                    *refused.borrow_mut() = Some(error);
+                    return Some(Ok(BamRecord::default()));
+                }
+                Some(Stop::Panic(panic)) => resume_unwind(panic),
+                None => {}
+            }
+            while !ended && asked.len() + rewritten.len() < most {
+                let (mut batch, mut bytes) = (Vec::new(), 0);
+                let read = catch_unwind(AssertUnwindSafe(|| {
+                    while batch.len() < BATCH && bytes < BATCH_BASES {
+                        let read: AsRead = match waiting.take().map(Ok).or_else(|| reads.next()) {
+                            Some(read) => read.map_err(Stop::Traversal)?,
+                            None => return Ok(false),
+                        };
+                        let looked_at: &BamRecord = read.borrow();
+                        if changes(looked_at, held.as_ref().expect("one is held")) {
+                            if !batch.is_empty() {
+                                waiting = Some(read);
+                                return Ok(true);
+                            }
+                            rewritten.extend(asked.drain(..).map(|ticket| pool.take(ticket)));
+                            held = None;
+                            held = Some(Arc::new(context(looked_at).map_err(Stop::Refusal)?));
+                        }
+                        let read = read.into_parts();
+                        bytes += match &read {
+                            Ok(bytes) => bytes.len(),
+                            Err(read) => 2 * read.read_bases.len(),
+                        };
+                        batch.push(read);
+                    }
+                    Ok(true)
+                }));
+                match read.unwrap_or_else(|panic| Err(Stop::Panic(panic))) {
+                    Ok(more) => ended = !more,
+                    Err(stop) => (ended, end) = (true, Some(stop)),
+                }
+                if let (false, Some(held)) = (batch.is_empty(), &held) {
+                    asked.push_back(pool.put((batch, held.clone())));
+                }
+            }
+            let next = (rewritten.pop_front())
+                .or_else(|| asked.pop_front().map(|ticket| pool.take(ticket)));
+            match next {
+                Some(next) => (given, stop) = (next.reads.into_iter(), next.stop),
+                None => stop = Some(end.take()?),
+            }
+        });
+        write(&mut records, &|| {
+            refused.borrow_mut().take().map_or(Ok(()), Err)
+        })
+    })
+}
+
 /// What came of [`write_bam_file`] over reads that a tool may have refused one of. The writer's own
 /// error is about a read before the one refused, which is why it is told apart by [`refused`].
 pub fn rewritten<E>(
@@ -1093,6 +1259,7 @@ impl<W: std::io::Write> std::io::Write for Md5Writer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read_walker::traverse_undecoded;
 
     fn reads() -> Vec<BamRecord> {
         (0..3)
@@ -1342,7 +1509,8 @@ mod tests {
     }
 
     /// What a tool makes of a source that unmarks the reads, but for those of mapping quality 7 which
-    /// it rewrites until it refuses the `refused`th: read by read, and with the others copied.
+    /// it rewrites until it refuses the `refused`th: read by read, with the others copied, and by
+    /// batches.
     #[allow(clippy::type_complexity)]
     fn written_and_copied(
         source: &ReadsDataSource,
@@ -1350,7 +1518,7 @@ mod tests {
         lean: bool,
         create_index: bool,
         refused: usize,
-    ) -> [Result<(Vec<u8>, Option<Vec<u8>>), String>; 2] {
+    ) -> [Result<(Vec<u8>, Option<Vec<u8>>), String>; 3] {
         const GROUP: &[[u8; 2]] = &[*b"RG"];
         let header = source.header();
         let filter = |read: &BamRecord| read.flags & 0x100 == 0;
@@ -1358,7 +1526,13 @@ mod tests {
         let deflater = htsjdk_bgzf::Deflater::Jdk;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out.bam");
-        [false, true].map(|copied| {
+        // The batches are not rewritten in order, so they know the read to refuse by its name.
+        let the_refused = RefCell::new(None);
+        let identity = |read: &BamRecord| {
+            let place = (read.reference_index, read.alignment_start);
+            (place, read.read_name.clone())
+        };
+        ["one by one", "copied", "by batches"].map(|way| {
             let mut seen = 0;
             let rewrite = |read: &mut BamRecord| {
                 if let Some(flags) = as_is(read) {
@@ -1368,13 +1542,40 @@ mod tests {
                 seen += 1;
                 read.mapping_quality = 8;
                 if seen == refused {
+                    *the_refused.borrow_mut() = Some(identity(read));
                     Err("the tool's")
                 } else {
                     Ok(())
                 }
             };
-            let write = || match copied {
-                true => copy_to(
+            let write = || match way {
+                "by batches" => {
+                    let known = the_refused.borrow().clone();
+                    traverse_undecoded(source, intervals, lean.then_some(GROUP), filter)
+                        .map_err(RewriteError::Traversal)
+                        .and_then(|reads| {
+                            rewrite_batches_to(
+                                &path,
+                                header,
+                                reads,
+                                |read| {
+                                    if let Some(flags) = as_is(read) {
+                                        read.flags = flags;
+                                    } else if known.as_ref() == Some(&identity(read)) {
+                                        return Err("the tool's");
+                                    } else {
+                                        read.mapping_quality = 8;
+                                    }
+                                    Ok(true)
+                                },
+                                create_index,
+                                1,
+                                deflater,
+                                true,
+                            )
+                        })
+                }
+                "copied" => copy_to(
                     &path,
                     header,
                     source,
@@ -1388,7 +1589,7 @@ mod tests {
                     deflater,
                     true,
                 ),
-                false => traverse_iter(source, intervals, false, &filter)
+                _ => traverse_iter(source, intervals, false, &filter)
                     .map_err(RewriteError::Traversal)
                     .and_then(|reads| {
                         rewrite_to(
@@ -1455,13 +1656,19 @@ mod tests {
                 source.load_index_bytes(&bai).unwrap();
                 source.set_traverse_unmapped(unmapped);
                 for (lean, refused) in [(true, 0), (false, 0), (true, 1), (true, 3), (false, 3)] {
-                    let [written, copied] =
+                    let [written, copied, batched] =
                         written_and_copied(&source, intervals, lean, refused != 1, refused);
                     assert!(
                         written == copied,
                         "{intervals:?} {unmapped} {damage:?} {lean} {refused}: {:?} {:?}",
                         written.as_ref().map(|(bam, _)| bam.len()),
                         copied.as_ref().map(|(bam, _)| bam.len())
+                    );
+                    assert!(
+                        written == batched,
+                        "{intervals:?} {unmapped} {damage:?} {lean} {refused}: {:?} {:?}",
+                        written.as_ref().map(|(bam, _)| bam.len()),
+                        batched.as_ref().map(|(bam, _)| bam.len())
                     );
                     answers.insert(written.map_or_else(|error| error, |_| String::new()));
                 }
@@ -1499,9 +1706,10 @@ mod tests {
                     let path = std::path::Path::new("in.bam");
                     let source = ReadsDataSource::from_bam_bytes(path, &bam(&reads)).unwrap();
                     for lean in [false, true] {
-                        let [written, copied] =
+                        let [written, copied, batched] =
                             written_and_copied(&source, &[], lean, indexed, refused);
                         assert_eq!(written, copied, "{place:?} {at} {after:?} {lean}");
+                        assert_eq!(written, batched, "{place:?} {at} {after:?} {lean}");
                         // The reader has not handed it out when it refuses the one after it.
                         let error = written.unwrap_err();
                         assert_eq!(error.contains(words), after != Some(0), "{error}");
@@ -1509,6 +1717,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A read waits for its contig's context until those of the one before are done with theirs, and
+    /// of two that stop the run on two threads the first in the file does.
+    #[test]
+    fn batches_keep_one_context_and_stop_at_the_first_read_that_stops_them() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static ALIVE: AtomicI32 = AtomicI32::new(0);
+        struct Contig(i32);
+        impl Contig {
+            fn new(index: i32) -> Self {
+                assert_eq!(ALIVE.fetch_add(1, Ordering::SeqCst), 0);
+                Contig(index)
+            }
+        }
+        impl Drop for Contig {
+            fn drop(&mut self) {
+                ALIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let reads = |contig: i32| (0..5_000).map(move |i| read(i, contig, 10 + i as i32));
+        let whole = bam(&reads(0).chain(reads(1)).chain(reads(2)).collect::<Vec<_>>());
+        let source = ReadsDataSource::from_bam_bytes("in.bam".as_ref(), &whole).unwrap();
+        let run = |refused: (i32, i32), thrown: (i32, i32), no_context: i32| {
+            crate::main_entry::Thrown::catch(|| {
+                let reads = traverse_undecoded(&source, &[], None, |_| true).unwrap();
+                Ok(in_batches(
+                    reads,
+                    Contig::new(-1),
+                    |read, contig| read.reference_index != contig.0,
+                    |read| match read.reference_index == no_context {
+                        true => Err("no contig"),
+                        false => Ok(Contig::new(read.reference_index)),
+                    },
+                    |read, contig| {
+                        assert_eq!(read.reference_index, contig.0);
+                        let place = (read.reference_index, read.alignment_start);
+                        if place == thrown {
+                            gatk_engine::java_exception::throw("thrown", String::new());
+                        }
+                        match place == refused {
+                            true => Err("refused"),
+                            false => Ok(read.flags & 0x400 == 0),
+                        }
+                    },
+                    |records, refusal| {
+                        let mut count = 0;
+                        for record in records {
+                            record.unwrap();
+                            refusal().map_err(|error| (error, count))?;
+                            count += 1;
+                        }
+                        Ok(count)
+                    },
+                ))
+            })
+            .map_err(|thrown| thrown.exception)
+        };
+        let none = (9, 9);
+        // One in seven is marked a duplicate, and dropped.
+        let kept = |reads: usize| (0..reads).filter(|i| i % 7 != 1).count();
+        assert_eq!(run(none, none, 9), Ok(Ok(3 * kept(5_000))));
+        assert_eq!(run((0, 4_010), none, 1), Ok(Err(("refused", kept(4_000)))));
+        assert_eq!(run((2, 10), none, 1), Ok(Err(("no contig", kept(5_000)))));
+        assert_eq!(
+            run((0, 4_010), (0, 4_011), 9),
+            Ok(Err(("refused", kept(4_000))))
+        );
+        assert_eq!(run((0, 4_010), (0, 4_009), 9), Err("thrown"));
+        assert_eq!(run((0, 4_010), (0, 12), 9), Err("thrown"));
+        assert_eq!(ALIVE.load(Ordering::SeqCst), 0);
     }
 
     /// The damaged BAMs whose refusals are measured on GATK, and the whole ones beside them.
@@ -1529,8 +1808,9 @@ mod tests {
                 continue;
             };
             for lean in [false, true] {
-                let [written, copied] = written_and_copied(&source, &[], lean, false, 0);
+                let [written, copied, batched] = written_and_copied(&source, &[], lean, false, 0);
                 assert!(written == copied, "{} {lean}", input.display());
+                assert!(written == batched, "{} {lean}", input.display());
             }
             compared += 1;
         }
